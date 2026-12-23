@@ -1,0 +1,352 @@
+package com.example.ui.screens
+
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Bookmark
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.DownloadDone
+import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.example.R
+import com.example.data.model.BookmarkType
+import com.example.ui.components.EditorialTitleText
+import com.example.ui.components.ManhwaCoverImage
+import com.example.ui.components.formatDurationIndonesian
+import com.example.viewmodel.HalamanUiState
+
+private enum class LibraryTab(val label: String) {
+    FAVORITES("Favorit"),
+    PAGES("Halaman"),
+    OFFLINE("Offline"),
+    HISTORY("Riwayat")
+}
+
+@Composable
+fun LibraryScreen(
+    state: HalamanUiState,
+    onOpenDetail: (String) -> Unit,
+    onOpenReader: (String, String?) -> Unit,
+    onDeleteBookmark: (String) -> Unit,
+    onDeleteOffline: (String) -> Unit,
+    onSyncAll: () -> Unit
+) {
+    var activeTab by remember { mutableStateOf(LibraryTab.FAVORITES) }
+
+    val favoriteBooks = remember(state.library) { state.library.filter { it.favorite } }
+    val pageBookmarks = remember(state.bookmarks) {
+        state.bookmarks.filter { it.typeEnum() == BookmarkType.PAGE }
+    }
+
+    val totalCount = when (activeTab) {
+        LibraryTab.FAVORITES -> favoriteBooks.size
+        LibraryTab.PAGES -> pageBookmarks.size
+        LibraryTab.OFFLINE -> state.offlineChapters.size
+        LibraryTab.HISTORY -> state.progressList.size
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .windowInsetsPadding(WindowInsets.statusBars)
+    ) {
+        // Editorial header mirroring left screen ("Cart, 3 items")
+        EditorialTitleText(
+            primary = "Pustaka",
+            secondary = "$totalCount item",
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp)
+        )
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            LibraryTab.entries.forEach { tab ->
+                FilterChip(
+                    selected = activeTab == tab,
+                    onClick = { activeTab = tab },
+                    label = { Text(tab.label, style = MaterialTheme.typography.labelSmall, maxLines = 1) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                        selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
+                    ),
+                    modifier = Modifier.weight(1f).testTag("library_tab_${tab.name.lowercase()}")
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        LazyColumn(
+            modifier = Modifier.weight(1f),
+            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 6.dp, bottom = 120.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            if (totalCount == 0) {
+                item {
+                    LibraryEmptyState(tab = activeTab)
+                }
+            } else {
+                when (activeTab) {
+                    LibraryTab.FAVORITES -> {
+                        items(favoriteBooks, key = { it.id }) { item ->
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(18.dp))
+                                    .clickable { onOpenDetail(item.id) }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    ManhwaCoverImage(
+                                        coverUrl = item.coverUrl,
+                                        contentDescription = item.title,
+                                        modifier = Modifier.size(width = 58.dp, height = 78.dp),
+                                        cornerRadius = 12
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(item.title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(
+                                            item.effectiveGenres().take(3).joinToString(" · ").ifBlank { item.statusEnum().label },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        Text(
+                                            "${item.totalChapters} bab · ${item.sourceNames.firstOrNull() ?: "Manual"}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                    Icon(Icons.Rounded.Bookmark, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                                }
+                            }
+                        }
+                    }
+
+                    LibraryTab.PAGES -> {
+                        items(pageBookmarks, key = { it.id }) { bm ->
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(18.dp))
+                                    .clickable { onOpenReader(bm.manhwaId, bm.chapterId.ifBlank { null }) }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    ManhwaCoverImage(
+                                        coverUrl = bm.coverUrl,
+                                        contentDescription = bm.manhwaTitle,
+                                        modifier = Modifier.size(width = 54.dp, height = 72.dp),
+                                        cornerRadius = 12
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(bm.manhwaTitle, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(
+                                            "Bab ${bm.chapterNumber.toInt()} · Halaman ${bm.pageNumber}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                        if (bm.note.isNotBlank()) {
+                                            Text(bm.note, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2)
+                                        }
+                                    }
+                                    IconButton(onClick = { onDeleteBookmark(bm.id) }) {
+                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "Hapus bookmark", tint = MaterialTheme.colorScheme.error)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    LibraryTab.OFFLINE -> {
+                        items(state.offlineChapters, key = { it.chapterKey }) { off ->
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(18.dp))
+                                    .clickable { onOpenReader(off.manhwaId, off.chapterId) }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.DownloadDone,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.tertiary,
+                                        modifier = Modifier.size(28.dp)
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(off.manhwaTitle, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(
+                                            "${off.chapterTitle} · Siap offline",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    IconButton(onClick = { onDeleteOffline(off.chapterKey) }) {
+                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "Hapus unduhan", tint = MaterialTheme.colorScheme.error)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    LibraryTab.HISTORY -> {
+                        items(state.progressList, key = { it.manhwaId }) { prog ->
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(18.dp))
+                                    .clickable { onOpenReader(prog.manhwaId, prog.chapterId) }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    ManhwaCoverImage(
+                                        coverUrl = prog.coverUrl,
+                                        contentDescription = prog.manhwaTitle,
+                                        modifier = Modifier.size(width = 54.dp, height = 72.dp),
+                                        cornerRadius = 12
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(prog.manhwaTitle, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(
+                                            "${prog.chapterTitle} · Hal ${prog.lastPageIndex + 1}/${prog.totalPages.coerceAtLeast(1)} (${prog.percentComplete.toInt()}%)",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        Text(
+                                            "Durasi: ${formatDurationIndonesian(prog.readingSeconds)}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                    Icon(Icons.Rounded.History, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Bottom terracotta CTA matching left screen in reference
+            item {
+                Spacer(modifier = Modifier.height(8.dp))
+                Button(
+                    onClick = onSyncAll,
+                    enabled = !state.isSyncingSources,
+                    shape = RoundedCornerShape(18.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(54.dp)
+                        .testTag("library_sync_cta")
+                ) {
+                    Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        if (state.isSyncingSources) "Menyinkronkan Semua Sumber..." else "Sinkronkan Semua Sumber"
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LibraryEmptyState(tab: LibraryTab) {
+    val msg = when (tab) {
+        LibraryTab.FAVORITES -> "Ketuk ikon hati atau + pada manhwa agar cepat diakses kembali di sini."
+        LibraryTab.PAGES -> "Saat membaca, ketuk ikon bookmark untuk menyimpan halaman atau adegan penting."
+        LibraryTab.OFFLINE -> "Unduh bab dari halaman detail manhwa agar bisa dibaca tanpa internet."
+        LibraryTab.HISTORY -> "Riwayat dan posisi halaman terakhir akan tercatat otomatis saat kamu membaca."
+    }
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Image(
+                painter = painterResource(id = R.drawable.img_empty_library_1798038088370),
+                contentDescription = "Daftar kosong",
+                modifier = Modifier
+                    .size(116.dp)
+                    .clip(RoundedCornerShape(18.dp))
+            )
+            Text("Belum ada ${tab.label.lowercase()}", style = MaterialTheme.typography.titleMedium)
+            Text(
+                msg,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}

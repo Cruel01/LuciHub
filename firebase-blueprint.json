@@ -1,0 +1,186 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Profil pengguna Halaman beserta statistik bacaan real-time dan lencana pencapaian.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID pemilik profil" },
+        "displayName": { "type": "string", "description": "Nama tampilan pembaca" },
+        "photoUrl": { "type": "string", "description": "URL foto profil opsional" },
+        "totalReadingSeconds": { "type": "integer", "description": "Total durasi baca kumulatif dalam detik" },
+        "chaptersRead": { "type": "integer", "description": "Total bab yang telah dibaca" },
+        "booksCompleted": { "type": "integer", "description": "Total judul yang selesai dibaca" },
+        "streakDays": { "type": "integer", "description": "Jumlah hari beruntun membaca" },
+        "xpPoints": { "type": "integer", "description": "Total skor XP gamifikasi" },
+        "unlockedBadges": { "type": "array", "description": "Daftar ID lencana yang telah diraih" },
+        "lastReadDate": { "type": "string", "description": "Tanggal baca terakhir (YYYY-MM-DD)" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "FieldValue.serverTimestamp() saat dibuat" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "FieldValue.serverTimestamp() saat diperbarui" }
+      },
+      "required": ["userId", "displayName", "totalReadingSeconds", "chaptersRead", "booksCompleted", "streakDays", "xpPoints", "unlockedBadges", "createdAt", "updatedAt"]
+    },
+    "LeaderboardEntry": {
+      "title": "LeaderboardEntry",
+      "description": "Proyeksi publik non-PII untuk papan peringkat pembaca real-time.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "displayName": { "type": "string" },
+        "photoUrl": { "type": "string" },
+        "xpPoints": { "type": "integer" },
+        "chaptersRead": { "type": "integer" },
+        "totalReadingSeconds": { "type": "integer" },
+        "streakDays": { "type": "integer" },
+        "badgeCount": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "FieldValue.serverTimestamp()" }
+      },
+      "required": ["userId", "displayName", "xpPoints", "chaptersRead", "totalReadingSeconds", "streakDays", "badgeCount", "updatedAt"]
+    },
+    "ManhwaSource": {
+      "title": "ManhwaSource",
+      "description": "Sumber situs scanlation/translate atau API yang terhubung.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "baseUrl": { "type": "string" },
+        "adapterType": { "type": "string", "enum": ["HEAN_CMS", "MANGADEX", "MADARA", "CUSTOM_JSON", "MANUAL"] },
+        "enabled": { "type": "boolean" },
+        "lastSyncStatus": { "type": "string" },
+        "lastSyncedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "baseUrl", "adapterType", "enabled", "lastSyncStatus", "createdAt", "updatedAt"]
+    },
+    "ManhwaItem": {
+      "title": "ManhwaItem",
+      "description": "Entri katalog manhwa terpadu dengan tag mentah lintas situs dan genre ternormalisasi AI.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string" },
+        "normalizedKey": { "type": "string" },
+        "synopsis": { "type": "string" },
+        "coverUrl": { "type": "string" },
+        "author": { "type": "string" },
+        "status": { "type": "string", "enum": ["ONGOING", "COMPLETED", "HIATUS", "UNKNOWN"] },
+        "rating": { "type": "number" },
+        "totalChapters": { "type": "integer" },
+        "rawTags": { "type": "array" },
+        "normalizedGenres": { "type": "array" },
+        "sourceNames": { "type": "array" },
+        "sourceUrls": { "type": "array" },
+        "primarySourceId": { "type": "string" },
+        "externalId": { "type": "string" },
+        "favorite": { "type": "boolean" },
+        "manualEntry": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "normalizedKey", "synopsis", "coverUrl", "author", "status", "rating", "totalChapters", "rawTags", "normalizedGenres", "sourceNames", "sourceUrls", "primarySourceId", "externalId", "favorite", "manualEntry", "createdAt", "updatedAt"]
+    },
+    "ReadingProgress": {
+      "title": "ReadingProgress",
+      "description": "Posisi baca terakhir untuk auto-resume dan pemantauan real-time.",
+      "type": "object",
+      "properties": {
+        "manhwaId": { "type": "string" },
+        "manhwaTitle": { "type": "string" },
+        "coverUrl": { "type": "string" },
+        "chapterId": { "type": "string" },
+        "chapterNumber": { "type": "number" },
+        "chapterTitle": { "type": "string" },
+        "lastPageIndex": { "type": "integer" },
+        "totalPages": { "type": "integer" },
+        "scrollOffset": { "type": "integer" },
+        "percentComplete": { "type": "number" },
+        "readingSeconds": { "type": "integer" },
+        "completed": { "type": "boolean" },
+        "genres": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["manhwaId", "manhwaTitle", "coverUrl", "chapterId", "chapterNumber", "chapterTitle", "lastPageIndex", "totalPages", "scrollOffset", "percentComplete", "readingSeconds", "completed", "genres", "updatedAt"]
+    },
+    "BookmarkEntry": {
+      "title": "BookmarkEntry",
+      "description": "Bookmark buku favorit atau halaman penting.",
+      "type": "object",
+      "properties": {
+        "manhwaId": { "type": "string" },
+        "manhwaTitle": { "type": "string" },
+        "coverUrl": { "type": "string" },
+        "bookmarkType": { "type": "string", "enum": ["TITLE", "PAGE"] },
+        "chapterId": { "type": "string" },
+        "chapterNumber": { "type": "number" },
+        "pageNumber": { "type": "integer" },
+        "note": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["manhwaId", "manhwaTitle", "coverUrl", "bookmarkType", "chapterId", "chapterNumber", "pageNumber", "note", "createdAt", "updatedAt"]
+    },
+    "AiRecommendation": {
+      "title": "AiRecommendation",
+      "description": "Rekomendasi buku personal hasil Gemini Firebase AI Logic.",
+      "type": "object",
+      "properties": {
+        "manhwaId": { "type": "string" },
+        "title": { "type": "string" },
+        "coverUrl": { "type": "string" },
+        "matchScore": { "type": "integer" },
+        "reason": { "type": "string" },
+        "suggestedGenres": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["manhwaId", "title", "coverUrl", "matchScore", "reason", "suggestedGenres", "updatedAt"]
+    },
+    "ReadingSession": {
+      "title": "ReadingSession",
+      "description": "Log sesi bacaan untuk grafik waktu baca real-time.",
+      "type": "object",
+      "properties": {
+        "manhwaId": { "type": "string" },
+        "manhwaTitle": { "type": "string" },
+        "genres": { "type": "array" },
+        "durationSeconds": { "type": "integer" },
+        "chaptersIncrement": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["manhwaId", "manhwaTitle", "genres", "durationSeconds", "chaptersIncrement", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Dokumen profil privat milik pengguna."
+    },
+    "/leaderboard/{userId}": {
+      "schema": { "$ref": "#/entities/LeaderboardEntry" },
+      "description": "Papan peringkat komunitas non-PII yang dapat dibaca semua pengguna login."
+    },
+    "/users/{userId}/sources/{sourceId}": {
+      "schema": { "$ref": "#/entities/ManhwaSource" },
+      "description": "Sumber situs scanlation/API milik pengguna."
+    },
+    "/users/{userId}/library/{manhwaId}": {
+      "schema": { "$ref": "#/entities/ManhwaItem" },
+      "description": "Katalog manhwa terpadu milik pengguna."
+    },
+    "/users/{userId}/progress/{manhwaId}": {
+      "schema": { "$ref": "#/entities/ReadingProgress" },
+      "description": "Riwayat dan posisi baca terakhir untuk auto-resume."
+    },
+    "/users/{userId}/bookmarks/{bookmarkId}": {
+      "schema": { "$ref": "#/entities/BookmarkEntry" },
+      "description": "Bookmark judul favorit dan halaman penting milik pengguna."
+    },
+    "/users/{userId}/recommendations/{recId}": {
+      "schema": { "$ref": "#/entities/AiRecommendation" },
+      "description": "Rekomendasi buku personal berbasis AI Gemini."
+    },
+    "/users/{userId}/sessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/ReadingSession" },
+      "description": "Log sesi durasi membaca real-time milik pengguna."
+    }
+  }
+}

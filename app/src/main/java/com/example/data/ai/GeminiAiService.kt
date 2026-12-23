@@ -1,0 +1,307 @@
+package com.example.data.ai
+
+import android.util.Log
+import com.example.data.model.CanonicalGenres
+import com.example.data.model.ManhwaItem
+import com.example.data.model.ReadingProgress
+import com.google.firebase.Firebase
+import com.google.firebase.ai.GenerativeModel
+import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.QuotaExceededException
+import com.google.firebase.ai.type.RequestTimeoutException
+import com.google.firebase.ai.type.Schema
+import com.google.firebase.ai.type.ServerException
+import com.google.firebase.ai.type.ThinkingLevel
+import com.google.firebase.ai.type.generationConfig
+import com.google.firebase.ai.type.thinkingConfig
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeout
+import org.json.JSONObject
+
+private const val TAG = "GeminiAiService"
+private const val PRIMARY_TIMEOUT_MS = 25_000L
+private const val FALLBACK_TIMEOUT_MS = 35_000L
+
+private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
+private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
+private val TRANSIENT_PHRASES = listOf(
+    "unavailable", "overloaded", "high demand", "resource exhausted",
+    "resource_exhausted", "quota", "rate limit", "too many requests", "deadline exceeded"
+)
+
+data class GenreNormalizationInput(
+    val manhwaId: String,
+    val title: String,
+    val synopsis: String,
+    val rawTags: List<String>
+)
+
+data class GenreNormalizationResult(
+    val manhwaId: String,
+    val normalizedGenres: List<String>
+)
+
+data class AiRecommendationDraft(
+    val manhwaId: String,
+    val title: String,
+    val coverUrl: String,
+    val matchScore: Int,
+    val reason: String,
+    val suggestedGenres: List<String>
+)
+
+class GeminiAiService {
+    private val normalizeSchema = Schema.obj(
+        properties = mapOf(
+            "items" to Schema.array(
+                items = Schema.obj(
+                    properties = mapOf(
+                        "manhwaId" to Schema.string(description = "Exact manhwaId from input"),
+                        "normalizedGenres" to Schema.array(
+                            items = Schema.enumeration(values = CanonicalGenres.ALL),
+                            description = "2 to 5 canonical genres matching tags and synopsis"
+                        )
+                    )
+                ),
+                description = "List of normalized manhwa genre mappings"
+            )
+        )
+    )
+
+    private val recommendationSchema = Schema.obj(
+        properties = mapOf(
+            "recommendations" to Schema.array(
+                items = Schema.obj(
+                    properties = mapOf(
+                        "manhwaId" to Schema.string(description = "Exact manhwaId from catalog"),
+                        "matchScore" to Schema.integer(description = "Match percentage 50 to 99"),
+                        "reason" to Schema.string(description = "Concise Indonesian explanation referencing user history/genres"),
+                        "suggestedGenres" to Schema.array(
+                            items = Schema.enumeration(values = CanonicalGenres.ALL),
+                            description = "1 to 3 relevant canonical genres"
+                        )
+                    )
+                ),
+                description = "Up to 5 personalized recommendations ordered by matchScore descending"
+            )
+        )
+    )
+
+    private fun buildJsonConfig(schema: Schema, level: ThinkingLevel) = generationConfig {
+        responseMimeType = "application/json"
+        responseSchema = schema
+        maxOutputTokens = 8192
+        thinkingConfig = thinkingConfig {
+            thinkingLevel = level
+        }
+    }
+
+    private val primaryNormalizeModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = "gemini-4-hydrogen",
+            generationConfig = buildJsonConfig(normalizeSchema, ThinkingLevel.LOW)
+        )
+    }
+
+    private val fallbackNormalizeModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = "gemini-3.5-flash-lite",
+            generationConfig = buildJsonConfig(normalizeSchema, ThinkingLevel.MINIMAL)
+        )
+    }
+
+    private val primaryRecommendModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = "gemini-4-hydrogen",
+            generationConfig = buildJsonConfig(recommendationSchema, ThinkingLevel.LOW)
+        )
+    }
+
+    private val fallbackRecommendModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = "gemini-3.5-flash-lite",
+            generationConfig = buildJsonConfig(recommendationSchema, ThinkingLevel.MINIMAL)
+        )
+    }
+
+    private fun isTransientAiFailure(e: Exception): Boolean {
+        if (e is RequestTimeoutException || e is QuotaExceededException) return true
+        if (e is ServerException) {
+            val msg = e.message.orEmpty().lowercase()
+            if ("app check" in msg || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(msg)) {
+                return false
+            }
+            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(msg) ||
+                TRANSIENT_PHRASES.any { it in msg }
+        }
+        return false
+    }
+
+    private suspend fun runStreamingJson(
+        primary: GenerativeModel,
+        fallback: GenerativeModel,
+        prompt: String
+    ): String {
+        val streamCollect: suspend (GenerativeModel) -> String = { model ->
+            val buffer = StringBuilder()
+            model.generateContentStream(prompt).collect { chunk ->
+                val text = chunk.text
+                if (!text.isNullOrEmpty()) buffer.append(text)
+            }
+            buffer.toString()
+        }
+
+        try {
+            return withTimeout(PRIMARY_TIMEOUT_MS) { streamCollect(primary) }
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            Log.w(TAG, "Primary model timed out; failing over to gemini-3.5-flash-lite", e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (!isTransientAiFailure(e)) throw e
+            Log.w(TAG, "Primary model transient failure; failing over to gemini-3.5-flash-lite", e)
+        }
+
+        return withTimeout(FALLBACK_TIMEOUT_MS) { streamCollect(fallback) }
+    }
+
+    suspend fun normalizeGenres(
+        inputs: List<GenreNormalizationInput>
+    ): Result<List<GenreNormalizationResult>> {
+        if (inputs.isEmpty()) return Result.success(emptyList())
+        return try {
+            val allowed = CanonicalGenres.ALL.joinToString(", ")
+            val batch = inputs.take(25).joinToString("\n") { item ->
+                val tags = item.rawTags.joinToString(", ").ifBlank { "(tidak ada tag)" }
+                val syn = item.synopsis.take(260).replace("\n", " ")
+                "- id: ${item.manhwaId} | judul: ${item.title} | tag mentah: [$tags] | sinopsis: $syn"
+            }
+            val prompt = """
+                Kamu adalah kurator katalog manhwa lintas situs.
+                Normalisasikan tag genre mentah dari berbagai situs scanlation ke kategori kanonikal standar berikut:
+                [$allowed]
+                Aturan:
+                1. Samakan sinonim (contoh: Humour/Funny/Gag -> Comedy; Martial Arts/Wuxia -> Murim; Magic/Dungeons -> Fantasy; Thriller/Suspense -> Thriller).
+                2. Jika salah satu situs tidak menuliskan genre tertentu (misal Comedy atau Romance) padahal sinopsis/judul jelas menunjukkannya, tambahkan genre tersebut.
+                3. Kembalikan 2 hingga 5 genre kanonikal per judul. Pertahankan manhwaId persis seperti input.
+
+                Data:
+                $batch
+            """.trimIndent()
+
+            val rawJson = runStreamingJson(primaryNormalizeModel, fallbackNormalizeModel, prompt)
+            if (rawJson.isBlank()) {
+                return Result.failure(IllegalStateException("Model AI mengembalikan respons kosong."))
+            }
+
+            val root = JSONObject(rawJson)
+            val arr = root.getJSONArray("items")
+            val results = mutableListOf<GenreNormalizationResult>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                val id = obj.getString("manhwaId")
+                val genresArr = obj.getJSONArray("normalizedGenres")
+                val genres = (0 until genresArr.length())
+                    .map { genresArr.getString(it) }
+                    .distinct()
+                    .take(6)
+                results.add(GenreNormalizationResult(manhwaId = id, normalizedGenres = genres))
+            }
+            Result.success(results)
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "Genre normalization timed out", e)
+            Result.failure(IllegalStateException("Normalisasi AI habis waktu. Coba lagi sebentar."))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Genre normalization failed", e)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun generateRecommendations(
+        catalog: List<ManhwaItem>,
+        progressList: List<ReadingProgress>,
+        favoriteTitles: List<String>
+    ): Result<List<AiRecommendationDraft>> {
+        if (catalog.isEmpty()) {
+            return Result.failure(IllegalStateException("Tambahkan atau sinkronkan minimal 1 manhwa untuk rekomendasi AI."))
+        }
+        return try {
+            val historyLines = progressList
+                .sortedByDescending { it.readingSeconds }
+                .take(10)
+                .joinToString("\n") { p ->
+                    "- ${p.manhwaTitle} | genre: ${p.genres.joinToString(", ")} | progres: ${p.percentComplete.toInt()}% | durasi: ${p.readingSeconds / 60} menit"
+                }
+                .ifBlank { "- Belum ada riwayat bacaan tercatat." }
+
+            val favLine = favoriteTitles.take(10).joinToString(", ").ifBlank { "(belum ada)" }
+
+            val candidates = catalog.take(30).joinToString("\n") { item ->
+                "- id: ${item.id} | judul: ${item.title} | genre: ${item.effectiveGenres().joinToString(", ")} | rating: ${item.rating} | status: ${item.status} | sinopsis: ${item.synopsis.take(160).replace("\n", " ")}"
+            }
+
+            val prompt = """
+                Kamu adalah mesin rekomendasi manhwa personal berbasis riwayat bacaan pengguna.
+                Analisis preferensi genre, durasi baca, dan favorit pengguna lalu pilih hingga 5 judul terbaik dari Katalog.
+                Berikan skor kecocokan (50-99) dan alasan singkat Bahasa Indonesia yang hangat dan spesifik.
+
+                Riwayat Bacaan Pengguna:
+                $historyLines
+
+                Favorit/Bookmark:
+                $favLine
+
+                Katalog Tersedia:
+                $candidates
+            """.trimIndent()
+
+            val rawJson = runStreamingJson(primaryRecommendModel, fallbackRecommendModel, prompt)
+            if (rawJson.isBlank()) {
+                return Result.failure(IllegalStateException("Model AI mengembalikan respons kosong."))
+            }
+
+            val catalogById = catalog.associateBy { it.id }
+            val root = JSONObject(rawJson)
+            val arr = root.getJSONArray("recommendations")
+            val drafts = mutableListOf<AiRecommendationDraft>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                val id = obj.getString("manhwaId")
+                val item = catalogById[id] ?: continue
+                val score = obj.optInt("matchScore", 78).coerceIn(50, 99)
+                val reason = obj.optString("reason", "Cocok dengan pola bacaan dan genre favoritmu.")
+                val gArr = obj.optJSONArray("suggestedGenres")
+                val genres = if (gArr != null) {
+                    (0 until gArr.length()).map { gArr.getString(it) }.distinct().take(4)
+                } else {
+                    item.effectiveGenres().take(3)
+                }
+                drafts.add(
+                    AiRecommendationDraft(
+                        manhwaId = item.id,
+                        title = item.title,
+                        coverUrl = item.coverUrl,
+                        matchScore = score,
+                        reason = reason,
+                        suggestedGenres = genres
+                    )
+                )
+            }
+            Result.success(drafts.sortedByDescending { it.matchScore }.take(5))
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "AI recommendations timed out", e)
+            Result.failure(IllegalStateException("Rekomendasi AI habis waktu. Coba lagi sebentar."))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "AI recommendations failed", e)
+            Result.failure(e)
+        }
+    }
+}

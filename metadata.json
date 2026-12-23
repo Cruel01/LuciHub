@@ -1,0 +1,6 @@
+{
+  "name": "Halaman",
+  "description": "Aplikasi pembaca manhwa editorial multi-sumber dengan normalisasi genre AI, rekomendasi personal, mode offline, bookmark halaman, pemantauan bacaan real-time, gamifikasi, dan tema siang/malam otomatis.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
