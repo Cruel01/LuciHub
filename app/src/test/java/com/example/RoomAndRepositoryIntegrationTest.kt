@@ -12,6 +12,7 @@ import com.example.data.local.LocalResumeEntity
 import com.example.data.local.OfflineChapterEntity
 import com.example.data.model.ManhwaStatus
 import com.example.data.model.MatchKind
+import com.example.data.model.ReadingShelfStatus
 import com.example.data.model.TitleMatchHelper
 import com.example.data.network.MultiSourceFetcher
 import com.example.data.repository.GuestLocalRepository
@@ -164,20 +165,21 @@ class RoomAndRepositoryIntegrationTest {
         )
         v3Helper.writableDatabase.close()
 
-        // Re-open with real production migration object HalamanDatabase.MIGRATION_3_4
+        // Re-open with real production migration objects MIGRATION_3_4 + MIGRATION_4_5
         val migratedDb = Room.databaseBuilder(context, HalamanDatabase::class.java, dbName)
-            .addMigrations(HalamanDatabase.MIGRATION_3_4)
+            .addMigrations(HalamanDatabase.MIGRATION_3_4, HalamanDatabase.MIGRATION_4_5)
             .allowMainThreadQueries()
             .build()
 
         val cursor = migratedDb.openHelper.readableDatabase.query(
-            "SELECT id, title, favorite, altTitlesCsv FROM guest_library WHERE id = 'mh_legacy'"
+            "SELECT id, title, favorite, altTitlesCsv, readingStatus FROM guest_library WHERE id = 'mh_legacy'"
         )
         assertTrue(cursor.moveToFirst())
         assertEquals("mh_legacy", cursor.getString(0))
         assertEquals("Legacy Manhwa", cursor.getString(1))
         assertEquals(1, cursor.getInt(2))
         assertEquals("", cursor.getString(3))
+        assertEquals("NONE", cursor.getString(4))
         cursor.close()
         migratedDb.close()
         dbFile.delete()
@@ -256,8 +258,10 @@ class RoomAndRepositoryIntegrationTest {
             )
         )
 
-        // 4. Toggle favorite adds TITLE bookmark; page bookmark adds PAGE entry
+        // 4. Toggle favorite adds TITLE bookmark; reading shelf status updates cleanly; page bookmark adds PAGE entry
         assertTrue(repo.toggleFavorite(savedItem).isSuccess)
+        assertTrue(repo.updateReadingStatus(savedItem, ReadingShelfStatus.READING).isSuccess)
+        assertEquals(ReadingShelfStatus.READING, repo.observeLibrary().first().first { it.id == savedId }.readingShelfStatus())
         assertTrue(repo.addPageBookmark(savedItem, "ch_1", 1.0, 4, "Panel keren!").isSuccess)
         val bookmarks = repo.observeBookmarks().first()
         assertEquals(2, bookmarks.size)

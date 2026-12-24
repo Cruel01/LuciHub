@@ -26,8 +26,10 @@ import com.example.data.model.ManhwaItem
 import com.example.data.model.ManhwaSource
 import com.example.data.model.ManhwaStatus
 import com.example.data.model.MatchKind
+import com.example.data.model.MatchTier
 import com.example.data.model.ReadingProgress
 import com.example.data.model.ReadingSession
+import com.example.data.model.ReadingShelfStatus
 import com.example.data.model.SmartSearchCandidate
 import com.example.data.model.SmartSearchGroup
 import com.example.data.model.SmartSearchOutcome
@@ -531,6 +533,26 @@ class HalamanRepository(
         }
     }
 
+    suspend fun updateReadingStatus(item: ManhwaItem, status: ReadingShelfStatus): Result<Unit> {
+        if (isGuest) return guestLocal.updateReadingStatus(item, status)
+        val uid = try { requireUserId() } catch (e: Exception) { return Result.failure(e) }
+        val ref = db.collection("users").document(uid).collection("library").document(item.id)
+        return try {
+            ref.update(
+                mapOf(
+                    "readingStatus" to status.name,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, ref.path)
+            Result.failure(e)
+        }
+    }
+
     suspend fun ensureDefaultSourcesPresent(existing: List<ManhwaSource>) {
         if (isGuest) {
             guestLocal.ensureDefaultSourcesPresent(existing)
@@ -775,13 +797,23 @@ class HalamanRepository(
         if (isGuest) return guestLocal.searchAcrossAllDefaultSources(sources, query, preferredLang)
         val searchTargets = curatedBuiltInSources(sources.map(::normalizeLegacySourceInMemory))
         val localCorePhrases = TitleMatchHelper.extractCoreSearchPhrases(query)
+        val localRelatedThemes = TitleMatchHelper.extractLocalRelatedThemes(query)
         val aiExpansion = aiService.expandManhwaSearchQuery(query).getOrNull()
         val queryNorm = normalizeTitleKey(query)
+
+        val relatedThemes = buildList {
+            aiExpansion?.relatedThemes?.let(::addAll)
+            addAll(localRelatedThemes)
+        }.map { it.trim() }
+            .filter { it.length >= 3 && normalizeTitleKey(it) != queryNorm }
+            .distinctBy { normalizeTitleKey(it) }
+            .take(4)
 
         val expandedForFetch = buildList {
             aiExpansion?.coreKeywords?.let(::addAll)
             addAll(localCorePhrases)
             aiExpansion?.primaryVariants?.let(::addAll)
+            relatedThemes.firstOrNull()?.let(::add)
         }.map { it.trim() }
             .filter { it.length >= 3 && normalizeTitleKey(it) != queryNorm }
             .distinctBy { normalizeTitleKey(it) }
@@ -821,14 +853,18 @@ class HalamanRepository(
                     expandedVariants = allScoringVariants,
                     candidateTitle = d.title,
                     altTitles = d.altTitles,
-                    synopsis = cleanSyn
+                    synopsis = cleanSyn,
+                    rawTags = d.rawTags,
+                    relatedThemes = relatedThemes
                 )
                 if (match.score < 0.34) return@mapNotNull null
 
                 val savedAliases = TitleMatchHelper.mergeAltTitles(
                     d.title,
                     d.altTitles,
-                    if (match.kind == MatchKind.EXACT || match.kind == MatchKind.ALIAS || match.score >= 0.75) {
+                    if (match.tier == MatchTier.DIRECT &&
+                        (match.kind == MatchKind.EXACT || match.kind == MatchKind.ALIAS || match.score >= 0.75)
+                    ) {
                         listOf(query.trim())
                     } else {
                         emptyList()
@@ -860,7 +896,9 @@ class HalamanRepository(
                     altTitles = savedAliases,
                     matchScore = match.score,
                     matchKind = match.kind,
-                    matchLabel = match.badgeLabel
+                    matchLabel = match.badgeLabel,
+                    matchTier = match.tier,
+                    relatedThemeLabel = match.relatedThemeLabel
                 )
             }
         }
@@ -869,10 +907,14 @@ class HalamanRepository(
             .groupBy { it.normalizedKey }
             .map { (key, list) ->
                 val uniqueBySource = list
-                    .sortedByDescending { it.matchScore }
+                    .sortedWith(
+                        compareBy<SmartSearchCandidate> { if (it.matchTier == MatchTier.DIRECT) 0 else 1 }
+                            .thenByDescending { it.matchScore }
+                    )
                     .distinctBy { it.sourceName.lowercase() }
                     .sortedWith(
-                        compareByDescending<SmartSearchCandidate> { it.matchScore }
+                        compareBy<SmartSearchCandidate> { if (it.matchTier == MatchTier.DIRECT) 0 else 1 }
+                            .thenByDescending { it.matchScore }
                             .thenBy { c ->
                                 DefaultSourcesCatalog.ALL.indexOfFirst {
                                     it.id == c.sourceId || it.name.equals(c.sourceName, ignoreCase = true)
@@ -894,14 +936,17 @@ class HalamanRepository(
                     altTitles = mergedAlts,
                     matchScore = best.matchScore,
                     matchKind = best.matchKind,
-                    matchLabel = best.matchLabel
+                    matchLabel = best.matchLabel,
+                    matchTier = best.matchTier,
+                    relatedThemeLabel = best.relatedThemeLabel
                 )
             }
             .sortedWith(
-                compareByDescending<SmartSearchGroup> { it.matchScore }
+                compareBy<SmartSearchGroup> { if (it.matchTier == MatchTier.DIRECT) 0 else 1 }
+                    .thenByDescending { it.matchScore }
                     .thenByDescending { it.candidates.size }
             )
-            .take(20)
+            .take(24)
 
         val displayVariants = buildList {
             aiExpansion?.coreKeywords?.firstOrNull()?.let(::add)
@@ -1196,7 +1241,9 @@ class HalamanRepository(
                     seriesUrl = primarySourceUrl,
                     sourceName = manhwa.sourceNames.firstOrNull() ?: "LuciHub",
                     preferredLanguage = preferredLanguage,
-                    seriesCoverUrl = manhwa.coverUrl
+                    seriesCoverUrl = manhwa.coverUrl,
+                    externalId = manhwa.externalId,
+                    expectedTotalChapters = manhwa.totalChapters
                 )
             else -> emptyList()
         }
@@ -1243,7 +1290,10 @@ class HalamanRepository(
             val livePages = fetcher.fetchMangaDexChapterPages(chapter.id)
             if (livePages.isNotEmpty()) return livePages
         } else if (chapter.externalUrl.startsWith("http", ignoreCase = true)) {
-            val livePanels = fetcher.fetchGenericChapterPages(chapter.externalUrl)
+            val livePanels = fetcher.fetchGenericChapterPages(
+                chapterUrl = chapter.externalUrl,
+                seriesCoverUrl = manhwa.coverUrl
+            )
             if (livePanels.isNotEmpty()) return livePanels
         }
 

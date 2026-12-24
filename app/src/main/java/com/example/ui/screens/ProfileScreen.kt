@@ -19,14 +19,14 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Login
+import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.EmojiEvents
 import androidx.compose.material.icons.rounded.LocalFireDepartment
-import androidx.compose.material.icons.rounded.Login
-import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material.icons.rounded.NightsStay
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Schedule
@@ -147,7 +147,7 @@ fun ProfileScreen(
                             ) {
                                 if (!profile?.photoUrl.isNullOrBlank()) {
                                     AsyncImage(
-                                        model = profile?.photoUrl,
+                                        model = profile.photoUrl,
                                         contentDescription = if (isEn) "Profile photo" else "Foto profil",
                                         contentScale = ContentScale.Crop,
                                         modifier = Modifier.fillMaxSize()
@@ -213,7 +213,7 @@ fun ProfileScreen(
                             StatMiniCard(
                                 label = if (isEn) "Chapters" else "Bab Dibaca",
                                 value = "$chaptersRead",
-                                icon = Icons.Rounded.MenuBook,
+                                icon = Icons.AutoMirrored.Rounded.MenuBook,
                                 modifier = Modifier.weight(1f)
                             )
                             StatMiniCard(
@@ -271,7 +271,7 @@ fun ProfileScreen(
                                     .testTag("profile_google_sign_in_button")
                             ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.Login,
+                                    imageVector = Icons.AutoMirrored.Rounded.Login,
                                     contentDescription = null,
                                     modifier = Modifier.size(18.dp)
                                 )
@@ -680,7 +680,7 @@ private fun StatMiniCard(
 }
 
 private fun badgeIconForKey(key: String): ImageVector = when (key) {
-    "menu_book" -> Icons.Rounded.MenuBook
+    "menu_book" -> Icons.AutoMirrored.Rounded.MenuBook
     "local_fire_department" -> Icons.Rounded.LocalFireDepartment
     "nights_stay" -> Icons.Rounded.NightsStay
     "bookmark" -> Icons.Rounded.Bookmark

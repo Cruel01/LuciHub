@@ -325,4 +325,138 @@ class MultiSourceFetcherIntegrationTest {
         assertEquals(1, res.items.size)
         assertEquals("Sweet Office Romance", res.items.first().title)
     }
+
+    @Test
+    fun `fetchGenericWebsiteChapters pulls full 1 to 72 chapters from HeanCMS API despite partial SSR HTML`() = runTest {
+        val chaptersJson = (1..72).joinToString(",") { num ->
+            """{"id": $num, "chapter_name": "Chapter $num", "chapter_slug": "chapter-$num", "index": $num}"""
+        }
+        val seriesApiJson = """{"id": 55, "series_type": "Comic", "total_chapters": 72, "seasons": [{"chapters": [$chaptersJson]}]}"""
+        val partialSsrHtml = (63..72).joinToString("\n") { num ->
+            """<a href="/series/villainess-life/chapter-$num">Chapter $num</a>"""
+        }
+
+        val fetcher = buildMockFetcher { url ->
+            when {
+                url.contains("api.luacomic.org/series/villainess-life") -> MockHttpReply.Ok(seriesApiJson)
+                url == "https://luacomic.org/series/villainess-life" -> MockHttpReply.Ok("<html><body>$partialSsrHtml</body></html>", contentType = "text/html")
+                else -> MockHttpReply.Ok("404", code = 404, contentType = "text/html")
+            }
+        }
+
+        val chapters = fetcher.fetchGenericWebsiteChapters(
+            manhwaId = "mh_vil",
+            seriesUrl = "https://luacomic.org/series/villainess-life",
+            sourceName = "Luacomic",
+            preferredLanguage = "id"
+        )
+        assertEquals(72, chapters.size)
+        assertEquals(72.0, chapters.first().number, 0.01)
+        assertEquals(1.0, chapters.last().number, 0.01)
+        assertTrue(chapters.last().externalUrl.endsWith("/series/villainess-life/chapter-1"))
+    }
+
+    @Test
+    fun `fetchGenericWebsiteChapters fills chapters 1 to N when HTML only exposes 63 to 72`() = runTest {
+        val partialSsrHtml = (63..72).joinToString("\n") { num ->
+            """<a href="/series/villainess-life/chapter-$num">Chapter $num</a>"""
+        }
+        val fetcher = buildMockFetcher { url ->
+            if (url == "https://luacomic.org/series/villainess-life") {
+                MockHttpReply.Ok("<html><body>$partialSsrHtml</body></html>", contentType = "text/html")
+            } else {
+                MockHttpReply.Ok("404", code = 404, contentType = "text/html")
+            }
+        }
+
+        val chapters = fetcher.fetchGenericWebsiteChapters(
+            manhwaId = "mh_vil",
+            seriesUrl = "https://luacomic.org/series/villainess-life",
+            sourceName = "Luacomic",
+            preferredLanguage = "id"
+        )
+        assertEquals(72, chapters.size)
+        assertEquals(72.0, chapters.first().number, 0.01)
+        assertEquals(1.0, chapters.last().number, 0.01)
+        assertEquals("https://luacomic.org/series/villainess-life/chapter-1", chapters.last().externalUrl)
+    }
+
+    @Test
+    fun `fetchGenericChapterPages accepts uploads CDN URLs and Next image proxies while dropping ads and logos`() = runTest {
+        val html = """
+            <html><body>
+              <img src="https://luacomic.org/assets/discord-logo.png" />
+              <img src="https://luacomic.org/ads/banner.jpg" />
+              <img src="https://media.luacomic.org/uploads/series/villainess/ch-72/01.webp" />
+              <img src="/_next/image?url=https%3A%2F%2Fmedia.luacomic.org%2Fuploads%2Fseries%2Fvillainess%2Fch-72%2F02.webp&w=1080&q=75" />
+              <img data-src="https://media.luacomic.org/uploads/series/villainess/ch-72/03.webp" />
+              <img src="https://media.luacomic.org/uploads/series/villainess/ch-72/04.webp" />
+            </body></html>
+        """.trimIndent()
+        val fetcher = buildMockFetcher { url ->
+            if (url == "https://luacomic.org/series/villainess/chapter-72") {
+                MockHttpReply.Ok(html, contentType = "text/html")
+            } else {
+                MockHttpReply.Ok("404", code = 404, contentType = "text/html")
+            }
+        }
+
+        val pages = fetcher.fetchGenericChapterPages("https://luacomic.org/series/villainess/chapter-72")
+        assertEquals(4, pages.size)
+        assertTrue(pages.any { it.imageUrl?.contains("/uploads/series/villainess/ch-72/01.webp") == true })
+        assertTrue(pages.any { it.imageUrl == "https://media.luacomic.org/uploads/series/villainess/ch-72/02.webp" })
+        assertFalse(pages.any { it.imageUrl?.contains("/ads/") == true || it.imageUrl?.contains("logo") == true })
+    }
+
+    @Test
+    fun `fetchGenericChapterPages extracts chapter_data from HeanCMS JSON API before HTML promo banners`() = runTest {
+        val chapterJson = """
+            {
+              "chapter_data": {
+                "images": [
+                  "https://media.luacomic.org/uploads/ch72/p01.webp",
+                  "https://media.luacomic.org/uploads/ch72/p02.webp",
+                  "https://media.luacomic.org/uploads/ch72/p03.webp",
+                  "https://media.luacomic.org/uploads/ch72/p04.webp"
+                ]
+              }
+            }
+        """.trimIndent()
+        val fetcher = buildMockFetcher { url ->
+            when {
+                url.contains("api.luacomic.org/chapter/villainess-life/chapter-72") -> MockHttpReply.Ok(chapterJson)
+                else -> MockHttpReply.Ok("<html><img src='https://luacomic.org/promo/credit.png'/></html>", contentType = "text/html")
+            }
+        }
+
+        val pages = fetcher.fetchGenericChapterPages("https://luacomic.org/series/villainess-life/chapter-72")
+        assertEquals(4, pages.size)
+        assertEquals("https://media.luacomic.org/uploads/ch72/p01.webp", pages.first().imageUrl)
+    }
+
+    @Test
+    fun `strict novel filter rejects novel markers while keeping manhwa named The Novel's Extra`() = runTest {
+        val fetcher = buildMockFetcher { MockHttpReply.Ok("{}") }
+        assertTrue(
+            fetcher.isNovelEntry(
+                title = "Villainess Story",
+                url = "https://example.org/series/villainess",
+                extraContext = """{"isNovel": true}"""
+            )
+        )
+        assertTrue(
+            fetcher.isNovelEntry(
+                title = "Some Title",
+                url = "https://example.org/novel/some-title"
+            )
+        )
+        assertFalse(
+            fetcher.isNovelEntry(
+                title = "The Novel's Extra",
+                url = "https://example.org/series/the-novels-extra",
+                tags = listOf("Action", "Fantasy"),
+                rawType = "Comic"
+            )
+        )
+    }
 }

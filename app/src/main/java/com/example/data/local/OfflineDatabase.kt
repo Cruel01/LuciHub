@@ -20,6 +20,7 @@ import com.example.data.model.ManhwaItem
 import com.example.data.model.ManhwaSource
 import com.example.data.model.ManhwaStatus
 import com.example.data.model.ReadingProgress
+import com.example.data.model.ReadingShelfStatus
 import com.example.data.model.UserProfile
 import kotlinx.coroutines.flow.Flow
 
@@ -146,7 +147,8 @@ data class GuestManhwaEntity(
     val lastUpdatedMillis: Long = 0L,
     val latestChapterLabel: String = "",
     val recentChaptersSummary: String = "",
-    val altTitlesCsv: String = ""
+    val altTitlesCsv: String = "",
+    val readingStatus: String = ReadingShelfStatus.NONE.name
 ) {
     fun toDomain(): ManhwaItem = ManhwaItem(
         id = id,
@@ -166,6 +168,7 @@ data class GuestManhwaEntity(
         primarySourceId = primarySourceId,
         externalId = externalId,
         favorite = favorite,
+        readingStatus = ReadingShelfStatus.fromRaw(readingStatus).name,
         manualEntry = manualEntry,
         lastUpdatedMillis = lastUpdatedMillis.takeIf { it > 0L } ?: updatedAt,
         latestChapterLabel = latestChapterLabel,
@@ -320,7 +323,7 @@ interface GuestDao {
         GuestBookmarkEntity::class,
         GuestRecommendationEntity::class
     ],
-    version = 4,
+    version = 5,
     exportSchema = false
 )
 abstract class HalamanDatabase : RoomDatabase() {
@@ -337,13 +340,19 @@ abstract class HalamanDatabase : RoomDatabase() {
             }
         }
 
+        internal val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE guest_library ADD COLUMN readingStatus TEXT NOT NULL DEFAULT 'NONE'")
+            }
+        }
+
         fun getInstance(context: Context): HalamanDatabase =
             INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     HalamanDatabase::class.java,
                     "halaman_offline.db"
-                ).addMigrations(MIGRATION_3_4)
+                ).addMigrations(MIGRATION_3_4, MIGRATION_4_5)
                     .fallbackToDestructiveMigration(true)
                     .build()
                     .also { INSTANCE = it }

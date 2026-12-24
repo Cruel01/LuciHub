@@ -30,14 +30,17 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.CompareArrows
+import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Clear
-import androidx.compose.material.icons.rounded.CompareArrows
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.GridView
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.AlertDialog
@@ -70,11 +73,15 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.ui.text.font.FontWeight
 import com.example.core.LocalAppStrings
 import com.example.core.formatRelativeTime
 import com.example.data.model.AdapterType
@@ -83,6 +90,7 @@ import com.example.data.model.ManhwaItem
 import com.example.data.model.ManhwaSource
 import com.example.data.model.ManhwaStatus
 import com.example.data.model.MatchKind
+import com.example.data.model.MatchTier
 import com.example.data.model.SmartSearchCandidate
 import com.example.data.model.SmartSearchGroup
 import com.example.data.model.TitleMatchHelper
@@ -120,13 +128,18 @@ fun ExplorerScreen(
         normalizedGenres: List<String>, sourceName: String, sourceUrl: String
     ) -> Unit,
     onDeleteManhwa: (String) -> Unit,
-    onToggleSourceEnabled: (ManhwaSource, Boolean) -> Unit
+    onToggleSourceEnabled: (ManhwaSource, Boolean) -> Unit,
+    onSaveSmartCandidateAndOpen: (SmartSearchCandidate) -> Unit = onSaveSmartCandidate,
+    onRemoveRecentSearch: (String) -> Unit = {},
+    onClearRecentSearches: () -> Unit = {}
 ) {
     val strings = LocalAppStrings.current
     var editingManhwa by remember { mutableStateOf<ManhwaItem?>(null) }
     var showAddManhwaDialog by remember { mutableStateOf(false) }
     var showFilterSheet by remember { mutableStateOf(false) }
     var showFetchPickerSheet by remember { mutableStateOf(false) }
+    var previewGroup by remember { mutableStateOf<SmartSearchGroup?>(null) }
+    var previewInitialCandidateId by remember { mutableStateOf<String?>(null) }
     val sortedSources = remember(state.sources) { curatedBuiltInSources(state.sources) }
 
     val hasLibraryItems = state.library.isNotEmpty()
@@ -194,6 +207,142 @@ fun ExplorerScreen(
                 )
             }
 
+            // Quick Theme Chips & Recent Search History (shown when search box is empty)
+            if (state.searchQuery.isBlank()) {
+                if (state.preferences.recentSearches.isNotEmpty()) {
+                    item {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 18.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.History,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = if (strings.langCode == "en") "Recent Searches" else "Riwayat Pencarian",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                                TextButton(
+                                    onClick = onClearRecentSearches,
+                                    modifier = Modifier.testTag("explorer_clear_history_button")
+                                ) {
+                                    Text(
+                                        text = if (strings.langCode == "en") "Clear" else "Hapus",
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                }
+                            }
+                            @OptIn(ExperimentalLayoutApi::class)
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                state.preferences.recentSearches.forEach { term ->
+                                    Surface(
+                                        shape = RoundedCornerShape(50.dp),
+                                        color = MaterialTheme.colorScheme.surfaceVariant,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(50.dp))
+                                            .clickable {
+                                                onSearchChange(term)
+                                                onTriggerSmartSearch(term)
+                                            }
+                                            .testTag("explorer_recent_${term.lowercase().replace(' ', '_')}")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(start = 12.dp, end = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                                        ) {
+                                            Text(
+                                                text = term,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            IconButton(
+                                                onClick = { onRemoveRecentSearch(term) },
+                                                modifier = Modifier.size(48.dp)
+                                            ) {
+                                                Icon(
+                                                    Icons.Rounded.Close,
+                                                    contentDescription = "Hapus $term",
+                                                    modifier = Modifier.size(14.dp),
+                                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                item {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 18.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.AutoAwesome,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = if (strings.langCode == "en") "Popular Themes" else "Tema Populer",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        LazyRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            items(CanonicalGenres.QUICK_DISCOVERY_THEMES) { theme ->
+                                FilterChip(
+                                    selected = false,
+                                    onClick = {
+                                        onSearchChange(theme)
+                                        onTriggerSmartSearch(theme)
+                                    },
+                                    shape = RoundedCornerShape(50.dp),
+                                    label = { Text(theme, maxLines = 1) },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                                        labelColor = MaterialTheme.colorScheme.onPrimaryContainer
+                                    ),
+                                    modifier = Modifier.testTag("explorer_theme_${theme.lowercase()}")
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             // Pending Duplicate Review Banner
             if (state.pendingDuplicates.isNotEmpty()) {
                 item {
@@ -212,7 +361,7 @@ fun ExplorerScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Icon(Icons.Rounded.CompareArrows, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer)
+                            Icon(Icons.AutoMirrored.Rounded.CompareArrows, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer)
                             Text(
                                 text = "${state.pendingDuplicates.size} judul duplikat siap dipilih sumbernya",
                                 style = MaterialTheme.typography.labelLarge,
@@ -547,21 +696,61 @@ fun ExplorerScreen(
                         }
                     }
                     if (state.smartSearchResults.isNotEmpty()) {
-                        item {
-                            Text(
-                                text = "Ditemukan ${state.smartSearchResults.size} judul terdekat di situs scanlation",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)
-                            )
+                        val directGroups = state.smartSearchResults.filter { it.matchTier == MatchTier.DIRECT }
+                        val relatedGroups = state.smartSearchResults.filter { it.matchTier == MatchTier.RELATED }
+
+                        if (directGroups.isNotEmpty()) {
+                            item {
+                                SmartSearchSectionHeader(
+                                    title = "Cocok dengan Kata Kunci (${directGroups.size})",
+                                    subtitle = "Judul, alias terjemahan, atau tema yang sesuai langsung",
+                                    accent = true,
+                                    modifier = Modifier
+                                        .padding(horizontal = 20.dp, vertical = 4.dp)
+                                        .testTag("smart_section_direct")
+                                )
+                            }
+                            items(directGroups, key = { "smart_direct_${it.normalizedKey}" }) { group ->
+                                SmartSearchGroupCard(
+                                    group = group,
+                                    onOpenPreview = { selected ->
+                                        previewInitialCandidateId = selected?.candidateId
+                                        previewGroup = group
+                                    },
+                                    modifier = Modifier.padding(horizontal = 18.dp)
+                                )
+                            }
                         }
-                        items(state.smartSearchResults, key = { "smart_${it.normalizedKey}" }) { group ->
-                            SmartSearchGroupCard(
-                                group = group,
-                                savingCandidateId = state.savingSmartCandidateId,
-                                onSelectCandidate = onSaveSmartCandidate,
-                                modifier = Modifier.padding(horizontal = 18.dp)
-                            )
+
+                        if (relatedGroups.isNotEmpty()) {
+                            item {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 20.dp, vertical = 8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    if (directGroups.isNotEmpty()) {
+                                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
+                                    }
+                                    SmartSearchSectionHeader(
+                                        title = "Terkait Tema (${relatedGroups.size})",
+                                        subtitle = "Saran cerita dengan tema mirip — berbeda dari kata kunci utama",
+                                        accent = false,
+                                        modifier = Modifier.testTag("smart_section_related")
+                                    )
+                                }
+                            }
+                            items(relatedGroups, key = { "smart_related_${it.normalizedKey}" }) { group ->
+                                SmartSearchGroupCard(
+                                    group = group,
+                                    onOpenPreview = { selected ->
+                                        previewInitialCandidateId = selected?.candidateId
+                                        previewGroup = group
+                                    },
+                                    modifier = Modifier.padding(horizontal = 18.dp)
+                                )
+                            }
                         }
                     } else {
                         item {
@@ -716,6 +905,28 @@ fun ExplorerScreen(
             onDismiss = onDismissSourcesSheet,
             onToggleEnabled = onToggleSourceEnabled,
             onRestoreDefaults = onRestoreDefaultSources
+        )
+    }
+
+    previewGroup?.let { group ->
+        val alreadySaved = state.library.any { it.normalizedKey == group.normalizedKey }
+        SmartSearchPreviewSheet(
+            group = group,
+            initialCandidateId = previewInitialCandidateId,
+            alreadyInLibrary = alreadySaved,
+            savingCandidateId = state.savingSmartCandidateId,
+            onDismiss = {
+                previewGroup = null
+                previewInitialCandidateId = null
+            },
+            onSaveOnly = { candidate ->
+                onSaveSmartCandidate(candidate)
+            },
+            onSaveAndOpenChapters = { candidate ->
+                previewGroup = null
+                previewInitialCandidateId = null
+                onSaveSmartCandidateAndOpen(candidate)
+            }
         )
     }
 
@@ -947,10 +1158,34 @@ private fun FilterCatalogSheet(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
+private fun SmartSearchSectionHeader(
+    title: String,
+    subtitle: String,
+    accent: Boolean,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+            color = if (accent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+        )
+        Text(
+            text = subtitle,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
 private fun SmartSearchGroupCard(
     group: SmartSearchGroup,
-    savingCandidateId: String?,
-    onSelectCandidate: (SmartSearchCandidate) -> Unit,
+    onOpenPreview: (SmartSearchCandidate?) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val sourceNamesText = remember(group.candidates) {
@@ -963,7 +1198,11 @@ private fun SmartSearchGroupCard(
     Surface(
         shape = RoundedCornerShape(22.dp),
         color = MaterialTheme.colorScheme.surfaceVariant,
-        modifier = modifier.fillMaxWidth()
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(22.dp))
+            .clickable { onOpenPreview(group.candidates.firstOrNull()) }
+            .testTag("smart_card_${group.normalizedKey}")
     ) {
         Column(
             modifier = Modifier.padding(14.dp),
@@ -1002,6 +1241,11 @@ private fun SmartSearchGroupCard(
                                 MaterialTheme.colorScheme.onPrimaryContainer,
                                 null
                             )
+                            MatchKind.RELATED_THEME -> Triple(
+                                MaterialTheme.colorScheme.secondaryContainer,
+                                MaterialTheme.colorScheme.onSecondaryContainer,
+                                BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+                            )
                             MatchKind.FUZZY -> Triple(
                                 MaterialTheme.colorScheme.surface,
                                 MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1034,9 +1278,9 @@ private fun SmartSearchGroupCard(
                     }
                     Text(
                         text = if (group.candidates.size >= 2) {
-                            "Ada di $sourceNamesText — mau pilih yang mana?"
+                            "Ketemu di $sourceNamesText · ketuk untuk preview"
                         } else {
-                            "Ketemu di $sourceNamesText"
+                            "Ketemu di $sourceNamesText · ketuk untuk preview"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.primary
@@ -1067,34 +1311,273 @@ private fun SmartSearchGroupCard(
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 group.candidates.forEach { candidate ->
-                    val isSavingThis = savingCandidateId == candidate.candidateId
                     FilledTonalButton(
-                        onClick = { onSelectCandidate(candidate) },
-                        enabled = savingCandidateId == null,
+                        onClick = { onOpenPreview(candidate) },
                         shape = RoundedCornerShape(50.dp),
                         modifier = Modifier
                             .height(48.dp)
                             .testTag("smart_pick_${candidate.sourceName.lowercase()}")
                     ) {
-                        if (isSavingThis) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(15.dp),
-                                strokeWidth = 2.dp
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                        } else {
-                            Icon(
-                                Icons.Rounded.CheckCircle,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                        }
+                        Icon(
+                            Icons.AutoMirrored.Rounded.MenuBook,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
                         val chSuffix = if (candidate.totalChapters > 0L) " (${candidate.totalChapters} bab)" else ""
-                        Text("Pilih ${candidate.sourceName}$chSuffix", maxLines = 1)
+                        Text("Preview ${candidate.sourceName}$chSuffix", maxLines = 1)
                     }
                 }
             }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+private fun SmartSearchPreviewSheet(
+    group: SmartSearchGroup,
+    initialCandidateId: String?,
+    alreadyInLibrary: Boolean,
+    savingCandidateId: String?,
+    onDismiss: () -> Unit,
+    onSaveOnly: (SmartSearchCandidate) -> Unit,
+    onSaveAndOpenChapters: (SmartSearchCandidate) -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var selectedCandidateId by remember(group.normalizedKey, initialCandidateId) {
+        mutableStateOf(
+            initialCandidateId
+                ?.takeIf { id -> group.candidates.any { it.candidateId == id } }
+                ?: group.candidates.firstOrNull()?.candidateId
+        )
+    }
+    val selected = group.candidates.firstOrNull { it.candidateId == selectedCandidateId }
+        ?: group.candidates.first()
+    val isSaving = savingCandidateId == selected.candidateId
+    val previewGenres = remember(selected, group) {
+        (selected.rawTags + group.genres).map { it.trim() }.filter { it.isNotBlank() }.distinct().take(6)
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .windowInsetsPadding(WindowInsets.navigationBars)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                verticalAlignment = Alignment.Top,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                ManhwaCoverImage(
+                    coverUrl = selected.coverUrl.ifBlank { group.coverUrl },
+                    contentDescription = selected.title,
+                    modifier = Modifier.size(width = 96.dp, height = 136.dp),
+                    cornerRadius = 16
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = selected.title,
+                        style = MaterialTheme.typography.titleLarge,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    if (group.matchLabel.isNotBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(50.dp),
+                            color = if (group.matchTier == MatchTier.DIRECT) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.secondaryContainer
+                            }
+                        ) {
+                            Text(
+                                text = group.matchLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (group.matchTier == MatchTier.DIRECT) {
+                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSecondaryContainer
+                                },
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                    if (selected.author.isNotBlank()) {
+                        Text(
+                            text = selected.author,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = selected.status.label,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        if (selected.totalChapters > 0L) {
+                            Text(
+                                text = "· ${selected.totalChapters} bab",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (selected.rating > 0.0) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Star,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = String.format("%.1f", selected.rating),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                    }
+                    if (alreadyInLibrary) {
+                        Text(
+                            text = "Sudah tersimpan di pustakamu",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.tertiary
+                        )
+                    }
+                }
+            }
+
+            if (group.altTitles.isNotEmpty()) {
+                Text(
+                    text = "Judul lain: ${group.altTitles.take(4).joinToString(" · ")}",
+                    style = MaterialTheme.typography.bodySmall.copy(fontStyle = FontStyle.Italic),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            if (group.candidates.size > 1) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "Pilih Sumber Scanlation",
+                        style = MaterialTheme.typography.titleSmall
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        group.candidates.forEach { c ->
+                            val isSel = c.candidateId == selected.candidateId
+                            FilterChip(
+                                selected = isSel,
+                                onClick = { selectedCandidateId = c.candidateId },
+                                shape = RoundedCornerShape(50.dp),
+                                label = {
+                                    val ch = if (c.totalChapters > 0L) " (${c.totalChapters})" else ""
+                                    Text("${c.sourceName}$ch")
+                                }
+                            )
+                        }
+                    }
+                }
+            } else {
+                Text(
+                    text = "Sumber: ${selected.sourceName}" +
+                        if (selected.latestChapterLabel.isNotBlank()) " · ${selected.latestChapterLabel}" else "",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+
+            if (previewGenres.isNotEmpty()) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    previewGenres.forEach { g ->
+                        Surface(
+                            shape = RoundedCornerShape(50.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant
+                        ) {
+                            Text(
+                                text = g,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = "Sinopsis",
+                    style = MaterialTheme.typography.titleSmall
+                )
+                Text(
+                    text = selected.synopsis.ifBlank {
+                        "Sinopsis belum tersedia dari ${selected.sourceName}. Simpan & lihat bab untuk memuat detail terbaru."
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedButton(
+                    onClick = { onSaveOnly(selected) },
+                    enabled = savingCandidateId == null,
+                    shape = RoundedCornerShape(50.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("preview_save_button")
+                ) {
+                    if (isSaving) {
+                        CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                    } else {
+                        Icon(Icons.Rounded.BookmarkAdd, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Simpan", maxLines = 1)
+                    }
+                }
+                Button(
+                    onClick = { onSaveAndOpenChapters(selected) },
+                    enabled = savingCandidateId == null,
+                    shape = RoundedCornerShape(50.dp),
+                    modifier = Modifier
+                        .weight(1.35f)
+                        .height(48.dp)
+                        .testTag("preview_save_and_open_button")
+                ) {
+                    Icon(Icons.AutoMirrored.Rounded.MenuBook, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Simpan & Lihat Bab", maxLines = 1)
+                }
+            }
+            Spacer(modifier = Modifier.height(12.dp))
         }
     }
 }

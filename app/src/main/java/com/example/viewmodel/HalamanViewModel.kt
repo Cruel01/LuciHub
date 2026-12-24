@@ -9,6 +9,7 @@ import com.example.data.local.LocalResumeEntity
 import com.example.data.local.OfflineChapterEntity
 import com.example.data.model.AdapterType
 import com.example.data.model.AiRecommendation
+import com.example.data.model.BatchDownloadState
 import com.example.data.model.BookmarkEntry
 import com.example.data.model.BulkGetSummary
 import com.example.data.model.ChapterPage
@@ -23,6 +24,7 @@ import com.example.data.model.ReaderPreferences
 import com.example.data.model.ReaderSurfaceMode
 import com.example.data.model.ReadingProgress
 import com.example.data.model.ReadingSession
+import com.example.data.model.ReadingShelfStatus
 import com.example.data.model.SmartSearchCandidate
 import com.example.data.model.SmartSearchGroup
 import com.example.data.model.SourceStatusSummary
@@ -72,7 +74,9 @@ data class ReaderSessionState(
     val initialScrollOffset: Int = 0,
     val loading: Boolean = false,
     val elapsedSessionSeconds: Long = 0L,
-    val error: String? = null
+    val error: String? = null,
+    val nextChapterPreloaded: Boolean = false,
+    val preloadedNextImageUrls: List<String> = emptyList()
 )
 
 data class HalamanUiState(
@@ -103,13 +107,15 @@ data class HalamanUiState(
     val availableUpdate: AppUpdateInfo? = null,
     val isCheckingUpdate: Boolean = false,
     val updateStatusMessage: String? = null,
+    val lastUpdateCheckMillis: Long = 0L,
     val isSearchingGlobal: Boolean = false,
     val smartSearchQuery: String = "",
     val smartSearchHasSearched: Boolean = false,
     val smartSearchResults: List<SmartSearchGroup> = emptyList(),
     val smartSearchStatuses: List<SourceStatusSummary> = emptyList(),
     val smartSearchVariants: List<String> = emptyList(),
-    val savingSmartCandidateId: String? = null
+    val savingSmartCandidateId: String? = null,
+    val batchDownload: BatchDownloadState = BatchDownloadState()
 )
 
 class HalamanViewModel(
@@ -139,6 +145,8 @@ class HalamanViewModel(
     private val _availableUpdate = MutableStateFlow<AppUpdateInfo?>(null)
     private val _isCheckingUpdate = MutableStateFlow(false)
     private val _updateStatusMessage = MutableStateFlow<String?>(null)
+    private val _lastUpdateCheckMillis = MutableStateFlow(0L)
+    private var updatePollingJob: Job? = null
     private val _isSearchingGlobal = MutableStateFlow(false)
     private val _smartSearchQuery = MutableStateFlow("")
     private val _smartSearchHasSearched = MutableStateFlow(false)
@@ -146,6 +154,8 @@ class HalamanViewModel(
     private val _smartSearchStatuses = MutableStateFlow<List<SourceStatusSummary>>(emptyList())
     private val _smartSearchVariants = MutableStateFlow<List<String>>(emptyList())
     private val _savingSmartCandidateId = MutableStateFlow<String?>(null)
+    private val _batchDownload = MutableStateFlow(BatchDownloadState())
+    private var batchDownloadJob: Job? = null
 
     private val _detailChapters = MutableStateFlow<List<ChapterSummary>>(emptyList())
     val detailChapters: StateFlow<List<ChapterSummary>> = _detailChapters.asStateFlow()
@@ -156,6 +166,8 @@ class HalamanViewModel(
     private val _readerState = MutableStateFlow(ReaderSessionState())
     val readerState: StateFlow<ReaderSessionState> = _readerState.asStateFlow()
 
+    private val preloadedChapterPages = LinkedHashMap<String, List<ChapterPage>>()
+    private var preloadJob: Job? = null
     private var timerJob: Job? = null
 
     private fun <T> FlowSafe(flow: kotlinx.coroutines.flow.Flow<T>, fallback: T): kotlinx.coroutines.flow.Flow<T> =
@@ -216,7 +228,8 @@ class HalamanViewModel(
     private data class UpdateFlags(
         val availableUpdate: AppUpdateInfo?,
         val isChecking: Boolean,
-        val statusMsg: String?
+        val statusMsg: String?,
+        val lastCheckedMillis: Long
     )
 
     private data class SmartSearchState(
@@ -233,6 +246,7 @@ class HalamanViewModel(
         _availableUpdate,
         _isCheckingUpdate,
         _updateStatusMessage,
+        _lastUpdateCheckMillis,
         ::UpdateFlags
     )
 
@@ -291,18 +305,25 @@ class HalamanViewModel(
         initialValue = HalamanUiState(isGuest = isGuest)
     )
 
-    val uiState: StateFlow<HalamanUiState> = combine(baseUiState, updateFlagsFlow, smartSearchFlow) { base, upd, smart ->
+    val uiState: StateFlow<HalamanUiState> = combine(
+        baseUiState,
+        updateFlagsFlow,
+        smartSearchFlow,
+        _batchDownload
+    ) { base, upd, smart, batch ->
         base.copy(
             availableUpdate = upd.availableUpdate,
             isCheckingUpdate = upd.isChecking,
             updateStatusMessage = upd.statusMsg,
+            lastUpdateCheckMillis = upd.lastCheckedMillis,
             isSearchingGlobal = smart.isSearching,
             smartSearchQuery = smart.query,
             smartSearchHasSearched = smart.hasSearched,
             smartSearchResults = smart.results,
             smartSearchStatuses = smart.statuses,
             smartSearchVariants = smart.variants,
-            savingSmartCandidateId = smart.savingCandidateId
+            savingSmartCandidateId = smart.savingCandidateId,
+            batchDownload = batch
         )
     }.stateIn(
         scope = viewModelScope,
@@ -320,11 +341,8 @@ class HalamanViewModel(
                 repository.ensureDefaultSourcesPresent(currentSources)
             }
         }
-        viewModelScope.launch {
-            val initialPrefs = prefsRepository.preferencesFlow.first()
-            if (initialPrefs.githubReleasesRepo.isNotBlank()) {
-                checkForAppUpdate(silentIfCurrent = true, overrideRepo = initialPrefs.githubReleasesRepo)
-            }
+        if (BuildConfig.GITHUB_RELEASES_REPO.isNotBlank()) {
+            checkForAppUpdate(silentIfCurrent = true)
         }
     }
 
@@ -360,6 +378,12 @@ class HalamanViewModel(
         _smartSearchResults.value = emptyList()
         _smartSearchStatuses.value = emptyList()
         _smartSearchVariants.value = emptyList()
+    }
+    fun removeRecentSearch(query: String) {
+        viewModelScope.launch { prefsRepository.removeRecentSearch(query) }
+    }
+    fun clearRecentSearches() {
+        viewModelScope.launch { prefsRepository.clearRecentSearches() }
     }
     fun clearAiError() { _aiError.value = null }
     fun clearSyncReport() { _syncReport.value = null }
@@ -404,23 +428,41 @@ class HalamanViewModel(
     fun setChapterPageSize(size: Int) {
         viewModelScope.launch { prefsRepository.setChapterPageSize(size) }
     }
-    fun setGithubReleasesRepo(repo: String) {
-        viewModelScope.launch {
-            val clean = updateChecker.normalizeRepoSlug(repo).ifBlank { repo.trim() }
-            prefsRepository.setGithubReleasesRepo(clean)
-            if (clean.isNotBlank()) {
-                checkForAppUpdate(silentIfCurrent = false, overrideRepo = clean)
-            }
-        }
-    }
     fun dismissUpdateNotice() {
         _availableUpdate.value = null
     }
+
+    /**
+     * Runs an immediate silent check if returning to foreground after a brief debounce,
+     * then keeps polling every 30 minutes while the app stays active.
+     */
+    fun startRealtimeUpdateChecks() {
+        stopRealtimeUpdateChecks()
+        val repo = BuildConfig.GITHUB_RELEASES_REPO.trim()
+        if (repo.isBlank()) return
+        updatePollingJob = viewModelScope.launch {
+            val now = System.currentTimeMillis()
+            val last = _lastUpdateCheckMillis.value
+            if (last == 0L || now - last >= 60_000L) {
+                checkForAppUpdate(silentIfCurrent = true)
+            }
+            while (true) {
+                delay(30L * 60L * 1000L)
+                checkForAppUpdate(silentIfCurrent = true)
+            }
+        }
+    }
+
+    fun stopRealtimeUpdateChecks() {
+        updatePollingJob?.cancel()
+        updatePollingJob = null
+    }
+
     fun checkForAppUpdate(silentIfCurrent: Boolean = false, overrideRepo: String? = null) {
-        val targetRepo = (overrideRepo ?: uiState.value.preferences.githubReleasesRepo).trim()
+        val targetRepo = (overrideRepo ?: BuildConfig.GITHUB_RELEASES_REPO).trim()
         if (targetRepo.isBlank()) {
             if (!silentIfCurrent) {
-                _updateStatusMessage.value = "Isi repositori GitHub (format: owner/repo) dulu."
+                _updateStatusMessage.value = "Build lokal belum terhubung ke repo rilis GitHub Actions."
             }
             return
         }
@@ -429,6 +471,7 @@ class HalamanViewModel(
             _isCheckingUpdate.value = true
             if (!silentIfCurrent) _updateStatusMessage.value = "Memeriksa rilis terbaru di GitHub..."
             val result = updateChecker.checkLatestRelease(targetRepo, BuildConfig.VERSION_NAME)
+            _lastUpdateCheckMillis.value = System.currentTimeMillis()
             result.onSuccess { info ->
                 if (info.isUpdateAvailable) {
                     _availableUpdate.value = info
@@ -533,6 +576,24 @@ class HalamanViewModel(
         }
     }
 
+    fun updateReadingStatus(item: ManhwaItem, newStatus: ReadingShelfStatus) {
+        val next = if (item.readingShelfStatus() == newStatus) ReadingShelfStatus.NONE else newStatus
+        viewModelScope.launch {
+            repository.updateReadingStatus(item, next)
+                .onSuccess {
+                    val msg = if (next == ReadingShelfStatus.NONE) {
+                        "Status rak baca dihapus."
+                    } else {
+                        "Masuk ke rak: ${next.displayLabel(isEn = uiState.value.preferences.appLanguage == "en")}"
+                    }
+                    _messages.tryEmit(msg)
+                }
+                .onFailure {
+                    _messages.tryEmit(it.localizedMessage ?: "Gagal memperbarui status baca.")
+                }
+        }
+    }
+
     fun deleteBookmark(bookmarkId: String) {
         viewModelScope.launch {
             repository.deleteBookmark(bookmarkId)
@@ -587,6 +648,7 @@ class HalamanViewModel(
         val clean = query.trim()
         if (clean.isBlank() || _isSearchingGlobal.value) return
         viewModelScope.launch {
+            prefsRepository.addRecentSearch(clean)
             _isSearchingGlobal.value = true
             _smartSearchQuery.value = clean
             _smartSearchHasSearched.value = true
@@ -714,6 +776,63 @@ class HalamanViewModel(
         }
     }
 
+    fun downloadChaptersBatch(manhwa: ManhwaItem, chapters: List<ChapterSummary>) {
+        val targets = chapters.filter { !it.offlineSaved }.distinctBy { it.id }
+        if (targets.isEmpty()) {
+            _messages.tryEmit("Semua bab yang dipilih sudah tersimpan offline.")
+            return
+        }
+        batchDownloadJob?.cancel()
+        batchDownloadJob = viewModelScope.launch {
+            var completed = 0
+            var failed = 0
+            _batchDownload.value = BatchDownloadState(
+                active = true,
+                manhwaId = manhwa.id,
+                completed = 0,
+                total = targets.size,
+                failed = 0,
+                currentChapterTitle = targets.first().title
+            )
+            try {
+                for (ch in targets) {
+                    _batchDownload.value = _batchDownload.value.copy(
+                        currentChapterTitle = ch.title,
+                        completed = completed,
+                        failed = failed
+                    )
+                    val res = repository.downloadChapterOffline(manhwa, ch)
+                    if (res.isSuccess) {
+                        completed++
+                        _detailChapters.value = _detailChapters.value.map {
+                            if (it.id == ch.id) it.copy(offlineSaved = true) else it
+                        }
+                    } else {
+                        failed++
+                    }
+                }
+                _messages.tryEmit(
+                    if (failed == 0) {
+                        "$completed bab siap dibaca offline!"
+                    } else {
+                        "Selesai: $completed berhasil, $failed gagal diunduh."
+                    }
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } finally {
+                _batchDownload.value = BatchDownloadState()
+            }
+        }
+    }
+
+    fun cancelBatchDownload() {
+        batchDownloadJob?.cancel()
+        batchDownloadJob = null
+        _batchDownload.value = BatchDownloadState()
+        _messages.tryEmit("Unduhan massal dibatalkan.")
+    }
+
     fun deleteOfflineChapter(chapterKey: String) {
         viewModelScope.launch {
             repository.deleteOfflineChapter(chapterKey)
@@ -747,7 +866,8 @@ class HalamanViewModel(
                 pageCount = 4
             )
 
-            val pages = repository.loadChapterPages(manhwa, targetChapter)
+            val cacheKey = "${manhwa.id}__${targetChapter.id}"
+            val pages = preloadedChapterPages[cacheKey] ?: repository.loadChapterPages(manhwa, targetChapter)
             val resumePage = when {
                 localResume != null && localResume.chapterId == targetChapter.id -> localResume.lastPageIndex
                 cloudResume != null && cloudResume.chapterId == targetChapter.id -> cloudResume.lastPageIndex.toInt()
@@ -764,17 +884,42 @@ class HalamanViewModel(
                 currentPageIndex = resumePage,
                 initialScrollOffset = resumeScroll,
                 loading = false,
-                elapsedSessionSeconds = 0L
+                elapsedSessionSeconds = 0L,
+                nextChapterPreloaded = false,
+                preloadedNextImageUrls = emptyList()
             )
             startReaderTimer()
+            preloadNextChapter(manhwa, chapters, targetChapter)
         }
     }
 
     fun switchReaderChapter(chapter: ChapterSummary) {
-        val manhwa = _readerState.value.manhwa ?: return
+        val currentState = _readerState.value
+        val manhwa = currentState.manhwa ?: return
         saveCurrentProgressNow(completed = false)
+        val cacheKey = "${manhwa.id}__${chapter.id}"
+        val cachedPages = preloadedChapterPages[cacheKey]
+        if (cachedPages != null) {
+            _readerState.value = currentState.copy(
+                activeChapter = chapter,
+                pages = cachedPages,
+                currentPageIndex = 0,
+                initialScrollOffset = 0,
+                loading = false,
+                error = null,
+                nextChapterPreloaded = false,
+                preloadedNextImageUrls = emptyList()
+            )
+            preloadNextChapter(manhwa, currentState.chapters, chapter)
+            return
+        }
         viewModelScope.launch {
-            _readerState.value = _readerState.value.copy(loading = true, error = null)
+            _readerState.value = _readerState.value.copy(
+                loading = true,
+                error = null,
+                nextChapterPreloaded = false,
+                preloadedNextImageUrls = emptyList()
+            )
             val pages = repository.loadChapterPages(manhwa, chapter)
             _readerState.value = _readerState.value.copy(
                 activeChapter = chapter,
@@ -783,6 +928,49 @@ class HalamanViewModel(
                 initialScrollOffset = 0,
                 loading = false
             )
+            preloadNextChapter(manhwa, _readerState.value.chapters, chapter)
+        }
+    }
+
+    private fun preloadNextChapter(
+        manhwa: ManhwaItem,
+        chapters: List<ChapterSummary>,
+        activeChapter: ChapterSummary
+    ) {
+        preloadJob?.cancel()
+        val idx = chapters.indexOfFirst { it.id == activeChapter.id }
+        val next = if (idx > 0) chapters[idx - 1] else return
+        val key = "${manhwa.id}__${next.id}"
+        preloadedChapterPages[key]?.let { existing ->
+            val urls = existing.mapNotNull { it.imageUrl?.takeIf { u -> u.isNotBlank() } }.take(6)
+            _readerState.value = _readerState.value.copy(
+                nextChapterPreloaded = true,
+                preloadedNextImageUrls = urls
+            )
+            return
+        }
+        preloadJob = viewModelScope.launch {
+            try {
+                val nextPages = repository.loadChapterPages(manhwa, next)
+                if (nextPages.isNotEmpty()) {
+                    if (preloadedChapterPages.size >= 2) {
+                        val oldestKey = preloadedChapterPages.keys.firstOrNull()
+                        if (oldestKey != null) preloadedChapterPages.remove(oldestKey)
+                    }
+                    preloadedChapterPages[key] = nextPages
+                    val urls = nextPages.mapNotNull { it.imageUrl?.takeIf { u -> u.isNotBlank() } }.take(6)
+                    if (_readerState.value.activeChapter?.id == activeChapter.id) {
+                        _readerState.value = _readerState.value.copy(
+                            nextChapterPreloaded = true,
+                            preloadedNextImageUrls = urls
+                        )
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Silent background preload failure
+            }
         }
     }
 
@@ -792,6 +980,11 @@ class HalamanViewModel(
         val clamped = pageIndex.coerceIn(0, maxIdx)
         if (clamped != state.currentPageIndex) {
             _readerState.value = state.copy(currentPageIndex = clamped, initialScrollOffset = scrollOffset)
+            val manhwa = state.manhwa
+            val active = state.activeChapter
+            if (manhwa != null && active != null && !state.nextChapterPreloaded && clamped >= maxIdx / 2) {
+                preloadNextChapter(manhwa, state.chapters, active)
+            }
         }
     }
 
@@ -873,6 +1066,8 @@ class HalamanViewModel(
 
     override fun onCleared() {
         stopReaderTimer()
+        preloadJob?.cancel()
+        batchDownloadJob?.cancel()
         super.onCleared()
     }
 

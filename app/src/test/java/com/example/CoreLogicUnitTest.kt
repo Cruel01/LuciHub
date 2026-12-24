@@ -148,6 +148,36 @@ class CoreLogicUnitTest {
         assertEquals("Na Honjaman Level Up", merged.first())
     }
 
+    @Test
+    fun `reincarnation query separates DIRECT reincarnation match from RELATED regression trope`() {
+        val related = TitleMatchHelper.extractLocalRelatedThemes("reincarnation")
+        assertTrue("Expected regression in related tropes: $related", related.contains("regression"))
+
+        val direct = TitleMatchHelper.scoreCandidate(
+            originalQuery = "reincarnation",
+            expandedVariants = emptyList(),
+            candidateTitle = "Swordmaster's Youngest Son",
+            synopsis = "Born again into a famous sword family after betrayal.",
+            rawTags = listOf("Reincarnation", "Action"),
+            relatedThemes = related
+        )
+        assertEquals(com.example.data.model.MatchTier.DIRECT, direct.tier)
+        assertTrue(direct.badgeLabel.contains("Reincarnation", ignoreCase = true))
+
+        val relatedHit = TitleMatchHelper.scoreCandidate(
+            originalQuery = "reincarnation",
+            expandedVariants = emptyList(),
+            candidateTitle = "Return of the Iron-Blooded Hound",
+            synopsis = "A hound sent back in time to take revenge.",
+            rawTags = listOf("Regression", "Action"),
+            relatedThemes = related
+        )
+        assertEquals(com.example.data.model.MatchTier.RELATED, relatedHit.tier)
+        assertEquals(MatchKind.RELATED_THEME, relatedHit.kind)
+        assertTrue("Expected Terkait Tema badge, got ${relatedHit.badgeLabel}", relatedHit.badgeLabel.startsWith("Terkait Tema"))
+        assertTrue("DIRECT match must outrank RELATED match", direct.score > relatedHit.score)
+    }
+
     // --- Models & Curation Regression ---
 
     @Test

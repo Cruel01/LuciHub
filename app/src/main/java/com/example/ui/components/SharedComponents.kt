@@ -26,8 +26,13 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.CompareArrows
+import androidx.compose.material.icons.automirrored.rounded.Login
+import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material.icons.outlined.Home
@@ -36,14 +41,11 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.CompareArrows
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.LightMode
-import androidx.compose.material.icons.rounded.Login
-import androidx.compose.material.icons.rounded.Logout
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
@@ -655,7 +657,7 @@ fun DuplicateReviewSheet(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Icon(Icons.Rounded.CompareArrows, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Icon(Icons.AutoMirrored.Rounded.CompareArrows, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                 Text(strings.duplicateReviewTitle, style = MaterialTheme.typography.headlineSmall)
             }
             Text(
@@ -886,11 +888,14 @@ fun SettingsBottomSheet(
     onToggleLanguage: () -> Unit = {},
     isCheckingUpdate: Boolean = false,
     updateStatusMessage: String? = null,
-    onSaveGithubRepo: (String) -> Unit = {},
-    onCheckForUpdate: () -> Unit = {}
+    onCheckForUpdate: () -> Unit = {},
+    realtimeRepoSlug: String = "",
+    lastUpdateCheckLabel: String? = null
 ) {
     val isEn = prefs.appLanguage == "en"
-    var repoInput by remember(prefs.githubReleasesRepo) { mutableStateOf(prefs.githubReleasesRepo) }
+    var fontSizeInput by remember(prefs.readerFontSizeSp.toInt()) {
+        mutableStateOf(prefs.readerFontSizeSp.toInt().toString())
+    }
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         containerColor = MaterialTheme.colorScheme.surface,
@@ -1031,14 +1036,55 @@ fun SettingsBottomSheet(
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.6f))
 
-            Text(
-                text = "Ukuran Font Reader (${prefs.readerFontSizeSp.toInt()} sp)",
-                style = MaterialTheme.typography.titleSmall
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = if (isEn) "Reader Font Size" else "Ukuran Font Reader",
+                    style = MaterialTheme.typography.titleSmall,
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedTextField(
+                    value = fontSizeInput,
+                    onValueChange = { raw ->
+                        val digits = raw.filter(Char::isDigit).take(2)
+                        fontSizeInput = digits
+                        val parsed = digits.toIntOrNull()
+                        if (parsed != null && parsed in 14..28) {
+                            onFontSizeChange(parsed.toFloat())
+                        }
+                    },
+                    singleLine = true,
+                    suffix = {
+                        Text(
+                            "sp",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    supportingText = null,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .width(104.dp)
+                        .testTag("settings_font_size_input")
+                )
+            }
             Slider(
                 value = prefs.readerFontSizeSp,
-                onValueChange = onFontSizeChange,
-                valueRange = 14f..28f
+                onValueChange = { next ->
+                    fontSizeInput = next.toInt().toString()
+                    onFontSizeChange(next)
+                },
+                valueRange = 14f..28f,
+                modifier = Modifier.testTag("settings_font_size_slider")
+            )
+            Text(
+                text = if (isEn) "Range 14–28 sp (type number or drag slider)" else "Rentang 14–28 sp (ketik angka atau geser)",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
             Text(
@@ -1055,37 +1101,24 @@ fun SettingsBottomSheet(
                         onClick = { onSurfaceModeChange(surface) },
                         shape = RoundedCornerShape(50.dp),
                         label = { Text(surface.label, style = MaterialTheme.typography.labelSmall, maxLines = 1) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                            selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
+                        ),
                         modifier = Modifier.weight(1f)
                     )
                 }
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Sembunyikan tombol saat scroll", style = MaterialTheme.typography.titleSmall)
-                    Text(
-                        "Mencegah salah tekan saat membaca naik-turun",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Switch(
-                    checked = prefs.hideControlsOnScroll,
-                    onCheckedChange = onHideControlsOnScrollChange
-                )
-            }
-
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.6f))
 
-            // GitHub Releases Update Checker
+            // Realtime GitHub Releases Update Checker (no manual repo input)
             Surface(
                 shape = RoundedCornerShape(20.dp),
                 color = MaterialTheme.colorScheme.surfaceVariant,
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("settings_update_card")
             ) {
                 Column(
                     modifier = Modifier.padding(14.dp),
@@ -1106,7 +1139,7 @@ fun SettingsBottomSheet(
                                 tint = MaterialTheme.colorScheme.primary
                             )
                             Text(
-                                text = if (isEn) "App Updates (GitHub)" else "Pembaruan Aplikasi (GitHub)",
+                                text = if (isEn) "Realtime App Updates" else "Pembaruan Otomatis (GitHub)",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
@@ -1124,17 +1157,25 @@ fun SettingsBottomSheet(
                         }
                     }
 
-                    OutlinedTextField(
-                        value = repoInput,
-                        onValueChange = { repoInput = it },
-                        label = { Text(if (isEn) "GitHub Repo (owner/repo)" else "Repo GitHub (owner/repo)") },
-                        placeholder = { Text("contoh: user/lucihub") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(18.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("settings_github_repo_input")
+                    Text(
+                        text = if (realtimeRepoSlug.isNotBlank()) {
+                            if (isEn) "Auto-checks on launch, resume, and every 30 min."
+                            else "Dicek otomatis saat dibuka, kembali aktif, dan tiap 30 menit."
+                        } else {
+                            if (isEn) "Auto-update activates automatically on GitHub Actions release builds."
+                            else "Terhubung otomatis pada APK rilis dari GitHub Actions."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+
+                    if (!lastUpdateCheckLabel.isNullOrBlank()) {
+                        Text(
+                            text = if (isEn) "Last checked: $lastUpdateCheckLabel" else "Terakhir dicek: $lastUpdateCheckLabel",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1142,14 +1183,7 @@ fun SettingsBottomSheet(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Button(
-                            onClick = {
-                                val trimmed = repoInput.trim()
-                                if (trimmed != prefs.githubReleasesRepo.trim()) {
-                                    onSaveGithubRepo(trimmed)
-                                } else {
-                                    onCheckForUpdate()
-                                }
-                            },
+                            onClick = onCheckForUpdate,
                             enabled = !isCheckingUpdate,
                             shape = RoundedCornerShape(50.dp),
                             modifier = Modifier
@@ -1175,7 +1209,7 @@ fun SettingsBottomSheet(
                                 text = if (isCheckingUpdate) {
                                     if (isEn) "Checking..." else "Memeriksa..."
                                 } else {
-                                    if (isEn) "Check Update" else "Cek Update"
+                                    if (isEn) "Check Now" else "Cek Update Sekarang"
                                 }
                             )
                         }
@@ -1206,7 +1240,7 @@ fun SettingsBottomSheet(
                         .testTag("settings_google_sign_in_button")
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.Login,
+                        imageVector = Icons.AutoMirrored.Rounded.Login,
                         contentDescription = null,
                         modifier = Modifier.size(18.dp)
                     )
@@ -1227,7 +1261,7 @@ fun SettingsBottomSheet(
                     .testTag("sign_out_button")
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.Logout,
+                    imageVector = Icons.AutoMirrored.Rounded.Logout,
                     contentDescription = null,
                     modifier = Modifier.size(18.dp)
                 )

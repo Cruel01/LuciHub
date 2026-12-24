@@ -35,6 +35,23 @@ enum class ManhwaStatus(val label: String) {
     }
 }
 
+enum class ReadingShelfStatus(val labelId: String, val labelEn: String) {
+    NONE("Belum Diatur", "Unset"),
+    READING("Sedang Dibaca", "Reading"),
+    PLAN_TO_READ("Rencana Baca", "Plan to Read"),
+    COMPLETED("Selesai", "Completed"),
+    ON_HOLD("Ditunda", "On Hold");
+
+    fun displayLabel(isEn: Boolean = false): String = if (isEn) labelEn else labelId
+
+    companion object {
+        val SHELVES = listOf(READING, PLAN_TO_READ, COMPLETED, ON_HOLD)
+
+        fun fromRaw(raw: String?): ReadingShelfStatus =
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: NONE
+    }
+}
+
 enum class BookmarkType {
     TITLE,
     PAGE;
@@ -97,6 +114,17 @@ object CanonicalGenres {
         "Comedy",
         "Murim",
         "Slice of Life"
+    )
+
+    val QUICK_DISCOVERY_THEMES = listOf(
+        "Reincarnation",
+        "Regression",
+        "Murim",
+        "Villainess",
+        "Dungeon",
+        "System",
+        "Academy",
+        "Returner"
     )
 }
 
@@ -171,6 +199,7 @@ data class ManhwaItem(
     val primarySourceId: String = "",
     val externalId: String = "",
     val favorite: Boolean = false,
+    val readingStatus: String = ReadingShelfStatus.NONE.name,
     val manualEntry: Boolean = false,
     val lastUpdatedMillis: Long = 0L,
     val latestChapterLabel: String = "",
@@ -179,6 +208,7 @@ data class ManhwaItem(
     @ServerTimestamp val updatedAt: Timestamp? = null
 ) {
     fun statusEnum(): ManhwaStatus = ManhwaStatus.fromRaw(status)
+    fun readingShelfStatus(): ReadingShelfStatus = ReadingShelfStatus.fromRaw(readingStatus)
     fun effectiveGenres(): List<String> =
         normalizedGenres.ifEmpty { rawTags.take(6) }
 
@@ -292,7 +322,17 @@ data class ReaderPreferences(
     val hideControlsOnScroll: Boolean = true,
     val appLanguage: String = "id",
     val chapterPageSize: Int = 20,
-    val githubReleasesRepo: String = ""
+    val githubReleasesRepo: String = "",
+    val recentSearches: List<String> = emptyList()
+)
+
+data class BatchDownloadState(
+    val active: Boolean = false,
+    val manhwaId: String = "",
+    val completed: Int = 0,
+    val total: Int = 0,
+    val failed: Int = 0,
+    val currentChapterTitle: String = ""
 )
 
 // --- Gamification Badges ---
@@ -537,7 +577,9 @@ data class SmartSearchCandidate(
     val altTitles: List<String> = emptyList(),
     val matchScore: Double = 0.0,
     val matchKind: MatchKind = MatchKind.FUZZY,
-    val matchLabel: String = ""
+    val matchLabel: String = "",
+    val matchTier: MatchTier = MatchTier.DIRECT,
+    val relatedThemeLabel: String = ""
 )
 
 data class SmartSearchGroup(
@@ -549,7 +591,9 @@ data class SmartSearchGroup(
     val altTitles: List<String> = emptyList(),
     val matchScore: Double = 0.0,
     val matchKind: MatchKind = MatchKind.FUZZY,
-    val matchLabel: String = ""
+    val matchLabel: String = "",
+    val matchTier: MatchTier = MatchTier.DIRECT,
+    val relatedThemeLabel: String = ""
 )
 
 data class SmartSearchOutcome(

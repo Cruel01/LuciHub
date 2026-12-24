@@ -56,7 +56,8 @@ data class AiRecommendationDraft(
 data class TitleQueryExpansion(
     val primaryVariants: List<String>,
     val coreKeywords: List<String>,
-    val allAliases: List<String>
+    val allAliases: List<String>,
+    val relatedThemes: List<String> = emptyList()
 )
 
 class GeminiAiService {
@@ -144,8 +145,12 @@ class GeminiAiService {
                 description = "Up to 3 original/romanized titles if known"
             ),
             "coreKeywords" to Schema.array(
-                items = Schema.string(description = "Short 2-3 word distinctive English keyword phrase for site search"),
-                description = "Up to 3 short search phrases such as 'golden spoon'"
+                items = Schema.string(description = "Short 1-3 word distinctive English keyword phrase with the EXACT same meaning/title as query"),
+                description = "Up to 3 short search phrases such as 'golden spoon' or exact synonym of the query"
+            ),
+            "relatedThemes" to Schema.array(
+                items = Schema.string(description = "Closely related but DIFFERENT story trope/theme keyword for secondary discovery"),
+                description = "Up to 3 related trope keywords (example: if query is 'reincarnation', put 'regression', 'transmigration', 'second chance' here — NEVER inside officialTitles or coreKeywords)"
             )
         )
     )
@@ -358,9 +363,10 @@ class GeminiAiService {
                 Input title query: "$clean"
 
                 Return JSON with:
-                - officialTitles: up to 5 well-known English official or alternate fan-translation titles (example: if user types "here come the golden spoon", include "Say Ah, The Golden Spoon Is Entering", "Here Comes the Silver Spoon", etc.)
+                - officialTitles: up to 5 well-known English official or alternate fan-translation titles that match this exact comic (example: if user types "here come the golden spoon", include "Say Ah, The Golden Spoon Is Entering")
                 - koreanOrRomanized: up to 3 original/romanized titles if known
-                - coreKeywords: up to 3 short 1-3 word distinctive English keyword phrases that reliably match across translations (example: "golden spoon")
+                - coreKeywords: up to 3 short 1-3 word distinctive English phrases with the SAME meaning as the query (do NOT mix different tropes like putting "regression" when the user asked "reincarnation")
+                - relatedThemes: up to 3 closely related but DISTINCT story trope/theme words for secondary discovery (example: if query is "reincarnation", include "regression", "transmigration", "second chance"; leave empty if the query is a very specific proper noun title)
 
                 Do not invent unrelated series. Keep entries concise.
             """.trimIndent()
@@ -386,12 +392,14 @@ class GeminiAiService {
             val official = readArr("officialTitles").take(5)
             val original = readArr("koreanOrRomanized").take(3)
             val keywords = readArr("coreKeywords").take(3)
+            val relatedThemes = readArr("relatedThemes").take(3)
             val all = (official + original).distinct().take(8)
             Result.success(
                 TitleQueryExpansion(
                     primaryVariants = official,
                     coreKeywords = keywords,
-                    allAliases = all
+                    allAliases = all,
+                    relatedThemes = relatedThemes
                 )
             )
         } catch (e: TimeoutCancellationException) {

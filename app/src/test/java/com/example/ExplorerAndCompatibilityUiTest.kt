@@ -16,15 +16,28 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import com.example.core.AppStrings
 import com.example.core.LocalAppStrings
+import com.example.data.model.ChapterPage
+import com.example.data.model.ChapterSummary
 import com.example.data.model.ManhwaItem
 import com.example.data.model.ManhwaStatus
 import com.example.data.model.MatchKind
+import com.example.data.model.MatchTier
+import com.example.data.model.ReaderPreferences
+import com.example.data.model.ReadingShelfStatus
 import com.example.data.model.SmartSearchCandidate
 import com.example.data.model.SmartSearchGroup
 import com.example.data.model.curatedBuiltInSources
+import com.example.ui.components.SettingsBottomSheet
+import com.example.ui.screens.DetailScreen
 import com.example.ui.screens.ExplorerScreen
+import com.example.ui.screens.LibraryScreen
+import com.example.ui.screens.ReaderScreen
 import com.example.ui.theme.HalamanTheme
 import com.example.viewmodel.HalamanUiState
+import com.example.viewmodel.ReaderSessionState
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.performTextClearance
+import androidx.compose.ui.test.performTextInput
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -57,6 +70,7 @@ class ExplorerAndCompatibilityUiTest {
         heightDp: Int = 844,
         onTriggerSmartSearch: (String) -> Unit = {},
         onSaveSmartCandidate: (SmartSearchCandidate) -> Unit = {},
+        onSaveSmartCandidateAndOpen: (SmartSearchCandidate) -> Unit = onSaveSmartCandidate,
         onToggleSourceEnabled: (com.example.data.model.ManhwaSource, Boolean) -> Unit = { _, _ -> }
     ) {
         composeTestRule.setContent {
@@ -87,7 +101,8 @@ class ExplorerAndCompatibilityUiTest {
                             onToggleFavorite = {},
                             onSaveManhwa = { _, _, _, _, _, _, _, _, _, _, _, _ -> },
                             onDeleteManhwa = {},
-                            onToggleSourceEnabled = onToggleSourceEnabled
+                            onToggleSourceEnabled = onToggleSourceEnabled,
+                            onSaveSmartCandidateAndOpen = onSaveSmartCandidateAndOpen
                         )
                     }
                 }
@@ -129,7 +144,8 @@ class ExplorerAndCompatibilityUiTest {
             matchKind = candidate.matchKind,
             matchLabel = candidate.matchLabel
         )
-        var picked: SmartSearchCandidate? = null
+        var savedOnly: SmartSearchCandidate? = null
+        var savedAndOpened: SmartSearchCandidate? = null
         val uiState = HalamanUiState(
             sources = curatedBuiltInSources(emptyList()),
             searchQuery = "here come the golden spoon",
@@ -142,7 +158,8 @@ class ExplorerAndCompatibilityUiTest {
         renderExplorer(
             state = uiState,
             darkTheme = false,
-            onSaveSmartCandidate = { picked = it }
+            onSaveSmartCandidate = { savedOnly = it },
+            onSaveSmartCandidateAndOpen = { savedAndOpened = it }
         )
 
         composeTestRule.onNodeWithText("golden spoon", useUnmergedTree = true)
@@ -151,12 +168,109 @@ class ExplorerAndCompatibilityUiTest {
         composeTestRule.onNodeWithText("Alias · Here Comes the Golden Spoon", useUnmergedTree = true)
             .performScrollTo()
             .assertIsDisplayed()
+        // Tapping source pill opens PREVIEW sheet first (must NOT save yet!)
         composeTestRule.onNodeWithTag("smart_pick_valirscan")
             .performScrollTo()
             .assertHeightIsAtLeast(48.dp)
             .performClick()
         composeTestRule.waitForIdle()
-        assertEquals(candidate.candidateId, picked?.candidateId)
+        assertEquals("Preview must open before saving", null, savedOnly)
+        composeTestRule.onNodeWithText("A prince story").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("preview_save_button")
+            .performScrollTo()
+            .assertHeightIsAtLeast(48.dp)
+            .performClick()
+        composeTestRule.waitForIdle()
+        assertEquals(candidate.candidateId, savedOnly?.candidateId)
+
+        composeTestRule.onNodeWithTag("preview_save_and_open_button")
+            .performScrollTo()
+            .assertHeightIsAtLeast(48.dp)
+            .performClick()
+        composeTestRule.waitForIdle()
+        assertEquals(candidate.candidateId, savedAndOpened?.candidateId)
+    }
+
+    @Test
+    fun `smart search displays direct category before related theme category in one list`() {
+        val direct = SmartSearchGroup(
+            normalizedKey = "reincarnated archmage",
+            displayTitle = "Reincarnated Archmage",
+            coverUrl = "",
+            genres = listOf("Reincarnation"),
+            candidates = listOf(
+                SmartSearchCandidate(
+                    candidateId = "c1",
+                    title = "Reincarnated Archmage",
+                    normalizedKey = "reincarnated archmage",
+                    synopsis = "Reborn with memories.",
+                    coverUrl = "",
+                    author = "",
+                    status = ManhwaStatus.ONGOING,
+                    rating = 8.9,
+                    totalChapters = 40,
+                    rawTags = listOf("Reincarnation"),
+                    sourceId = "src_luacomic",
+                    sourceName = "Luacomic",
+                    sourceUrl = "",
+                    externalId = "1",
+                    matchScore = 0.95,
+                    matchKind = MatchKind.EXACT,
+                    matchLabel = "Cocok Persis",
+                    matchTier = MatchTier.DIRECT
+                )
+            ),
+            matchScore = 0.95,
+            matchKind = MatchKind.EXACT,
+            matchLabel = "Cocok Persis",
+            matchTier = MatchTier.DIRECT
+        )
+        val related = SmartSearchGroup(
+            normalizedKey = "iron blooded hound",
+            displayTitle = "Return of the Iron-Blooded Hound",
+            coverUrl = "",
+            genres = listOf("Regression"),
+            candidates = listOf(
+                SmartSearchCandidate(
+                    candidateId = "c2",
+                    title = "Return of the Iron-Blooded Hound",
+                    normalizedKey = "iron blooded hound",
+                    synopsis = "Sent back in time.",
+                    coverUrl = "",
+                    author = "",
+                    status = ManhwaStatus.ONGOING,
+                    rating = 9.0,
+                    totalChapters = 70,
+                    rawTags = listOf("Regression"),
+                    sourceId = "src_asurascan",
+                    sourceName = "Asurascan",
+                    sourceUrl = "",
+                    externalId = "2",
+                    matchScore = 0.45,
+                    matchKind = MatchKind.RELATED_THEME,
+                    matchLabel = "Terkait Tema · Regression",
+                    matchTier = MatchTier.RELATED,
+                    relatedThemeLabel = "Regression"
+                )
+            ),
+            matchScore = 0.45,
+            matchKind = MatchKind.RELATED_THEME,
+            matchLabel = "Terkait Tema · Regression",
+            matchTier = MatchTier.RELATED,
+            relatedThemeLabel = "Regression"
+        )
+        renderExplorer(
+            state = HalamanUiState(
+                sources = curatedBuiltInSources(emptyList()),
+                searchQuery = "reincarnation",
+                smartSearchQuery = "reincarnation",
+                smartSearchHasSearched = true,
+                smartSearchResults = listOf(direct, related)
+            )
+        )
+        composeTestRule.onNodeWithTag("smart_section_direct").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("smart_section_related").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithText("Terkait Tema · Regression", useUnmergedTree = true).performScrollTo().assertIsDisplayed()
     }
 
     @Test
@@ -216,6 +330,213 @@ class ExplorerAndCompatibilityUiTest {
         assertEquals("src_valirscan", toggledId)
         composeTestRule.onNodeWithText("Luacomic", useUnmergedTree = true).performScrollTo().assertIsDisplayed()
         composeTestRule.onNodeWithText("Valirscan", useUnmergedTree = true).performScrollTo().assertIsDisplayed()
-        assertTrue(composeTestRule.onAllNodes(androidx.compose.ui.test.hasText("Tambah Sumber")).fetchSemanticsNodes().isEmpty())
+        assertTrue(composeTestRule.onAllNodes(hasText("Tambah Sumber")).fetchSemanticsNodes().isEmpty())
+    }
+
+    @Test
+    fun `detail screen hides ID EN Semua language filter chips`() {
+        val item = ManhwaItem(id = "mh_1", title = "Test Series", sourceNames = listOf("MangaDex API"))
+        val chs = listOf(
+            ChapterSummary(id = "c1", manhwaId = "mh_1", number = 1.0, title = "Bab 1", sourceName = "MangaDex API", languageCode = "id"),
+            ChapterSummary(id = "c2", manhwaId = "mh_1", number = 2.0, title = "Ch 2", sourceName = "MangaDex API", languageCode = "en")
+        )
+        composeTestRule.setContent {
+            CompositionLocalProvider(LocalAppStrings provides AppStrings.forCode("id")) {
+                HalamanTheme(darkTheme = false) {
+                    DetailScreen(
+                        manhwa = item,
+                        chapters = chs,
+                        resumePos = null,
+                        onBack = {},
+                        onLoadDetail = {},
+                        onToggleFavorite = {},
+                        onStartOrResumeReader = { _, _ -> },
+                        onDownloadChapter = { _, _ -> },
+                        onDeleteManhwa = {}
+                    )
+                }
+            }
+        }
+        composeTestRule.waitForIdle()
+        assertTrue(composeTestRule.onAllNodes(hasText("ID (1)")).fetchSemanticsNodes().isEmpty())
+        assertTrue(composeTestRule.onAllNodes(hasText("EN (1)")).fetchSemanticsNodes().isEmpty())
+        assertTrue(composeTestRule.onAllNodes(hasText("Semua (2)")).fetchSemanticsNodes().isEmpty())
+    }
+
+    @Test
+    fun `settings sheet hides scroll toggle and manual repo input, allows direct font number entry`() {
+        var fontUpdated = 0f
+        composeTestRule.setContent {
+            CompositionLocalProvider(LocalAppStrings provides AppStrings.forCode("id")) {
+                HalamanTheme(darkTheme = true) {
+                    SettingsBottomSheet(
+                        prefs = ReaderPreferences(readerFontSizeSp = 17f),
+                        onDismiss = {},
+                        onThemeModeChange = {},
+                        onScheduleHoursChange = { _, _ -> },
+                        onFontSizeChange = { fontUpdated = it },
+                        onSurfaceModeChange = {},
+                        onHideControlsOnScrollChange = {},
+                        onSignOut = {},
+                        realtimeRepoSlug = "owner/lucihub",
+                        lastUpdateCheckLabel = "14:30"
+                    )
+                }
+            }
+        }
+        composeTestRule.waitForIdle()
+        assertTrue(composeTestRule.onAllNodes(hasText("Sembunyikan tombol saat scroll")).fetchSemanticsNodes().isEmpty())
+        assertTrue(composeTestRule.onAllNodes(hasText("Repo GitHub (owner/repo)")).fetchSemanticsNodes().isEmpty())
+        composeTestRule.onNodeWithTag("settings_font_size_input")
+            .performScrollTo()
+            .performTextClearance()
+        composeTestRule.onNodeWithTag("settings_font_size_input").performTextInput("24")
+        composeTestRule.waitForIdle()
+        assertEquals(24f, fontUpdated, 0.01f)
+    }
+
+    @Test
+    fun `explorer shows popular theme chips and recent search history when query is empty`() {
+        var triggeredQuery = ""
+        val state = HalamanUiState(
+            sources = curatedBuiltInSources(emptyList()),
+            searchQuery = "",
+            preferences = ReaderPreferences(recentSearches = listOf("golden spoon", "murim login"))
+        )
+        renderExplorer(
+            state = state,
+            onTriggerSmartSearch = { triggeredQuery = it }
+        )
+        composeTestRule.onNodeWithTag("explorer_recent_golden_spoon").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("explorer_theme_reincarnation").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        assertEquals("Reincarnation", triggeredQuery)
+    }
+
+    @Test
+    fun `detail screen supports reading shelf selection and batch offline download`() {
+        val item = ManhwaItem(id = "mh_1", title = "Test Series", sourceNames = listOf("Luacomic"))
+        val chs = listOf(
+            ChapterSummary(id = "c1", manhwaId = "mh_1", number = 1.0, title = "Bab 1", sourceName = "Luacomic", offlineSaved = false),
+            ChapterSummary(id = "c2", manhwaId = "mh_1", number = 2.0, title = "Bab 2", sourceName = "Luacomic", offlineSaved = false)
+        )
+        var pickedShelf: ReadingShelfStatus? = null
+        var batchChosenIds: List<String> = emptyList()
+        composeTestRule.setContent {
+            CompositionLocalProvider(LocalAppStrings provides AppStrings.forCode("id")) {
+                HalamanTheme(darkTheme = false) {
+                    DetailScreen(
+                        manhwa = item,
+                        chapters = chs,
+                        resumePos = null,
+                        onBack = {},
+                        onLoadDetail = {},
+                        onToggleFavorite = {},
+                        onStartOrResumeReader = { _, _ -> },
+                        onDownloadChapter = { _, _ -> },
+                        onDeleteManhwa = {},
+                        onDownloadChaptersBatch = { _, selected -> batchChosenIds = selected.map { it.id } },
+                        onUpdateReadingStatus = { _, status -> pickedShelf = status }
+                    )
+                }
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("detail_shelf_reading").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        assertEquals(ReadingShelfStatus.READING, pickedShelf)
+
+        composeTestRule.onNodeWithTag("detail_batch_download_toggle").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("detail_batch_select_page").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("detail_batch_download_start").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        assertEquals(listOf("c1", "c2"), batchChosenIds.sorted())
+    }
+
+    @Test
+    fun `library screen filters shelved titles by reading status`() {
+        val state = HalamanUiState(
+            library = listOf(
+                ManhwaItem(id = "a", title = "Alpha Reading", readingStatus = ReadingShelfStatus.READING.name),
+                ManhwaItem(id = "b", title = "Beta Done", readingStatus = ReadingShelfStatus.COMPLETED.name)
+            )
+        )
+        composeTestRule.setContent {
+            CompositionLocalProvider(LocalAppStrings provides AppStrings.forCode("id")) {
+                HalamanTheme(darkTheme = false) {
+                    LibraryScreen(
+                        state = state,
+                        onOpenDetail = {},
+                        onOpenReader = { _, _ -> },
+                        onDeleteBookmark = {},
+                        onDeleteOffline = {},
+                        onSyncAll = {},
+                        onToggleLanguage = {}
+                    )
+                }
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("Alpha Reading").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Beta Done").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("library_shelf_completed").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        assertTrue(composeTestRule.onAllNodes(hasText("Alpha Reading")).fetchSemanticsNodes().isEmpty())
+        composeTestRule.onNodeWithText("Beta Done").assertIsDisplayed()
+    }
+
+    @Test
+    fun `reader shows low pages warning banner with browser action when chapter has only 2 panels`() {
+        val manhwa = ManhwaItem(
+            id = "mh_vil",
+            title = "A Strange But Effective Villainess Life",
+            sourceUrls = listOf("https://luacomic.org/series/villainess-life")
+        )
+        val ch = ChapterSummary(
+            id = "c72",
+            manhwaId = "mh_vil",
+            number = 72.0,
+            title = "Chapter 72",
+            sourceName = "Luacomic",
+            externalUrl = "https://luacomic.org/series/villainess-life/chapter-72"
+        )
+        val readerState = ReaderSessionState(
+            manhwa = manhwa,
+            chapters = listOf(ch),
+            activeChapter = ch,
+            pages = listOf(
+                ChapterPage(0, imageUrl = "https://example.org/promo1.jpg"),
+                ChapterPage(1, imageUrl = "https://example.org/promo2.jpg")
+            ),
+            loading = false
+        )
+        composeTestRule.setContent {
+            CompositionLocalProvider(LocalAppStrings provides AppStrings.forCode("id")) {
+                HalamanTheme(darkTheme = false) {
+                    ReaderScreen(
+                        readerState = readerState,
+                        prefs = ReaderPreferences(),
+                        appIsDark = false,
+                        onBack = {},
+                        onPageChanged = { _, _ -> },
+                        onFontSizeDelta = {},
+                        onCycleSurface = {},
+                        onSwitchChapter = {},
+                        onBookmarkPage = {},
+                        onExitAndSave = {}
+                    )
+                }
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("reader_low_pages_banner").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("reader_low_pages_browser_button")
+            .assertHeightIsAtLeast(48.dp)
+            .assertIsDisplayed()
+        composeTestRule.onNodeWithTag("reader_low_pages_retry_button")
+            .assertHeightIsAtLeast(48.dp)
+            .assertIsDisplayed()
     }
 }

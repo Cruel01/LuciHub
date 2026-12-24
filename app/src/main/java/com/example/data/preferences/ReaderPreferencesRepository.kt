@@ -32,7 +32,10 @@ class ReaderPreferencesRepository(private val context: Context) {
         val APP_LANGUAGE = stringPreferencesKey("app_language")
         val CHAPTER_PAGE_SIZE = intPreferencesKey("chapter_page_size")
         val GITHUB_RELEASES_REPO = stringPreferencesKey("github_releases_repo")
+        val RECENT_SEARCHES = stringPreferencesKey("recent_searches")
     }
+
+    private val searchHistorySep = "|||"
 
     val guestModeFlow: Flow<Boolean> = context.halamanDataStore.data.map { prefs ->
         prefs[Keys.GUEST_MODE] ?: false
@@ -43,17 +46,22 @@ class ReaderPreferencesRepository(private val context: Context) {
     }
 
     val preferencesFlow: Flow<ReaderPreferences> = context.halamanDataStore.data.map { prefs ->
+        val rawHistory = prefs[Keys.RECENT_SEARCHES].orEmpty()
+        val parsedHistory = rawHistory.split(searchHistorySep)
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .take(10)
         ReaderPreferences(
             themeMode = ThemeScheduleMode.fromRaw(prefs[Keys.THEME_MODE]),
             dayStartHour = prefs[Keys.DAY_START_HOUR] ?: 6,
             nightStartHour = prefs[Keys.NIGHT_START_HOUR] ?: 18,
             readerFontSizeSp = (prefs[Keys.READER_FONT_SIZE] ?: 17f).coerceIn(14f, 28f),
             readerSurfaceMode = ReaderSurfaceMode.fromRaw(prefs[Keys.READER_SURFACE]),
-            hideControlsOnScroll = prefs[Keys.HIDE_CONTROLS_ON_SCROLL] ?: true,
+            hideControlsOnScroll = true,
             appLanguage = prefs[Keys.APP_LANGUAGE] ?: "id",
             chapterPageSize = (prefs[Keys.CHAPTER_PAGE_SIZE] ?: 20).coerceIn(10, 100),
-            githubReleasesRepo = prefs[Keys.GITHUB_RELEASES_REPO]?.takeIf { it.isNotBlank() }
-                ?: BuildConfig.GITHUB_RELEASES_REPO
+            githubReleasesRepo = BuildConfig.GITHUB_RELEASES_REPO,
+            recentSearches = parsedHistory
         )
     }
 
@@ -93,5 +101,35 @@ class ReaderPreferencesRepository(private val context: Context) {
 
     suspend fun setGithubReleasesRepo(repo: String) {
         context.halamanDataStore.edit { it[Keys.GITHUB_RELEASES_REPO] = repo.trim() }
+    }
+
+    suspend fun addRecentSearch(query: String) {
+        val clean = query.trim().take(80)
+        if (clean.length < 2) return
+        context.halamanDataStore.edit { prefs ->
+            val current = prefs[Keys.RECENT_SEARCHES].orEmpty()
+                .split(searchHistorySep)
+                .map { it.trim() }
+                .filter { it.isNotBlank() && !it.equals(clean, ignoreCase = true) }
+            val updated = (listOf(clean) + current).take(10)
+            prefs[Keys.RECENT_SEARCHES] = updated.joinToString(searchHistorySep)
+        }
+    }
+
+    suspend fun removeRecentSearch(query: String) {
+        val clean = query.trim()
+        context.halamanDataStore.edit { prefs ->
+            val updated = prefs[Keys.RECENT_SEARCHES].orEmpty()
+                .split(searchHistorySep)
+                .map { it.trim() }
+                .filter { it.isNotBlank() && !it.equals(clean, ignoreCase = true) }
+            prefs[Keys.RECENT_SEARCHES] = updated.joinToString(searchHistorySep)
+        }
+    }
+
+    suspend fun clearRecentSearches() {
+        context.halamanDataStore.edit { prefs ->
+            prefs.remove(Keys.RECENT_SEARCHES)
+        }
     }
 }

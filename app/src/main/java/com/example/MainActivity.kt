@@ -30,8 +30,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import com.example.core.AppStrings
 import com.example.core.LocalAppStrings
 import com.example.core.configureAppCheck
@@ -187,6 +193,22 @@ private fun HalamanAuthenticatedApp(
         )
     }
 
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, vm) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> vm.startRealtimeUpdateChecks()
+                Lifecycle.Event.ON_PAUSE -> vm.stopRealtimeUpdateChecks()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            vm.stopRealtimeUpdateChecks()
+        }
+    }
+
     LaunchedEffect(vm) {
         vm.messages.collect { msg ->
             snackbarHostState.showSnackbar(msg)
@@ -263,6 +285,9 @@ private fun HalamanAuthenticatedApp(
                                 },
                                 onTriggerSmartSearch = { q -> vm.triggerSmartGlobalSearch(q) },
                                 onSaveSmartCandidate = { candidate ->
+                                    vm.saveSmartSearchCandidate(candidate) { _ -> }
+                                },
+                                onSaveSmartCandidateAndOpen = { candidate ->
                                     vm.saveSmartSearchCandidate(candidate) { savedId ->
                                         currentRoute = ScreenRoute.Detail(savedId)
                                     }
@@ -275,7 +300,9 @@ private fun HalamanAuthenticatedApp(
                                 onToggleFavorite = vm::toggleFavorite,
                                 onSaveManhwa = vm::saveManhwa,
                                 onDeleteManhwa = vm::deleteManhwa,
-                                onToggleSourceEnabled = vm::toggleSourceEnabled
+                                onToggleSourceEnabled = vm::toggleSourceEnabled,
+                                onRemoveRecentSearch = vm::removeRecentSearch,
+                                onClearRecentSearches = vm::clearRecentSearches
                             )
                         }
 
@@ -346,7 +373,11 @@ private fun HalamanAuthenticatedApp(
                                     onDeleteManhwa = vm::deleteManhwa,
                                     pageSize = state.preferences.chapterPageSize,
                                     onPageSizeChange = vm::setChapterPageSize,
-                                    chaptersLoading = state.detailChaptersLoading
+                                    chaptersLoading = state.detailChaptersLoading,
+                                    batchDownload = state.batchDownload,
+                                    onDownloadChaptersBatch = vm::downloadChaptersBatch,
+                                    onCancelBatchDownload = vm::cancelBatchDownload,
+                                    onUpdateReadingStatus = vm::updateReadingStatus
                                 )
                             }
                         }
@@ -392,6 +423,10 @@ private fun HalamanAuthenticatedApp(
             }
 
             if (showSettingsSheet) {
+                val lastCheckLabel = remember(state.lastUpdateCheckMillis) {
+                    if (state.lastUpdateCheckMillis <= 0L) null
+                    else SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(state.lastUpdateCheckMillis))
+                }
                 SettingsBottomSheet(
                     prefs = state.preferences,
                     onDismiss = { showSettingsSheet = false },
@@ -412,8 +447,9 @@ private fun HalamanAuthenticatedApp(
                     onToggleLanguage = vm::toggleAppLanguage,
                     isCheckingUpdate = state.isCheckingUpdate,
                     updateStatusMessage = state.updateStatusMessage,
-                    onSaveGithubRepo = vm::setGithubReleasesRepo,
-                    onCheckForUpdate = { vm.checkForAppUpdate(silentIfCurrent = false) }
+                    onCheckForUpdate = { vm.checkForAppUpdate(silentIfCurrent = false) },
+                    realtimeRepoSlug = BuildConfig.GITHUB_RELEASES_REPO,
+                    lastUpdateCheckLabel = lastCheckLabel
                 )
             }
 

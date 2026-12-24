@@ -3,6 +3,7 @@ package com.example.ui.screens
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,6 +21,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bookmark
@@ -51,6 +53,7 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.core.LocalAppStrings
 import com.example.data.model.BookmarkType
+import com.example.data.model.ReadingShelfStatus
 import com.example.ui.components.EditorialTitleText
 import com.example.ui.components.FloatingTopBarSurface
 import com.example.ui.components.GlobeLanguageButton
@@ -77,9 +80,17 @@ fun LibraryScreen(
     onToggleLanguage: () -> Unit
 ) {
     val strings = LocalAppStrings.current
+    val isEn = strings.langCode == "en"
     var activeTab by remember { mutableStateOf(LibraryTab.FAVORITES) }
+    var selectedShelfFilter by remember { mutableStateOf<ReadingShelfStatus?>(null) }
 
-    val favoriteBooks = remember(state.library) { state.library.filter { it.favorite } }
+    val allShelvedBooks = remember(state.library) {
+        state.library.filter { it.favorite || it.readingShelfStatus() != ReadingShelfStatus.NONE }
+    }
+    val favoriteBooks = remember(allShelvedBooks, selectedShelfFilter) {
+        if (selectedShelfFilter == null) allShelvedBooks
+        else allShelvedBooks.filter { it.readingShelfStatus() == selectedShelfFilter }
+    }
     val pageBookmarks = remember(state.bookmarks) {
         state.bookmarks.filter { it.typeEnum() == BookmarkType.PAGE }
     }
@@ -143,6 +154,50 @@ fun LibraryScreen(
             }
         }
 
+        if (activeTab == LibraryTab.FAVORITES && allShelvedBooks.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 18.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilterChip(
+                    selected = selectedShelfFilter == null,
+                    onClick = { selectedShelfFilter = null },
+                    shape = RoundedCornerShape(50.dp),
+                    label = {
+                        Text(
+                            "${if (isEn) "All" else "Semua"} (${allShelvedBooks.size})",
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1
+                        )
+                    },
+                    modifier = Modifier.testTag("library_shelf_all")
+                )
+                ReadingShelfStatus.SHELVES.forEach { shelf ->
+                    val count = allShelvedBooks.count { it.readingShelfStatus() == shelf }
+                    FilterChip(
+                        selected = selectedShelfFilter == shelf,
+                        onClick = { selectedShelfFilter = shelf },
+                        shape = RoundedCornerShape(50.dp),
+                        label = {
+                            Text(
+                                "${shelf.displayLabel(isEn = isEn)} ($count)",
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1
+                            )
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = MaterialTheme.colorScheme.primary,
+                            selectedLabelColor = MaterialTheme.colorScheme.onPrimary
+                        ),
+                        modifier = Modifier.testTag("library_shelf_${shelf.name.lowercase()}")
+                    )
+                }
+            }
+        }
+
         Spacer(modifier = Modifier.height(6.dp))
 
         LazyColumn(
@@ -185,18 +240,38 @@ fun LibraryScreen(
                                                 .padding(3.dp)
                                         )
                                     }
-                                    Column(modifier = Modifier.weight(1f)) {
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                         Text(item.title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                         Text(
                                             item.effectiveGenres().take(3).joinToString(" · ").ifBlank { item.statusEnum().label },
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
-                                        Text(
-                                            "${item.totalChapters} bab · ${item.sourceNames.firstOrNull() ?: "Manual"}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.primary
-                                        )
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Text(
+                                                "${item.totalChapters} bab · ${item.sourceNames.firstOrNull() ?: "Manual"}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                            val shelf = item.readingShelfStatus()
+                                            if (shelf != ReadingShelfStatus.NONE) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(50.dp),
+                                                    color = MaterialTheme.colorScheme.primaryContainer
+                                                ) {
+                                                    Text(
+                                                        text = shelf.displayLabel(isEn = isEn),
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                        maxLines = 1,
+                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
                                     }
                                     Icon(Icons.Rounded.Bookmark, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                                 }

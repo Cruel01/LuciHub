@@ -1,16 +1,24 @@
 package com.example.data.model
 
+enum class MatchTier(val label: String) {
+    DIRECT("Cocok dengan Kata Kunci"),
+    RELATED("Terkait Tema")
+}
+
 enum class MatchKind(val label: String) {
     EXACT("Cocok Persis"),
     ALIAS("Alias Terjemahan"),
-    FUZZY("Mirip")
+    FUZZY("Mirip"),
+    RELATED_THEME("Terkait Tema")
 }
 
 data class TitleMatchScore(
     val score: Double,
     val kind: MatchKind,
     val matchedTerm: String = "",
-    val badgeLabel: String = kind.label
+    val badgeLabel: String = kind.label,
+    val tier: MatchTier = MatchTier.DIRECT,
+    val relatedThemeLabel: String = ""
 )
 
 object TitleMatchHelper {
@@ -70,6 +78,38 @@ object TitleMatchHelper {
             phrases.add(words.first())
         }
         return phrases.filter { it.length >= 3 }.take(3)
+    }
+
+    private val relatedThemeClusters: Map<String, List<String>> = mapOf(
+        "reincarnation" to listOf("regression", "transmigration", "isekai", "second chance"),
+        "reinkarnasi" to listOf("regression", "transmigration", "isekai", "reincarnation"),
+        "regression" to listOf("reincarnation", "time travel", "returner", "second chance"),
+        "regresi" to listOf("reincarnation", "time travel", "returner", "regression"),
+        "transmigration" to listOf("reincarnation", "isekai", "possession", "regression"),
+        "isekai" to listOf("reincarnation", "transmigration", "summoned"),
+        "murim" to listOf("martial arts", "wuxia", "xianxia", "cultivation"),
+        "cultivation" to listOf("murim", "xianxia", "wuxia", "martial arts"),
+        "dungeon" to listOf("hunter", "gate", "tower", "system"),
+        "necromancer" to listOf("summoner", "undead", "hunter", "system"),
+        "villainess" to listOf("reincarnation", "transmigration", "otome", "regression"),
+        "academy" to listOf("school life", "magic", "instructor")
+    )
+
+    /**
+     * Returns closely related story tropes/themes for discovery (distinct from exact query matches).
+     */
+    fun extractLocalRelatedThemes(query: String): List<String> {
+        val normQ = normalizeTitleKey(query)
+        val tokens = extractDistinctiveWords(query)
+        val out = linkedSetOf<String>()
+        relatedThemeClusters.forEach { (key, related) ->
+            if (normQ == key || key in tokens) {
+                related.forEach { trope ->
+                    if (trope != normQ && trope !in tokens) out.add(trope)
+                }
+            }
+        }
+        return out.take(4)
     }
 
     private fun levenshteinAtMost(a: String, b: String, maxDist: Int = 1): Boolean {
@@ -143,20 +183,25 @@ object TitleMatchHelper {
         expandedVariants: List<String>,
         candidateTitle: String,
         altTitles: List<String> = emptyList(),
-        synopsis: String = ""
+        synopsis: String = "",
+        rawTags: List<String> = emptyList(),
+        relatedThemes: List<String> = emptyList()
     ): TitleMatchScore {
         val normOrig = normalizeTitleKey(originalQuery)
         val normTitle = normalizeTitleKey(candidateTitle)
         if (normOrig.isBlank() || normTitle.isBlank()) {
-            return TitleMatchScore(0.0, MatchKind.FUZZY, "", "")
+            return TitleMatchScore(0.0, MatchKind.FUZZY, "", "", MatchTier.DIRECT)
         }
+
+        val lowerSyn = synopsis.lowercase()
+        val lowerTags = rawTags.map { it.trim().lowercase() }.filter { it.isNotBlank() }
 
         // 1. Exact or strong substring match on primary title
         if (normTitle == normOrig) {
-            return TitleMatchScore(1.0, MatchKind.EXACT, candidateTitle, "Cocok Persis")
+            return TitleMatchScore(1.0, MatchKind.EXACT, candidateTitle, "Cocok Persis", MatchTier.DIRECT)
         }
         if (normTitle.contains(normOrig) && normOrig.length >= 4) {
-            return TitleMatchScore(0.95, MatchKind.EXACT, originalQuery.trim(), "Cocok Persis")
+            return TitleMatchScore(0.95, MatchKind.EXACT, originalQuery.trim(), "Cocok Persis", MatchTier.DIRECT)
         }
 
         // 2. Match against candidate's real altTitles
@@ -182,15 +227,20 @@ object TitleMatchHelper {
                 score = (bestAliasScore * 0.94).coerceIn(0.76, 0.94),
                 kind = MatchKind.ALIAS,
                 matchedTerm = shortAlias,
-                badgeLabel = "Alias · $shortAlias"
+                badgeLabel = "Alias · $shortAlias",
+                tier = MatchTier.DIRECT
             )
         }
 
-        // 3. Match primary title against AI-expanded title variants
+        // 3. Match primary title against AI-expanded direct title variants (excluding related tropes)
+        val relatedNormSet = relatedThemes.map(::normalizeTitleKey).filter { it.isNotBlank() }.toSet()
         var bestVariantScore = 0.0
         var bestVariantTerm = ""
         expandedVariants
-            .filter { !normalizeTitleKey(it).equals(normOrig, ignoreCase = true) }
+            .filter {
+                val vk = normalizeTitleKey(it)
+                vk != normOrig && vk !in relatedNormSet
+            }
             .forEach { variant ->
                 val (vs, matched) = scoreSinglePair(variant, candidateTitle)
                 if (vs > bestVariantScore) {
@@ -208,7 +258,8 @@ object TitleMatchHelper {
                 score = (bestVariantScore * 0.92).coerceIn(0.70, 0.92),
                 kind = if (bestVariantScore >= 0.86) MatchKind.ALIAS else MatchKind.FUZZY,
                 matchedTerm = bestVariantTerm.take(32),
-                badgeLabel = label
+                badgeLabel = label,
+                tier = MatchTier.DIRECT
             )
         }
 
@@ -221,34 +272,81 @@ object TitleMatchHelper {
                 score = boosted.coerceAtMost(0.84),
                 kind = MatchKind.FUZZY,
                 matchedTerm = term,
-                badgeLabel = if (term.isNotBlank()) "Mirip · \"$term\"" else "Mirip"
+                badgeLabel = if (term.isNotBlank()) "Mirip · \"$term\"" else "Mirip",
+                tier = MatchTier.DIRECT
             )
         }
 
-        // 5. Weak fallback using best variant or synopsis keywords
+        // 5. Direct tag or synopsis match for the user's exact keyword/theme (even when absent from title!)
+        val origWords = extractDistinctiveWords(originalQuery)
+        if (origWords.isNotEmpty()) {
+            val matchedTag = lowerTags.firstOrNull { tag ->
+                tag.contains(normOrig) || origWords.all { w -> w.length >= 4 && tag.contains(w) }
+            }
+            if (matchedTag != null) {
+                val label = matchedTag.replaceFirstChar { it.uppercase() }.take(24)
+                return TitleMatchScore(
+                    score = 0.68,
+                    kind = MatchKind.FUZZY,
+                    matchedTerm = originalQuery.trim(),
+                    badgeLabel = "Cocok Tema · $label",
+                    tier = MatchTier.DIRECT
+                )
+            }
+            if (synopsis.isNotBlank()) {
+                val directSynHit = lowerSyn.contains(normOrig) ||
+                    origWords.all { w -> w.length >= 4 && lowerSyn.contains(w) }
+                if (directSynHit) {
+                    return TitleMatchScore(
+                        score = 0.60,
+                        kind = MatchKind.FUZZY,
+                        matchedTerm = origWords.take(2).joinToString(" "),
+                        badgeLabel = "Cocok di sinopsis",
+                        tier = MatchTier.DIRECT
+                    )
+                }
+            }
+        }
+
+        // 6. Weak direct fallback using best variant or title dice similarity
         val bestFallback = maxOf(bestVariantScore, bestAliasScore, directScore)
         if (bestFallback >= 0.34) {
             return TitleMatchScore(
                 score = bestFallback,
                 kind = MatchKind.FUZZY,
                 matchedTerm = bestVariantTerm.ifBlank { matchedWords.joinToString(" ") }.take(28),
-                badgeLabel = "Hasil Terdekat"
+                badgeLabel = "Hasil Terdekat",
+                tier = MatchTier.DIRECT
             )
         }
-        val origWords = extractDistinctiveWords(originalQuery)
-        if (origWords.size >= 2 && synopsis.isNotBlank()) {
-            val lowerSyn = synopsis.lowercase()
-            val synHits = origWords.count { lowerSyn.contains(it) }
-            if (synHits >= origWords.size) {
-                return TitleMatchScore(
-                    score = 0.40,
-                    kind = MatchKind.FUZZY,
-                    matchedTerm = origWords.take(2).joinToString(" "),
-                    badgeLabel = "Cocok di sinopsis"
-                )
-            }
+
+        // 7. Category 2: Related Theme / Trope discovery (e.g. regression when user searched reincarnation)
+        val candidateTropeHaystack = buildString {
+            append(normTitle).append(' ')
+            append(altTitles.joinToString(" ") { normalizeTitleKey(it) }).append(' ')
+            append(lowerTags.joinToString(" ")).append(' ')
+            append(lowerSyn)
         }
-        return TitleMatchScore(bestFallback, MatchKind.FUZZY, "", "")
+        val matchedTheme = relatedThemes
+            .map { it.trim() }
+            .filter { it.length >= 3 && normalizeTitleKey(it) != normOrig }
+            .firstOrNull { theme ->
+                val normTheme = normalizeTitleKey(theme)
+                normTheme.length >= 3 && candidateTropeHaystack.contains(normTheme)
+            }
+        if (matchedTheme != null) {
+            val pretty = matchedTheme.replaceFirstChar { it.uppercase() }.take(24)
+            return TitleMatchScore(
+                score = 0.45,
+                kind = MatchKind.RELATED_THEME,
+                matchedTerm = pretty,
+                badgeLabel = "Terkait Tema · $pretty",
+                tier = MatchTier.RELATED,
+                relatedThemeLabel = pretty
+            )
+        }
+
+        return TitleMatchScore(bestFallback, MatchKind.FUZZY, "", "", MatchTier.DIRECT)
     }
 
     /**

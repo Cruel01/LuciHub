@@ -23,7 +23,9 @@ import com.example.data.model.ManhwaItem
 import com.example.data.model.ManhwaSource
 import com.example.data.model.ManhwaStatus
 import com.example.data.model.MatchKind
+import com.example.data.model.MatchTier
 import com.example.data.model.ReadingProgress
+import com.example.data.model.ReadingShelfStatus
 import com.example.data.model.SmartSearchCandidate
 import com.example.data.model.SmartSearchGroup
 import com.example.data.model.SmartSearchOutcome
@@ -217,7 +219,8 @@ class GuestLocalRepository(
                 primarySourceId = existing?.primarySourceId ?: "manual",
                 externalId = existing?.externalId.orEmpty(),
                 favorite = existing?.favorite ?: false,
-                manualEntry = existing?.manualEntry ?: true
+                manualEntry = existing?.manualEntry ?: true,
+                readingStatus = existing?.readingStatus ?: ReadingShelfStatus.NONE.name
             )
         )
         Result.success(id)
@@ -255,6 +258,21 @@ class GuestLocalRepository(
             )
         } else {
             guestDao.deleteBookmark(bmId)
+        }
+        Result.success(Unit)
+    } catch (e: Exception) {
+        Result.failure(e)
+    }
+
+    suspend fun updateReadingStatus(item: ManhwaItem, status: ReadingShelfStatus): Result<Unit> = try {
+        val existing = guestDao.getManhwa(item.id)
+        if (existing != null) {
+            guestDao.upsertManhwa(
+                existing.copy(
+                    readingStatus = status.name,
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
         }
         Result.success(Unit)
     } catch (e: Exception) {
@@ -441,7 +459,8 @@ class GuestLocalRepository(
                                 current?.toDomain()?.altTitles.orEmpty(),
                                 draft.altTitles
                             )
-                        )
+                        ),
+                        readingStatus = current?.readingStatus ?: ReadingShelfStatus.NONE.name
                     )
                 )
                 savedUniqueCount++
@@ -476,13 +495,23 @@ class GuestLocalRepository(
     ): SmartSearchOutcome {
         val searchTargets = curatedBuiltInSources(sources.map(::normalizeLegacySourceInMemory))
         val localCorePhrases = TitleMatchHelper.extractCoreSearchPhrases(query)
+        val localRelatedThemes = TitleMatchHelper.extractLocalRelatedThemes(query)
         val aiExpansion = aiService.expandManhwaSearchQuery(query).getOrNull()
         val queryNorm = normalizeTitleKey(query)
+
+        val relatedThemes = buildList {
+            aiExpansion?.relatedThemes?.let(::addAll)
+            addAll(localRelatedThemes)
+        }.map { it.trim() }
+            .filter { it.length >= 3 && normalizeTitleKey(it) != queryNorm }
+            .distinctBy { normalizeTitleKey(it) }
+            .take(4)
 
         val expandedForFetch = buildList {
             aiExpansion?.coreKeywords?.let(::addAll)
             addAll(localCorePhrases)
             aiExpansion?.primaryVariants?.let(::addAll)
+            relatedThemes.firstOrNull()?.let(::add)
         }.map { it.trim() }
             .filter { it.length >= 3 && normalizeTitleKey(it) != queryNorm }
             .distinctBy { normalizeTitleKey(it) }
@@ -522,14 +551,18 @@ class GuestLocalRepository(
                     expandedVariants = allScoringVariants,
                     candidateTitle = d.title,
                     altTitles = d.altTitles,
-                    synopsis = cleanSyn
+                    synopsis = cleanSyn,
+                    rawTags = d.rawTags,
+                    relatedThemes = relatedThemes
                 )
                 if (match.score < 0.34) return@mapNotNull null
 
                 val savedAliases = TitleMatchHelper.mergeAltTitles(
                     d.title,
                     d.altTitles,
-                    if (match.kind == MatchKind.EXACT || match.kind == MatchKind.ALIAS || match.score >= 0.75) {
+                    if (match.tier == MatchTier.DIRECT &&
+                        (match.kind == MatchKind.EXACT || match.kind == MatchKind.ALIAS || match.score >= 0.75)
+                    ) {
                         listOf(query.trim())
                     } else {
                         emptyList()
@@ -561,7 +594,9 @@ class GuestLocalRepository(
                     altTitles = savedAliases,
                     matchScore = match.score,
                     matchKind = match.kind,
-                    matchLabel = match.badgeLabel
+                    matchLabel = match.badgeLabel,
+                    matchTier = match.tier,
+                    relatedThemeLabel = match.relatedThemeLabel
                 )
             }
         }
@@ -570,10 +605,14 @@ class GuestLocalRepository(
             .groupBy { it.normalizedKey }
             .map { (key, list) ->
                 val uniqueBySource = list
-                    .sortedByDescending { it.matchScore }
+                    .sortedWith(
+                        compareBy<SmartSearchCandidate> { if (it.matchTier == MatchTier.DIRECT) 0 else 1 }
+                            .thenByDescending { it.matchScore }
+                    )
                     .distinctBy { it.sourceName.lowercase() }
                     .sortedWith(
-                        compareByDescending<SmartSearchCandidate> { it.matchScore }
+                        compareBy<SmartSearchCandidate> { if (it.matchTier == MatchTier.DIRECT) 0 else 1 }
+                            .thenByDescending { it.matchScore }
                             .thenBy { c ->
                                 DefaultSourcesCatalog.ALL.indexOfFirst {
                                     it.id == c.sourceId || it.name.equals(c.sourceName, ignoreCase = true)
@@ -597,14 +636,17 @@ class GuestLocalRepository(
                     altTitles = mergedAlts,
                     matchScore = best.matchScore,
                     matchKind = best.matchKind,
-                    matchLabel = best.matchLabel
+                    matchLabel = best.matchLabel,
+                    matchTier = best.matchTier,
+                    relatedThemeLabel = best.relatedThemeLabel
                 )
             }
             .sortedWith(
-                compareByDescending<SmartSearchGroup> { it.matchScore }
+                compareBy<SmartSearchGroup> { if (it.matchTier == MatchTier.DIRECT) 0 else 1 }
+                    .thenByDescending { it.matchScore }
                     .thenByDescending { it.candidates.size }
             )
-            .take(20)
+            .take(24)
 
         val displayVariants = buildList {
             aiExpansion?.coreKeywords?.firstOrNull()?.let(::add)
@@ -653,7 +695,8 @@ class GuestLocalRepository(
                 lastUpdatedMillis = candidate.lastUpdatedMillis.takeIf { it > 0L } ?: System.currentTimeMillis(),
                 latestChapterLabel = candidate.latestChapterLabel,
                 recentChaptersSummary = candidate.recentChaptersSummary,
-                altTitlesCsv = GuestManhwaEntity.encodeList(mergedAlts)
+                altTitlesCsv = GuestManhwaEntity.encodeList(mergedAlts),
+                readingStatus = existing?.readingStatus ?: ReadingShelfStatus.NONE.name
             )
         )
         Result.success(targetId)
@@ -688,7 +731,8 @@ class GuestLocalRepository(
                 updatedAt = System.currentTimeMillis(),
                 lastUpdatedMillis = candidate.lastUpdatedMillis.takeIf { it > 0L } ?: System.currentTimeMillis(),
                 latestChapterLabel = candidate.latestChapterLabel,
-                recentChaptersSummary = candidate.recentChaptersSummary
+                recentChaptersSummary = candidate.recentChaptersSummary,
+                readingStatus = prev?.readingStatus ?: ReadingShelfStatus.NONE.name
             )
         )
         Result.success(Unit)

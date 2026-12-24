@@ -36,25 +36,30 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Clear
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
-import androidx.compose.material.icons.rounded.MenuBook
+import androidx.compose.material.icons.rounded.LibraryAddCheck
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -84,8 +89,10 @@ import androidx.compose.ui.unit.sp
 import com.example.core.LocalAppStrings
 import com.example.core.formatRelativeTime
 import com.example.data.local.LocalResumeEntity
+import com.example.data.model.BatchDownloadState
 import com.example.data.model.ChapterSummary
 import com.example.data.model.ManhwaItem
+import com.example.data.model.ReadingShelfStatus
 import com.example.data.model.cleanSynopsisText
 import com.example.ui.components.EditorialTitleText
 import com.example.ui.components.ManhwaCoverImage
@@ -108,7 +115,11 @@ fun DetailScreen(
     onDeleteManhwa: (String) -> Unit,
     pageSize: Int = 20,
     onPageSizeChange: (Int) -> Unit = {},
-    chaptersLoading: Boolean = false
+    chaptersLoading: Boolean = false,
+    batchDownload: BatchDownloadState = BatchDownloadState(),
+    onDownloadChaptersBatch: (ManhwaItem, List<ChapterSummary>) -> Unit = { _, _ -> },
+    onCancelBatchDownload: () -> Unit = {},
+    onUpdateReadingStatus: (ManhwaItem, ReadingShelfStatus) -> Unit = { _, _ -> }
 ) {
     BackHandler { onBack() }
     LaunchedEffect(manhwa.id) { onLoadDetail(manhwa) }
@@ -121,46 +132,29 @@ fun DetailScreen(
     var showRawTagsDialog by remember { mutableStateOf(false) }
     var expandSynopsis by remember { mutableStateOf(false) }
 
-    // Chapter list controls
+    // Chapter list & batch download controls
     var chapterQuery by remember { mutableStateOf("") }
     var sortNewest by remember { mutableStateOf(true) }
-    var selectedLang by remember(manhwa.id) { mutableStateOf<String?>(null) } // null = auto
     var currentPage by remember(manhwa.id) { mutableIntStateOf(1) }
     var pageJumpInput by remember { mutableStateOf("") }
     var pageJumpError by remember { mutableStateOf<String?>(null) }
-
-    // Count available languages
-    val langCounts = remember(chapters) {
-        chapters.groupingBy { it.languageCode.lowercase().ifBlank { "id" } }.eachCount()
-    }
-    val hasId = (langCounts["id"] ?: 0) > 0
-    val hasEn = (langCounts["en"] ?: 0) > 0
-    val effectiveLangFilter = remember(selectedLang, hasId, strings.langCode, chapters) {
-        when (selectedLang) {
-            "all" -> "all"
-            "id" -> "id"
-            "en" -> "en"
-            else -> if (strings.langCode == "id" && hasId) "id" else "all"
-        }
-    }
+    var batchSelectMode by remember(manhwa.id) { mutableStateOf(false) }
+    var selectedChapterIds by remember(manhwa.id) { mutableStateOf(setOf<String>()) }
 
     val cleanedSynopsis = remember(manhwa.synopsis) {
         cleanSynopsisText(manhwa.synopsis)
     }
 
-    val filteredChapters = remember(chapters, chapterQuery, sortNewest, effectiveLangFilter) {
+    val filteredChapters = remember(chapters, chapterQuery, sortNewest) {
         val trimmed = chapterQuery.trim()
-        val list = chapters.filter { ch ->
-            val langOk = effectiveLangFilter == "all" ||
-                ch.languageCode.equals(effectiveLangFilter, ignoreCase = true)
-            val queryOk = if (trimmed.isBlank()) {
-                true
-            } else {
+        val list = if (trimmed.isBlank()) {
+            chapters
+        } else {
+            chapters.filter { ch ->
                 val numStr = formatChapterNumber(ch.number)
                 numStr.contains(trimmed, ignoreCase = true) ||
                     ch.title.contains(trimmed, ignoreCase = true)
             }
-            langOk && queryOk
         }
         if (sortNewest) {
             list.sortedWith(compareByDescending<ChapterSummary> { it.number }.thenByDescending { it.publishedAtMillis })
@@ -171,7 +165,7 @@ fun DetailScreen(
 
     val safePageSize = pageSize.coerceIn(10, 50)
     val totalPages = ((filteredChapters.size + safePageSize - 1) / safePageSize).coerceAtLeast(1)
-    LaunchedEffect(totalPages, chapterQuery, sortNewest, effectiveLangFilter, safePageSize) {
+    LaunchedEffect(totalPages, chapterQuery, sortNewest, safePageSize) {
         if (currentPage > totalPages) currentPage = 1
     }
 
@@ -376,6 +370,46 @@ fun DetailScreen(
                             }
                         }
                     }
+
+                    // Reading Status Shelves (Rak Status Baca)
+                    val activeShelf = manhwa.readingShelfStatus()
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = if (isEn) "Reading Shelf" else "Rak Status Baca",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            ReadingShelfStatus.SHELVES.forEach { shelf ->
+                                val selected = activeShelf == shelf
+                                FilterChip(
+                                    selected = selected,
+                                    onClick = { onUpdateReadingStatus(manhwa, shelf) },
+                                    shape = RoundedCornerShape(50.dp),
+                                    label = {
+                                        Text(
+                                            shelf.displayLabel(isEn = isEn),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1
+                                        )
+                                    },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = MaterialTheme.colorScheme.primary,
+                                        selectedLabelColor = MaterialTheme.colorScheme.onPrimary
+                                    ),
+                                    modifier = Modifier.testTag("detail_shelf_${shelf.name.lowercase()}")
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
@@ -392,16 +426,160 @@ fun DetailScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = strings.chapterListTitle,
-                            style = MaterialTheme.typography.titleLarge,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Text(
-                            text = if (isEn) "${filteredChapters.size} ch" else "${filteredChapters.size} bab",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.primary
-                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = strings.chapterListTitle,
+                                style = MaterialTheme.typography.titleLarge
+                            )
+                            Text(
+                                text = if (isEn) "${filteredChapters.size} ch" else "${filteredChapters.size} bab",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        if (chapters.isNotEmpty() && !(batchDownload.active && batchDownload.manhwaId == manhwa.id)) {
+                            Surface(
+                                shape = RoundedCornerShape(50.dp),
+                                color = if (batchSelectMode) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (batchSelectMode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
+                                ),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clip(RoundedCornerShape(50.dp))
+                                    .clickable {
+                                        batchSelectMode = !batchSelectMode
+                                        if (!batchSelectMode) selectedChapterIds = emptySet()
+                                    }
+                                    .testTag("detail_batch_download_toggle")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (batchSelectMode) Icons.Rounded.Close else Icons.Rounded.LibraryAddCheck,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = if (batchSelectMode) {
+                                            if (isEn) "Cancel" else "Batal"
+                                        } else {
+                                            if (isEn) "Batch" else "Unduh Massal"
+                                        },
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Active Batch Download Progress Card
+                    if (batchDownload.active && batchDownload.manhwaId == manhwa.id) {
+                        val frac = if (batchDownload.total > 0) {
+                            (batchDownload.completed + batchDownload.failed).toFloat() / batchDownload.total.toFloat()
+                        } else 0f
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("detail_batch_progress_card")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "Mengunduh ${batchDownload.currentChapterTitle} (${batchDownload.completed + batchDownload.failed}/${batchDownload.total})",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    TextButton(
+                                        onClick = onCancelBatchDownload,
+                                        modifier = Modifier.testTag("detail_batch_download_cancel")
+                                    ) {
+                                        Text(if (isEn) "Cancel" else "Batal")
+                                    }
+                                }
+                                LinearProgressIndicator(
+                                    progress = { frac.coerceIn(0f, 1f) },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(6.dp)
+                                        .clip(RoundedCornerShape(50.dp)),
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                    }
+
+                    // Batch selection controls bar
+                    if (batchSelectMode) {
+                        val unsavedOnPage = pagedChapters.filter { !it.offlineSaved }.map { it.id }.toSet()
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                TextButton(
+                                    onClick = {
+                                        selectedChapterIds = if (unsavedOnPage.isNotEmpty() && unsavedOnPage.all { it in selectedChapterIds }) {
+                                            selectedChapterIds - unsavedOnPage
+                                        } else {
+                                            selectedChapterIds + unsavedOnPage
+                                        }
+                                    },
+                                    modifier = Modifier.testTag("detail_batch_select_page")
+                                ) {
+                                    Text(
+                                        text = if (isEn) "This Page" else "Pilih Hal Ini",
+                                        style = MaterialTheme.typography.labelMedium
+                                    )
+                                }
+                                Spacer(modifier = Modifier.weight(1f))
+                                Button(
+                                    onClick = {
+                                        val chosen = chapters.filter { it.id in selectedChapterIds && !it.offlineSaved }
+                                        onDownloadChaptersBatch(manhwa, chosen)
+                                        batchSelectMode = false
+                                        selectedChapterIds = emptySet()
+                                    },
+                                    enabled = selectedChapterIds.isNotEmpty(),
+                                    shape = RoundedCornerShape(50.dp),
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("detail_batch_download_start")
+                                ) {
+                                    Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        if (isEn) "Download (${selectedChapterIds.size})" else "Unduh (${selectedChapterIds.size})",
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
                     }
 
                     // Search + Sort row
@@ -468,48 +646,6 @@ fun DetailScreen(
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                             }
-                        }
-                    }
-
-                    // Language filter chips + Items-per-page selector
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        if (hasId || hasEn) {
-                            FilterChip(
-                                selected = effectiveLangFilter == "id",
-                                onClick = { selectedLang = "id"; currentPage = 1 },
-                                shape = RoundedCornerShape(50.dp),
-                                label = { Text("ID (${langCounts["id"] ?: 0})") },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
-                                )
-                            )
-                            FilterChip(
-                                selected = effectiveLangFilter == "en",
-                                onClick = { selectedLang = "en"; currentPage = 1 },
-                                shape = RoundedCornerShape(50.dp),
-                                label = { Text("EN (${langCounts["en"] ?: 0})") },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
-                                )
-                            )
-                            FilterChip(
-                                selected = effectiveLangFilter == "all",
-                                onClick = { selectedLang = "all"; currentPage = 1 },
-                                shape = RoundedCornerShape(50.dp),
-                                label = { Text("${strings.allLanguages} (${chapters.size})") },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
-                                )
-                            )
                         }
                     }
 
@@ -589,11 +725,10 @@ fun DetailScreen(
                                 text = if (isEn) "No matching chapters found." else "Tidak ada bab yang cocok.",
                                 style = MaterialTheme.typography.titleSmall
                             )
-                            if (chapterQuery.isNotBlank() || effectiveLangFilter != "all") {
+                            if (chapterQuery.isNotBlank()) {
                                 TextButton(
                                     onClick = {
                                         chapterQuery = ""
-                                        selectedLang = "all"
                                         currentPage = 1
                                     },
                                     shape = RoundedCornerShape(50.dp)
@@ -606,12 +741,23 @@ fun DetailScreen(
                 }
             } else {
                 items(pagedChapters, key = { it.id }) { ch ->
+                    val isSelected = ch.id in selectedChapterIds
                     LuaComicChapterRow(
                         chapter = ch,
                         fallbackCoverUrl = manhwa.coverUrl,
                         isEn = isEn,
                         freeLabel = strings.freeLabel,
-                        onOpen = { onStartOrResumeReader(manhwa, ch.id) },
+                        selectionMode = batchSelectMode,
+                        selected = isSelected,
+                        onOpen = {
+                            if (batchSelectMode) {
+                                if (!ch.offlineSaved) {
+                                    selectedChapterIds = if (isSelected) selectedChapterIds - ch.id else selectedChapterIds + ch.id
+                                }
+                            } else {
+                                onStartOrResumeReader(manhwa, ch.id)
+                            }
+                        },
                         onDownload = { onDownloadChapter(manhwa, ch) },
                         modifier = Modifier.padding(horizontal = 20.dp, vertical = 5.dp)
                     )
@@ -747,7 +893,7 @@ fun DetailScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(Icons.Rounded.MenuBook, contentDescription = null)
+                        Icon(Icons.AutoMirrored.Rounded.MenuBook, contentDescription = null)
                         Text(
                             text = if (resumePos != null) {
                                 "${if (isEn) "Pg" else "Hal"} ${resumePos.lastPageIndex + 1}/${resumePos.totalPages.coerceAtLeast(1)}"
@@ -820,7 +966,9 @@ private fun LuaComicChapterRow(
     freeLabel: String,
     onOpen: () -> Unit,
     onDownload: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    selectionMode: Boolean = false,
+    selected: Boolean = false
 ) {
     val numText = formatChapterNumber(chapter.number)
     val mainLabel = if (isEn) "Chapter $numText" else "Bab $numText"
@@ -915,38 +1063,47 @@ private fun LuaComicChapterRow(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(2.dp)
             ) {
-                IconButton(
-                    onClick = onDownload,
-                    modifier = Modifier.testTag("download_chapter_${chapter.id}")
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(30.dp)
-                            .clip(CircleShape)
-                            .background(
-                                if (chapter.offlineSaved) MaterialTheme.colorScheme.tertiary
-                                else MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
-                            ),
-                        contentAlignment = Alignment.Center
+                if (selectionMode) {
+                    Checkbox(
+                        checked = chapter.offlineSaved || selected,
+                        enabled = !chapter.offlineSaved,
+                        onCheckedChange = { onOpen() },
+                        modifier = Modifier.testTag("batch_check_${chapter.id}")
+                    )
+                } else {
+                    IconButton(
+                        onClick = onDownload,
+                        modifier = Modifier.testTag("download_chapter_${chapter.id}")
                     ) {
-                        Icon(
-                            imageVector = if (chapter.offlineSaved) Icons.Rounded.DownloadDone else Icons.Rounded.Download,
-                            contentDescription = if (isEn) "Download offline $mainLabel" else "Unduh offline $mainLabel",
-                            tint = if (chapter.offlineSaved) Color.White else MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(16.dp)
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (chapter.offlineSaved) MaterialTheme.colorScheme.tertiary
+                                    else MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = if (chapter.offlineSaved) Icons.Rounded.DownloadDone else Icons.Rounded.Download,
+                                contentDescription = if (isEn) "Download offline $mainLabel" else "Unduh offline $mainLabel",
+                                tint = if (chapter.offlineSaved) Color.White else MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(50.dp),
+                        color = MaterialTheme.colorScheme.surface
+                    ) {
+                        Text(
+                            text = freeLabel,
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                         )
                     }
-                }
-                Surface(
-                    shape = RoundedCornerShape(50.dp),
-                    color = MaterialTheme.colorScheme.surface
-                ) {
-                    Text(
-                        text = freeLabel,
-                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                    )
                 }
             }
         }
