@@ -71,7 +71,7 @@ service cloud.firestore {
     function isValidManhwaSource(data) {
       return isBoundedString(data.name, 1, 80) &&
         isBoundedString(data.baseUrl, 1, 300) &&
-        data.adapterType in ['HEAN_CMS', 'MANGADEX', 'MADARA', 'CUSTOM_JSON', 'MANUAL'] &&
+        data.adapterType in ['HEAN_CMS', 'IKEN_CMS', 'ASURA_NEXT', 'AUTO_GENERAL', 'MANGADEX', 'MADARA', 'CUSTOM_JSON', 'MANUAL'] &&
         data.enabled is bool &&
         isBoundedString(data.lastSyncStatus, 0, 300) &&
         (!('lastSyncedAt' in data) || isValidTimestamp(data.lastSyncedAt)) &&
@@ -90,12 +90,16 @@ service cloud.firestore {
         data.totalChapters is int && data.totalChapters >= 0 && data.totalChapters <= 50000 &&
         isStringList(data.rawTags, 40) &&
         isStringList(data.normalizedGenres, 20) &&
+        (!('altTitles' in data) || isStringList(data.altTitles, 20)) &&
         isStringList(data.sourceNames, 15) &&
         isStringList(data.sourceUrls, 15) &&
         isBoundedString(data.primarySourceId, 0, 128) &&
         isBoundedString(data.externalId, 0, 200) &&
         data.favorite is bool &&
         data.manualEntry is bool &&
+        (!('lastUpdatedMillis' in data) || (data.lastUpdatedMillis is int && data.lastUpdatedMillis >= 0)) &&
+        (!('latestChapterLabel' in data) || isBoundedString(data.latestChapterLabel, 0, 100)) &&
+        (!('recentChaptersSummary' in data) || isBoundedString(data.recentChaptersSummary, 0, 600)) &&
         isValidTimestamp(data.createdAt) &&
         isValidTimestamp(data.updatedAt);
     }
@@ -207,13 +211,13 @@ service cloud.firestore {
         allow create: if isOwner(userId) &&
           isValidId(manhwaId) &&
           incoming().keys().hasAll(['title', 'normalizedKey', 'synopsis', 'coverUrl', 'author', 'status', 'rating', 'totalChapters', 'rawTags', 'normalizedGenres', 'sourceNames', 'sourceUrls', 'primarySourceId', 'externalId', 'favorite', 'manualEntry', 'createdAt', 'updatedAt']) &&
-          incoming().keys().hasOnly(['title', 'normalizedKey', 'synopsis', 'coverUrl', 'author', 'status', 'rating', 'totalChapters', 'rawTags', 'normalizedGenres', 'sourceNames', 'sourceUrls', 'primarySourceId', 'externalId', 'favorite', 'manualEntry', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['title', 'normalizedKey', 'synopsis', 'coverUrl', 'author', 'status', 'rating', 'totalChapters', 'rawTags', 'normalizedGenres', 'altTitles', 'sourceNames', 'sourceUrls', 'primarySourceId', 'externalId', 'favorite', 'manualEntry', 'lastUpdatedMillis', 'latestChapterLabel', 'recentChaptersSummary', 'createdAt', 'updatedAt']) &&
           isValidManhwaItem(incoming());
         allow update: if isOwner(userId) &&
           isValidId(manhwaId) &&
           isValidManhwaItem(incoming()) &&
           incoming().createdAt == existing().createdAt &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'normalizedKey', 'synopsis', 'coverUrl', 'author', 'status', 'rating', 'totalChapters', 'rawTags', 'normalizedGenres', 'sourceNames', 'sourceUrls', 'primarySourceId', 'externalId', 'favorite', 'manualEntry', 'updatedAt']);
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'normalizedKey', 'synopsis', 'coverUrl', 'author', 'status', 'rating', 'totalChapters', 'rawTags', 'normalizedGenres', 'altTitles', 'sourceNames', 'sourceUrls', 'primarySourceId', 'externalId', 'favorite', 'manualEntry', 'lastUpdatedMillis', 'latestChapterLabel', 'recentChaptersSummary', 'updatedAt']);
         allow delete: if isOwner(userId) && isValidId(manhwaId);
       }
 

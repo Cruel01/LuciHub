@@ -1,56 +1,148 @@
-name: Build & Release Android APK
+name: Android Release APK
 
 on:
-  workflow_dispatch:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: 'Versi rilis baru (contoh: 1.1 atau 2.0)'
+        required: true
+        default: '1.1'
+      version_code:
+        description: 'Version code angka (opsional, default otomatis run_number)'
+        required: false
+        default: ''
+      release_notes:
+        description: 'Catatan pembaruan untuk pengguna'
+        required: false
+        default: 'Pembaruan terbaru aplikasi LuciHub.'
 
 permissions:
   contents: write
 
 jobs:
-  build:
+  build-and-release:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout kode
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Java 17
+      - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
-          java-version: '17'
           distribution: 'temurin'
+          java-version: '17'
 
-      - name: Setup Gradle
+      - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Buat debug.keystore sementara
+      - name: Resolve version & tag
+        id: meta
         run: |
-          keytool -genkey -v -keystore debug.keystore \
-            -storepass android -alias androiddebugkey \
-            -keypass android -keyalg RSA -keysize 2048 \
-            -validity 10000 \
-            -dname "CN=Android Debug,O=Android,C=US"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            RAW_VER="${{ github.event.inputs.version_name }}"
+            CLEAN_VER="${RAW_VER#v}"
+            TAG="v${CLEAN_VER}"
+            CUSTOM_CODE="${{ github.event.inputs.version_code }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            CLEAN_VER="${TAG#v}"
+            CUSTOM_CODE=""
+          fi
+          if [ -n "$CUSTOM_CODE" ]; then
+            VCODE="$CUSTOM_CODE"
+          else
+            VCODE="${{ github.run_number }}"
+          fi
+          echo "version_name=${CLEAN_VER}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VCODE}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "repo=${GITHUB_REPOSITORY}" >> "$GITHUB_OUTPUT"
+          echo "Building LuciHub ${TAG} (versionCode=${VCODE})"
 
-      - name: Buat google-services.json dari Secret (jika ada)
+      - name: Ensure fallback Android debug keystore exists
+        run: |
+          mkdir -p "$HOME/.android"
+          if [ ! -f "$HOME/.android/debug.keystore" ]; then
+            keytool -genkey -v -keystore "$HOME/.android/debug.keystore" \
+              -storepass android -alias androiddebugkey -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Restore google-services.json from secret (optional)
         env:
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
         run: |
           if [ -n "$GOOGLE_SERVICES_JSON" ]; then
             echo "$GOOGLE_SERVICES_JSON" > app/google-services.json
+            echo "google-services.json restored from GitHub Secret."
+          else
+            echo "No GOOGLE_SERVICES_JSON secret found — building with fallback default_web_client_id."
           fi
 
-      - name: Beri izin eksekusi gradlew
-        run: chmod +x ./gradlew
+      - name: Restore release keystore from secret (optional)
+        id: signing
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          if [ -n "$RELEASE_KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "$RELEASE_KEYSTORE_BASE64" | base64 --decode > "${{ github.workspace }}/my-upload-key.jks"
+            echo "KEYSTORE_PATH=${{ github.workspace }}/my-upload-key.jks" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=$STORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=${KEY_ALIAS:-upload}" >> "$GITHUB_ENV"
+            echo "Release keystore configured."
+          else
+            echo "No release keystore secrets — APK will fall back to debug signing."
+          fi
 
-      - name: Build Debug APK
-        run: ./gradlew assembleDebug
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
 
-      - name: Upload APK ke GitHub Releases
+      - name: Run Unit, Integration & UI Tests + Android Lint Gate
+        run: ./gradlew :app:testDebugUnitTest :app:lintDebug --no-daemon
+
+      - name: Upload Test & Lint Reports on Failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-qa-reports
+          path: |
+            app/build/reports/tests/testDebugUnitTest/
+            app/build/reports/lint-results-debug.html
+
+      - name: Build Release APK
+        run: |
+          ./gradlew :app:assembleRelease \
+            -PappVersionName="${{ steps.meta.outputs.version_name }}" \
+            -PappVersionCode="${{ steps.meta.outputs.version_code }}" \
+            -PgithubRepo="${{ steps.meta.outputs.repo }}" \
+            --no-daemon
+
+      - name: Rename APK artifact
+        run: |
+          APK_SRC=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          if [ -z "$APK_SRC" ]; then
+            echo "APK not found!"
+            exit 1
+          fi
+          cp "$APK_SRC" "LuciHub-${{ steps.meta.outputs.tag }}.apk"
+          ls -lh "LuciHub-${{ steps.meta.outputs.tag }}.apk"
+
+      - name: Create or Update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'v1.0.0-latest' }}
-          name: Release ${{ github.ref_type == 'tag' && github.ref_name || 'Terbaru' }}
-          files: app/build/outputs/apk/debug/*.apk
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: LuciHub ${{ steps.meta.outputs.tag }}
+          body: |
+            ${{ github.event.inputs.release_notes || 'Rilis otomatis aplikasi Android LuciHub.' }}
+          files: LuciHub-${{ steps.meta.outputs.tag }}.apk
+          generate_release_notes: true
+          make_latest: true

@@ -15,19 +15,29 @@ import com.example.data.model.AdapterType
 import com.example.data.model.AiRecommendation
 import com.example.data.model.BookmarkEntry
 import com.example.data.model.BookmarkType
+import com.example.data.model.BulkGetSummary
 import com.example.data.model.ChapterPage
 import com.example.data.model.ChapterSummary
+import com.example.data.model.DefaultSourcesCatalog
+import com.example.data.model.DuplicateCandidate
+import com.example.data.model.DuplicateGroup
 import com.example.data.model.LeaderboardEntry
 import com.example.data.model.ManhwaItem
 import com.example.data.model.ManhwaSource
 import com.example.data.model.ManhwaStatus
+import com.example.data.model.MatchKind
 import com.example.data.model.ReadingProgress
 import com.example.data.model.ReadingSession
+import com.example.data.model.SmartSearchCandidate
+import com.example.data.model.SmartSearchGroup
+import com.example.data.model.SmartSearchOutcome
+import com.example.data.model.SourceStatusSummary
+import com.example.data.model.TitleMatchHelper
 import com.example.data.model.UserProfile
+import com.example.data.model.cleanSynopsisText
+import com.example.data.model.curatedBuiltInSources
 import com.example.data.model.normalizeTitleKey
-import com.example.data.network.FetchedManhwaDraft
 import com.example.data.network.MultiSourceFetcher
-import com.example.data.network.SourceFetchResult
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.DocumentSnapshot
@@ -54,18 +64,21 @@ private const val PAGE_DELIMITER = "\n<<<HALAMAN_PAGE>>>\n"
 class HalamanRepository(
     private val db: FirebaseFirestore,
     private val offlineDb: HalamanDatabase,
+    private val isGuest: Boolean = false,
     val fetcher: MultiSourceFetcher = MultiSourceFetcher(),
     val aiService: GeminiAiService = GeminiAiService()
 ) {
-    constructor(context: Context) : this(
+    constructor(context: Context, isGuest: Boolean = false) : this(
         db = FirebaseFirestore.getInstance(
             context.applicationContext.getString(R.string.firestore_database_id)
         ),
-        offlineDb = HalamanDatabase.getInstance(context.applicationContext)
+        offlineDb = HalamanDatabase.getInstance(context.applicationContext),
+        isGuest = isGuest
     )
 
     private val auth get() = Firebase.auth
     private val offlineDao get() = offlineDb.offlineDao()
+    private val guestLocal = GuestLocalRepository(offlineDb.guestDao(), offlineDb.offlineDao(), fetcher, aiService)
 
     private fun requireUserId(): String {
         val uid = auth.currentUser?.uid
@@ -106,34 +119,37 @@ class HalamanRepository(
 
     // --- Observers (Real-Time Firestore + Room Offline) ---
 
-    fun observeProfile(uid: String): Flow<UserProfile?> = flow {
-        if (uid.isBlank()) {
-            emit(null)
-            return@flow
-        }
-        val path = "users/$uid"
-        emitAll(
-            db.collection("users").document(uid)
-                .snapshots()
-                .map { snap ->
-                    if (!snap.exists()) null
-                    else snap.toObject(UserProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                }
-                .catch { error ->
-                    val firestoreError = generateSequence(error) { it.cause }
-                        .filterIsInstance<FirebaseFirestoreException>()
-                        .firstOrNull()
-                    if (firestoreError == null && error is CancellationException) throw error
-                    if (auth.currentUser?.uid == uid) {
-                        handleFirestoreError(firestoreError ?: error, OperationType.GET, path)
+    fun observeProfile(uid: String): Flow<UserProfile?> =
+        if (isGuest) guestLocal.observeProfile()
+        else flow {
+            if (uid.isBlank()) {
+                emit(null)
+                return@flow
+            }
+            val path = "users/$uid"
+            emitAll(
+                db.collection("users").document(uid)
+                    .snapshots()
+                    .map { snap ->
+                        if (!snap.exists()) null
+                        else snap.toObject(UserProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
                     }
-                    throw error
-                }
-        )
-    }
+                    .catch { error ->
+                        val firestoreError = generateSequence(error) { it.cause }
+                            .filterIsInstance<FirebaseFirestoreException>()
+                            .firstOrNull()
+                        if (firestoreError == null && error is CancellationException) throw error
+                        if (auth.currentUser?.uid == uid) {
+                            handleFirestoreError(firestoreError ?: error, OperationType.GET, path)
+                        }
+                        throw error
+                    }
+            )
+        }
 
     fun observeLeaderboard(): Flow<List<LeaderboardEntry>> =
-        safeSnapshotFlow(
+        if (isGuest) flow { emit(emptyList()) }
+        else safeSnapshotFlow(
             "leaderboard",
             db.collection("leaderboard")
                 .orderBy("xpPoints", Query.Direction.DESCENDING)
@@ -143,15 +159,21 @@ class HalamanRepository(
         )
 
     fun observeSources(uid: String): Flow<List<ManhwaSource>> =
-        safeSnapshotFlow(
+        if (isGuest) guestLocal.observeSources()
+        else safeSnapshotFlow(
             "users/$uid/sources",
             db.collection("users").document(uid).collection("sources")
                 .snapshots()
-                .map { it.toObjects(ManhwaSource::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
+                .map { snap ->
+                    curatedBuiltInSources(
+                        snap.toObjects(ManhwaSource::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    )
+                }
         )
 
     fun observeLibrary(uid: String): Flow<List<ManhwaItem>> =
-        safeSnapshotFlow(
+        if (isGuest) guestLocal.observeLibrary()
+        else safeSnapshotFlow(
             "users/$uid/library",
             db.collection("users").document(uid).collection("library")
                 .orderBy("updatedAt", Query.Direction.DESCENDING)
@@ -160,7 +182,8 @@ class HalamanRepository(
         )
 
     fun observeProgress(uid: String): Flow<List<ReadingProgress>> =
-        safeSnapshotFlow(
+        if (isGuest) guestLocal.observeProgress()
+        else safeSnapshotFlow(
             "users/$uid/progress",
             db.collection("users").document(uid).collection("progress")
                 .orderBy("updatedAt", Query.Direction.DESCENDING)
@@ -169,7 +192,8 @@ class HalamanRepository(
         )
 
     fun observeBookmarks(uid: String): Flow<List<BookmarkEntry>> =
-        safeSnapshotFlow(
+        if (isGuest) guestLocal.observeBookmarks()
+        else safeSnapshotFlow(
             "users/$uid/bookmarks",
             db.collection("users").document(uid).collection("bookmarks")
                 .orderBy("updatedAt", Query.Direction.DESCENDING)
@@ -178,7 +202,8 @@ class HalamanRepository(
         )
 
     fun observeRecommendations(uid: String): Flow<List<AiRecommendation>> =
-        safeSnapshotFlow(
+        if (isGuest) guestLocal.observeRecommendations()
+        else safeSnapshotFlow(
             "users/$uid/recommendations",
             db.collection("users").document(uid).collection("recommendations")
                 .orderBy("matchScore", Query.Direction.DESCENDING)
@@ -187,7 +212,8 @@ class HalamanRepository(
         )
 
     fun observeSessions(uid: String): Flow<List<ReadingSession>> =
-        safeSnapshotFlow(
+        if (isGuest) flow { emit(emptyList()) }
+        else safeSnapshotFlow(
             "users/$uid/sessions",
             db.collection("users").document(uid).collection("sessions")
                 .orderBy("createdAt", Query.Direction.DESCENDING)
@@ -207,12 +233,13 @@ class HalamanRepository(
     // --- Initial Profile & Default Sources Provisioning ---
 
     suspend fun ensureUserInitialized(): Result<Unit> {
+        if (isGuest) return guestLocal.ensureInitialized()
         val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Belum login."))
         val user = auth.currentUser!!
         val profileRef = db.collection("users").document(uid)
         return try {
             val snap = profileRef.get().await()
-            val displayName = (user.displayName?.takeIf { it.isNotBlank() } ?: "Pembaca Halaman").take(80)
+            val displayName = (user.displayName?.takeIf { it.isNotBlank() } ?: "Pembaca LuciHub").take(80)
             val photoUrl = user.photoUrl?.toString()?.take(500)
             if (!snap.exists()) {
                 val payload = mapOf(
@@ -245,25 +272,19 @@ class HalamanRepository(
                 db.collection("leaderboard").document(uid).set(lbPayload).await()
             }
 
-            // Seed real default connectors if the user has no sources yet
+            // Seed all 6 default scanlation connectors if user has no sources yet
             val sourcesSnap = db.collection("users").document(uid).collection("sources").limit(1).get().await()
             if (sourcesSnap.isEmpty) {
-                upsertSource(
-                    sourceId = "src_mangadex",
-                    name = "MangaDex API",
-                    baseUrl = "https://api.mangadex.org",
-                    adapterType = AdapterType.MANGADEX,
-                    enabled = true,
-                    existingCreatedAtPresent = false
-                )
-                upsertSource(
-                    sourceId = "src_luacomic",
-                    name = "Lua Comic",
-                    baseUrl = "https://luacomic.org",
-                    adapterType = AdapterType.HEAN_CMS,
-                    enabled = true,
-                    existingCreatedAtPresent = false
-                )
+                DefaultSourcesCatalog.ALL.forEach { seed ->
+                    upsertSource(
+                        sourceId = seed.id,
+                        name = seed.name,
+                        baseUrl = seed.baseUrl,
+                        adapterType = seed.adapter,
+                        enabled = seed.defaultEnabled,
+                        existingCreatedAtPresent = false
+                    )
+                }
             }
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -289,6 +310,7 @@ class HalamanRepository(
         if (cleanName.isBlank() || cleanUrl.isBlank()) {
             return Result.failure(IllegalArgumentException("Nama dan URL sumber tidak boleh kosong."))
         }
+        if (isGuest) return guestLocal.upsertSource(sourceId, cleanName, cleanUrl, adapterType, enabled)
         val uid = try { requireUserId() } catch (e: Exception) { return Result.failure(e) }
         val docId = sanitizeDocId(sourceId ?: "src_${System.currentTimeMillis()}")
         val ref = db.collection("users").document(uid).collection("sources").document(docId)
@@ -308,7 +330,7 @@ class HalamanRepository(
                     "baseUrl" to cleanUrl,
                     "adapterType" to adapterType.name,
                     "enabled" to enabled,
-                    "lastSyncStatus" to "Siap disinkronkan",
+                    "lastSyncStatus" to if (adapterType == AdapterType.MANGADEX && !enabled) "Nonaktif (perlu VPN/WARP)" else "Siap digunakan",
                     "createdAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
@@ -324,6 +346,7 @@ class HalamanRepository(
     }
 
     suspend fun toggleSourceEnabled(source: ManhwaSource, enabled: Boolean): Result<Unit> {
+        if (isGuest) return guestLocal.toggleSourceEnabled(source, enabled)
         val uid = try { requireUserId() } catch (e: Exception) { return Result.failure(e) }
         val ref = db.collection("users").document(uid).collection("sources").document(source.id)
         return try {
@@ -340,6 +363,7 @@ class HalamanRepository(
     }
 
     suspend fun deleteSource(sourceId: String): Result<Unit> {
+        if (isGuest) return guestLocal.deleteSource(sourceId)
         val uid = try { requireUserId() } catch (e: Exception) { return Result.failure(e) }
         val ref = db.collection("users").document(uid).collection("sources").document(sourceId)
         return try {
@@ -388,6 +412,12 @@ class HalamanRepository(
     ): Result<String> {
         val cleanTitle = title.trim().take(200)
         if (cleanTitle.isBlank()) return Result.failure(IllegalArgumentException("Judul manhwa wajib diisi."))
+        if (isGuest) {
+            return guestLocal.saveManhwaManual(
+                existingId, cleanTitle, author, synopsis, coverUrl, status, rating,
+                totalChapters, rawTags, normalizedGenres, sourceName, sourceUrl
+            )
+        }
         val uid = try { requireUserId() } catch (e: Exception) { return Result.failure(e) }
         val normKey = normalizeTitleKey(cleanTitle).ifBlank { "manhwa" }.take(200)
         val docId = sanitizeDocId(existingId ?: "mh_${normKey.take(40)}_${System.currentTimeMillis() % 100000}")
@@ -446,6 +476,7 @@ class HalamanRepository(
     }
 
     suspend fun deleteManhwa(manhwaId: String): Result<Unit> {
+        if (isGuest) return guestLocal.deleteManhwa(manhwaId)
         val uid = try { requireUserId() } catch (e: Exception) { return Result.failure(e) }
         val ref = db.collection("users").document(uid).collection("library").document(manhwaId)
         return try {
@@ -460,6 +491,7 @@ class HalamanRepository(
     }
 
     suspend fun toggleFavorite(item: ManhwaItem): Result<Unit> {
+        if (isGuest) return guestLocal.toggleFavorite(item)
         val uid = try { requireUserId() } catch (e: Exception) { return Result.failure(e) }
         val newFav = !item.favorite
         val ref = db.collection("users").document(uid).collection("library").document(item.id)
@@ -499,60 +531,190 @@ class HalamanRepository(
         }
     }
 
+    suspend fun ensureDefaultSourcesPresent(existing: List<ManhwaSource>) {
+        if (isGuest) {
+            guestLocal.ensureDefaultSourcesPresent(existing)
+            return
+        }
+        val existingByName = existing.associateBy { it.name.lowercase() }
+        val existingById = existing.associateBy { it.id }
+        DefaultSourcesCatalog.ALL.forEach { seed ->
+            val current = existingById[seed.id] ?: existingByName[seed.name.lowercase()]
+            if (current == null) {
+                upsertSource(
+                    sourceId = seed.id,
+                    name = seed.name,
+                    baseUrl = seed.baseUrl,
+                    adapterType = seed.adapter,
+                    enabled = seed.defaultEnabled,
+                    existingCreatedAtPresent = false
+                )
+            } else {
+                val needsSync = current.adapter() != seed.adapter ||
+                    current.baseUrl != seed.baseUrl ||
+                    current.name != seed.name
+                if (needsSync) {
+                    upsertSource(
+                        sourceId = current.id,
+                        name = seed.name,
+                        baseUrl = seed.baseUrl,
+                        adapterType = seed.adapter,
+                        enabled = current.enabled,
+                        existingCreatedAtPresent = true
+                    )
+                }
+            }
+        }
+    }
+
+    private fun normalizeLegacySourceInMemory(source: ManhwaSource): ManhwaSource {
+        val seed = DefaultSourcesCatalog.seedFor(source) ?: return source
+        return source.copy(
+            name = seed.name,
+            baseUrl = seed.baseUrl,
+            adapterType = seed.adapter.name
+        )
+    }
+
     suspend fun syncSourcesAndMerge(
         sources: List<ManhwaSource>,
         existingLibrary: List<ManhwaItem>,
-        query: String = ""
-    ): Pair<List<SourceFetchResult>, Int> {
+        query: String = "",
+        preferredLang: String = "id",
+        selectedSourceIds: Set<String>? = null,
+        targetGenre: String = "",
+        maxItemsPerSource: Int = 45
+    ): Pair<BulkGetSummary, List<DuplicateGroup>> {
+        if (isGuest) return guestLocal.syncSourcesAndMerge(
+            sources = sources,
+            existingLibrary = existingLibrary,
+            query = query,
+            preferredLang = preferredLang,
+            selectedSourceIds = selectedSourceIds,
+            targetGenre = targetGenre,
+            maxItemsPerSource = maxItemsPerSource
+        )
         val uid = requireUserId()
-        val activeSources = sources.filter { it.enabled && it.adapter() != AdapterType.MANUAL }
-        val fetchResults = mutableListOf<SourceFetchResult>()
-        val allDrafts = mutableListOf<FetchedManhwaDraft>()
+        val normalizedAll = curatedBuiltInSources(sources.map(::normalizeLegacySourceInMemory))
+        val targetSources = when {
+            !selectedSourceIds.isNullOrEmpty() -> normalizedAll.filter { it.id in selectedSourceIds }
+            else -> {
+                val enabledOnes = normalizedAll.filter { it.enabled }
+                enabledOnes.ifEmpty {
+                    normalizedAll.filter { it.id == "src_luacomic" || it.name.contains("lua", true) }.take(1)
+                }
+            }
+        }
+        val fetchResults = fetcher.fetchSourcesConcurrently(
+            sources = targetSources,
+            query = query,
+            preferredLang = preferredLang,
+            targetGenre = targetGenre,
+            maxItemsPerSource = maxItemsPerSource
+        )
+        val resultBySourceId = fetchResults.associateBy { it.sourceId }
 
-        for (src in activeSources) {
-            val result = fetcher.fetchFromSource(src, query)
-            fetchResults.add(result)
-            updateSourceSyncStatus(uid, src.id, result.statusMessage)
-            if (result.success) allDrafts.addAll(result.items)
+        for (src in targetSources) {
+            val res = resultBySourceId[src.id] ?: continue
+            updateSourceSyncStatus(uid, src.id, res.statusMessage)
         }
 
-        val existingByKey = existingLibrary.associateBy { it.normalizedKey }.toMutableMap()
-        var mergedCount = 0
+        val allDrafts = fetchResults.filter { it.success }.flatMap { it.items }
+        val groupedByKey = allDrafts
+            .filter { it.normalizedKey.isNotBlank() || normalizeTitleKey(it.title).isNotBlank() }
+            .groupBy { it.normalizedKey.ifBlank { normalizeTitleKey(it.title) } }
 
-        for (draft in allDrafts) {
-            val key = draft.normalizedKey.ifBlank { normalizeTitleKey(draft.title) }
-            if (key.isBlank()) continue
+        val existingByKey = existingLibrary.associateBy { it.normalizedKey }
+        val duplicateGroups = mutableListOf<DuplicateGroup>()
+        var savedUniqueCount = 0
+
+        for ((key, drafts) in groupedByKey) {
+            val distinctSources = drafts.distinctBy { it.sourceName.lowercase() }
             val existing = existingByKey[key]
-            try {
+            val hasConflictWithExisting = existing != null &&
+                distinctSources.any { d -> existing.sourceNames.none { it.equals(d.sourceName, ignoreCase = true) } }
+
+            if (distinctSources.size >= 2 || hasConflictWithExisting) {
+                val candidates = mutableListOf<DuplicateCandidate>()
                 if (existing != null) {
-                    val mergedTags = (existing.rawTags + draft.rawTags).distinct().take(40)
-                    val mergedSources = (existing.sourceNames + draft.sourceName).distinct().take(15)
-                    val mergedUrls = (existing.sourceUrls + draft.sourceUrl).filter { it.isNotBlank() }.distinct().take(15)
-                    val bestCover = existing.coverUrl.ifBlank { draft.coverUrl }
-                    val bestSynopsis = if (existing.synopsis.length >= draft.synopsis.length) existing.synopsis else draft.synopsis
-                    val bestChapters = maxOf(existing.totalChapters, draft.totalChapters)
-                    db.collection("users").document(uid).collection("library").document(existing.id)
-                        .update(
+                    candidates.add(
+                        DuplicateCandidate(
+                            candidateId = "existing_${existing.id}",
+                            existingManhwaId = existing.id,
+                            title = existing.title,
+                            normalizedKey = key,
+                            synopsis = cleanSynopsisText(existing.synopsis),
+                            coverUrl = existing.coverUrl,
+                            author = existing.author,
+                            status = existing.statusEnum(),
+                            rating = existing.rating,
+                            totalChapters = existing.totalChapters,
+                            rawTags = existing.rawTags,
+                            sourceId = existing.primarySourceId,
+                            sourceName = existing.sourceNames.firstOrNull() ?: "Tersimpan",
+                            sourceUrl = existing.sourceUrls.firstOrNull().orEmpty(),
+                            externalId = existing.externalId,
+                            lastUpdatedMillis = existing.effectiveUpdatedMillis(),
+                            latestChapterLabel = existing.latestChapterLabel,
+                            recentChaptersSummary = existing.recentChaptersSummary
+                        )
+                    )
+                }
+                distinctSources.forEach { d ->
+                    candidates.add(
+                        DuplicateCandidate(
+                            candidateId = "${d.sourceName}_${d.externalId.ifBlank { key }}",
+                            existingManhwaId = null,
+                            title = d.title,
+                            normalizedKey = key,
+                            synopsis = cleanSynopsisText(d.synopsis),
+                            coverUrl = d.coverUrl,
+                            author = d.author,
+                            status = d.status,
+                            rating = d.rating,
+                            totalChapters = d.totalChapters,
+                            rawTags = d.rawTags,
+                            sourceId = d.sourceId,
+                            sourceName = d.sourceName,
+                            sourceUrl = d.sourceUrl,
+                            externalId = d.externalId,
+                            lastUpdatedMillis = d.lastUpdatedMillis,
+                            latestChapterLabel = d.latestChapterLabel,
+                            recentChaptersSummary = d.recentChaptersSummary
+                        )
+                    )
+                }
+                duplicateGroups.add(
+                    DuplicateGroup(
+                        normalizedKey = key,
+                        displayTitle = distinctSources.first().title,
+                        candidates = candidates.distinctBy { it.sourceName.lowercase() }
+                    )
+                )
+            } else {
+                val draft = distinctSources.first()
+                try {
+                    val docId = sanitizeDocId(existing?.id ?: "mh_${draft.sourceName}_${draft.externalId.ifBlank { key }}")
+                    val ref = db.collection("users").document(uid).collection("library").document(docId)
+                    if (existing != null) {
+                        ref.update(
                             mapOf(
-                                "synopsis" to bestSynopsis.take(4000),
-                                "coverUrl" to bestCover.take(600),
-                                "totalChapters" to bestChapters,
-                                "rawTags" to mergedTags,
-                                "sourceNames" to mergedSources,
-                                "sourceUrls" to mergedUrls,
+                                "synopsis" to cleanSynopsisText(draft.synopsis).ifBlank { existing.synopsis }.take(4000),
+                                "coverUrl" to draft.coverUrl.ifBlank { existing.coverUrl }.take(600),
+                                "totalChapters" to maxOf(existing.totalChapters, draft.totalChapters.coerceIn(0L, 50000L)),
+                                "rawTags" to (existing.rawTags + draft.rawTags).distinct().take(40),
+                                "altTitles" to TitleMatchHelper.mergeAltTitles(draft.title, existing.altTitles, draft.altTitles),
+                                "lastUpdatedMillis" to (draft.lastUpdatedMillis.takeIf { it > 0L } ?: System.currentTimeMillis()),
+                                "latestChapterLabel" to draft.latestChapterLabel.ifBlank { existing.latestChapterLabel }.take(80),
+                                "recentChaptersSummary" to draft.recentChaptersSummary.ifBlank { existing.recentChaptersSummary }.take(400),
                                 "updatedAt" to FieldValue.serverTimestamp()
                             )
                         ).await()
-                    mergedCount++
-                } else {
-                    val docId = sanitizeDocId("mh_${draft.sourceName}_${draft.externalId.ifBlank { key }}")
-                    val ref = db.collection("users").document(uid).collection("library").document(docId)
-                    val snap = ref.get().await()
-                    if (!snap.exists()) {
+                    } else {
                         val payload = mapOf(
                             "title" to draft.title.take(200),
                             "normalizedKey" to key.take(200),
-                            "synopsis" to draft.synopsis.take(4000),
+                            "synopsis" to cleanSynopsisText(draft.synopsis).take(4000),
                             "coverUrl" to draft.coverUrl.take(600),
                             "author" to draft.author.take(120),
                             "status" to draft.status.name,
@@ -560,41 +722,322 @@ class HalamanRepository(
                             "totalChapters" to draft.totalChapters.coerceIn(0L, 50000L),
                             "rawTags" to draft.rawTags.distinct().take(40),
                             "normalizedGenres" to emptyList<String>(),
+                            "altTitles" to TitleMatchHelper.mergeAltTitles(draft.title, draft.altTitles),
                             "sourceNames" to listOf(draft.sourceName).take(15),
                             "sourceUrls" to listOf(draft.sourceUrl).filter { it.isNotBlank() }.take(15),
                             "primarySourceId" to draft.sourceId.take(128),
                             "externalId" to draft.externalId.take(200),
                             "favorite" to false,
                             "manualEntry" to false,
+                            "lastUpdatedMillis" to (draft.lastUpdatedMillis.takeIf { it > 0L } ?: System.currentTimeMillis()),
+                            "latestChapterLabel" to draft.latestChapterLabel.take(80),
+                            "recentChaptersSummary" to draft.recentChaptersSummary.take(400),
                             "createdAt" to FieldValue.serverTimestamp(),
                             "updatedAt" to FieldValue.serverTimestamp()
                         )
                         ref.set(payload).await()
-                        existingByKey[key] = ManhwaItem(
-                            id = docId,
-                            title = draft.title,
-                            normalizedKey = key,
-                            synopsis = draft.synopsis,
-                            coverUrl = draft.coverUrl,
-                            rawTags = draft.rawTags,
-                            sourceNames = listOf(draft.sourceName),
-                            sourceUrls = listOf(draft.sourceUrl)
-                        )
-                        mergedCount++
                     }
+                    savedUniqueCount++
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    handleFirestoreError(e, OperationType.WRITE, "users/$uid/library")
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                handleFirestoreError(e, OperationType.WRITE, "users/$uid/library")
             }
         }
-        return fetchResults to mergedCount
+
+        val summary = BulkGetSummary(
+            totalSources = targetSources.size,
+            succeededSources = fetchResults.count { it.success },
+            savedUniqueCount = savedUniqueCount,
+            duplicateGroupCount = duplicateGroups.size,
+            sourceStatuses = fetchResults.map {
+                SourceStatusSummary(
+                    sourceName = it.sourceName,
+                    success = it.success,
+                    itemCount = it.items.size,
+                    message = it.statusMessage,
+                    httpCode = it.httpCode,
+                    endpointUrl = it.endpointUrl,
+                    errorDetail = it.errorDetail
+                )
+            },
+            targetGenre = targetGenre
+        )
+        return summary to duplicateGroups
+    }
+
+    suspend fun searchAcrossAllDefaultSources(
+        sources: List<ManhwaSource>,
+        query: String,
+        preferredLang: String = "id"
+    ): SmartSearchOutcome {
+        if (isGuest) return guestLocal.searchAcrossAllDefaultSources(sources, query, preferredLang)
+        val searchTargets = curatedBuiltInSources(sources.map(::normalizeLegacySourceInMemory))
+        val localCorePhrases = TitleMatchHelper.extractCoreSearchPhrases(query)
+        val aiExpansion = aiService.expandManhwaSearchQuery(query).getOrNull()
+        val queryNorm = normalizeTitleKey(query)
+
+        val expandedForFetch = buildList {
+            aiExpansion?.coreKeywords?.let(::addAll)
+            addAll(localCorePhrases)
+            aiExpansion?.primaryVariants?.let(::addAll)
+        }.map { it.trim() }
+            .filter { it.length >= 3 && normalizeTitleKey(it) != queryNorm }
+            .distinctBy { normalizeTitleKey(it) }
+
+        val allScoringVariants = buildList {
+            aiExpansion?.allAliases?.let(::addAll)
+            aiExpansion?.primaryVariants?.let(::addAll)
+            aiExpansion?.coreKeywords?.let(::addAll)
+            addAll(localCorePhrases)
+        }.map { it.trim() }
+            .filter { it.length >= 3 }
+            .distinctBy { normalizeTitleKey(it) }
+
+        val results = fetcher.searchTitlesAcrossSources(
+            sources = searchTargets,
+            query = query,
+            expandedQueries = expandedForFetch,
+            preferredLang = preferredLang,
+            limitPerSource = 15
+        )
+        val statuses = results.map {
+            SourceStatusSummary(
+                sourceName = it.sourceName,
+                success = it.success,
+                itemCount = it.items.size,
+                message = it.statusMessage,
+                httpCode = it.httpCode,
+                endpointUrl = it.endpointUrl,
+                errorDetail = it.errorDetail
+            )
+        }
+        val allCandidates = results.filter { it.success }.flatMap { res ->
+            res.items.mapNotNull { d ->
+                val cleanSyn = cleanSynopsisText(d.synopsis)
+                val match = TitleMatchHelper.scoreCandidate(
+                    originalQuery = query,
+                    expandedVariants = allScoringVariants,
+                    candidateTitle = d.title,
+                    altTitles = d.altTitles,
+                    synopsis = cleanSyn
+                )
+                if (match.score < 0.34) return@mapNotNull null
+
+                val savedAliases = TitleMatchHelper.mergeAltTitles(
+                    d.title,
+                    d.altTitles,
+                    if (match.kind == MatchKind.EXACT || match.kind == MatchKind.ALIAS || match.score >= 0.75) {
+                        listOf(query.trim())
+                    } else {
+                        emptyList()
+                    },
+                    if (match.kind == MatchKind.ALIAS && match.matchedTerm.isNotBlank()) {
+                        listOf(match.matchedTerm)
+                    } else {
+                        emptyList()
+                    }
+                )
+                SmartSearchCandidate(
+                    candidateId = "${d.sourceId}_${d.externalId.ifBlank { d.normalizedKey }}",
+                    title = d.title,
+                    normalizedKey = d.normalizedKey.ifBlank { normalizeTitleKey(d.title) },
+                    synopsis = cleanSyn,
+                    coverUrl = d.coverUrl,
+                    author = d.author,
+                    status = d.status,
+                    rating = d.rating,
+                    totalChapters = d.totalChapters,
+                    rawTags = d.rawTags,
+                    sourceId = d.sourceId,
+                    sourceName = d.sourceName,
+                    sourceUrl = d.sourceUrl,
+                    externalId = d.externalId,
+                    lastUpdatedMillis = d.lastUpdatedMillis,
+                    latestChapterLabel = d.latestChapterLabel,
+                    recentChaptersSummary = d.recentChaptersSummary,
+                    altTitles = savedAliases,
+                    matchScore = match.score,
+                    matchKind = match.kind,
+                    matchLabel = match.badgeLabel
+                )
+            }
+        }
+        val groups = allCandidates
+            .filter { it.normalizedKey.isNotBlank() }
+            .groupBy { it.normalizedKey }
+            .map { (key, list) ->
+                val uniqueBySource = list
+                    .sortedByDescending { it.matchScore }
+                    .distinctBy { it.sourceName.lowercase() }
+                    .sortedWith(
+                        compareByDescending<SmartSearchCandidate> { it.matchScore }
+                            .thenBy { c ->
+                                DefaultSourcesCatalog.ALL.indexOfFirst {
+                                    it.id == c.sourceId || it.name.equals(c.sourceName, ignoreCase = true)
+                                }.takeIf { it >= 0 } ?: 99
+                            }
+                    )
+                val best = uniqueBySource.first()
+                val mergedAlts = TitleMatchHelper.mergeAltTitles(
+                    best.title,
+                    uniqueBySource.flatMap { it.altTitles },
+                    uniqueBySource.map { it.title }
+                )
+                SmartSearchGroup(
+                    normalizedKey = key,
+                    displayTitle = best.title,
+                    coverUrl = uniqueBySource.firstOrNull { it.coverUrl.isNotBlank() }?.coverUrl.orEmpty(),
+                    genres = uniqueBySource.flatMap { it.rawTags }.distinct().take(4),
+                    candidates = uniqueBySource,
+                    altTitles = mergedAlts,
+                    matchScore = best.matchScore,
+                    matchKind = best.matchKind,
+                    matchLabel = best.matchLabel
+                )
+            }
+            .sortedWith(
+                compareByDescending<SmartSearchGroup> { it.matchScore }
+                    .thenByDescending { it.candidates.size }
+            )
+            .take(20)
+
+        val displayVariants = buildList {
+            aiExpansion?.coreKeywords?.firstOrNull()?.let(::add)
+            aiExpansion?.primaryVariants?.let(::addAll)
+            if (isEmpty()) addAll(localCorePhrases)
+        }.map { it.trim() }
+            .filter { it.length >= 3 && normalizeTitleKey(it) != queryNorm }
+            .distinctBy { normalizeTitleKey(it) }
+            .take(4)
+
+        return SmartSearchOutcome(
+            groups = groups,
+            statuses = statuses,
+            expandedVariants = displayVariants
+        )
+    }
+
+    suspend fun saveSingleSmartMatch(candidate: SmartSearchCandidate): Result<String> {
+        if (isGuest) return guestLocal.saveSingleSmartMatch(candidate)
+        val uid = try { requireUserId() } catch (e: Exception) { return Result.failure(e) }
+        val docId = sanitizeDocId("mh_${candidate.sourceName}_${candidate.externalId.ifBlank { candidate.normalizedKey }}")
+        val ref = db.collection("users").document(uid).collection("library").document(docId)
+        return try {
+            val existingSnap = ref.get().await()
+            val existingItem = if (existingSnap.exists()) {
+                existingSnap.toObject(ManhwaItem::class.java)
+            } else null
+            val mergedAlts = TitleMatchHelper.mergeAltTitles(
+                candidate.title,
+                existingItem?.altTitles.orEmpty(),
+                candidate.altTitles
+            )
+            if (existingItem != null) {
+                ref.update(
+                    mapOf(
+                        "title" to candidate.title.take(200),
+                        "normalizedKey" to candidate.normalizedKey.take(200),
+                        "synopsis" to cleanSynopsisText(candidate.synopsis).ifBlank { existingItem.synopsis }.take(4000),
+                        "coverUrl" to candidate.coverUrl.ifBlank { existingItem.coverUrl }.take(600),
+                        "author" to candidate.author.ifBlank { existingItem.author }.take(120),
+                        "status" to candidate.status.name,
+                        "rating" to maxOf(existingItem.rating, candidate.rating.coerceIn(0.0, 10.0)),
+                        "totalChapters" to maxOf(existingItem.totalChapters, candidate.totalChapters.coerceIn(0L, 50000L)),
+                        "rawTags" to (existingItem.rawTags + candidate.rawTags).distinct().take(40),
+                        "altTitles" to mergedAlts,
+                        "lastUpdatedMillis" to (candidate.lastUpdatedMillis.takeIf { it > 0L } ?: System.currentTimeMillis()),
+                        "latestChapterLabel" to candidate.latestChapterLabel.ifBlank { existingItem.latestChapterLabel }.take(80),
+                        "recentChaptersSummary" to candidate.recentChaptersSummary.ifBlank { existingItem.recentChaptersSummary }.take(400),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            } else {
+                val payload = mapOf(
+                    "title" to candidate.title.take(200),
+                    "normalizedKey" to candidate.normalizedKey.take(200),
+                    "synopsis" to cleanSynopsisText(candidate.synopsis).take(4000),
+                    "coverUrl" to candidate.coverUrl.take(600),
+                    "author" to candidate.author.take(120),
+                    "status" to candidate.status.name,
+                    "rating" to candidate.rating.coerceIn(0.0, 10.0),
+                    "totalChapters" to candidate.totalChapters.coerceIn(0L, 50000L),
+                    "rawTags" to candidate.rawTags.distinct().take(40),
+                    "normalizedGenres" to emptyList<String>(),
+                    "altTitles" to mergedAlts,
+                    "sourceNames" to listOf(candidate.sourceName).take(15),
+                    "sourceUrls" to listOf(candidate.sourceUrl).filter { it.isNotBlank() }.take(15),
+                    "primarySourceId" to candidate.sourceId.take(128),
+                    "externalId" to candidate.externalId.take(200),
+                    "favorite" to false,
+                    "manualEntry" to false,
+                    "lastUpdatedMillis" to (candidate.lastUpdatedMillis.takeIf { it > 0L } ?: System.currentTimeMillis()),
+                    "latestChapterLabel" to candidate.latestChapterLabel.take(80),
+                    "recentChaptersSummary" to candidate.recentChaptersSummary.take(400),
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                ref.set(payload).await()
+            }
+            Result.success(docId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, ref.path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun saveSelectedDuplicateCandidate(candidate: DuplicateCandidate): Result<Unit> {
+        if (isGuest) return guestLocal.saveSelectedDuplicateCandidate(candidate)
+        val uid = try { requireUserId() } catch (e: Exception) { return Result.failure(e) }
+        val docId = sanitizeDocId(
+            candidate.existingManhwaId ?: "mh_${candidate.sourceName}_${candidate.externalId.ifBlank { candidate.normalizedKey }}"
+        )
+        val ref = db.collection("users").document(uid).collection("library").document(docId)
+        return try {
+            val payload = mapOf(
+                "title" to candidate.title.take(200),
+                "normalizedKey" to candidate.normalizedKey.take(200),
+                "synopsis" to cleanSynopsisText(candidate.synopsis).take(4000),
+                "coverUrl" to candidate.coverUrl.take(600),
+                "author" to candidate.author.take(120),
+                "status" to candidate.status.name,
+                "rating" to candidate.rating.coerceIn(0.0, 10.0),
+                "totalChapters" to candidate.totalChapters.coerceIn(0L, 50000L),
+                "rawTags" to candidate.rawTags.distinct().take(40),
+                "normalizedGenres" to emptyList<String>(),
+                "sourceNames" to listOf(candidate.sourceName).take(15),
+                "sourceUrls" to listOf(candidate.sourceUrl).filter { it.isNotBlank() }.take(15),
+                "primarySourceId" to candidate.sourceId.take(128),
+                "externalId" to candidate.externalId.take(200),
+                "favorite" to false,
+                "manualEntry" to false,
+                "lastUpdatedMillis" to (candidate.lastUpdatedMillis.takeIf { it > 0L } ?: System.currentTimeMillis()),
+                "latestChapterLabel" to candidate.latestChapterLabel.take(80),
+                "recentChaptersSummary" to candidate.recentChaptersSummary.take(400),
+                "createdAt" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            if (candidate.existingManhwaId != null) {
+                ref.update(payload - "createdAt" - "favorite" - "normalizedGenres").await()
+            } else {
+                ref.set(payload).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, ref.path)
+            Result.failure(e)
+        }
     }
 
     // --- AI Genre Normalization & Recommendations ---
 
     suspend fun runAiGenreNormalization(library: List<ManhwaItem>): Result<Int> {
+        if (isGuest) return guestLocal.runAiGenreNormalization(library)
         val uid = try { requireUserId() } catch (e: Exception) { return Result.failure(e) }
         val targets = library.take(25).map {
             GenreNormalizationInput(
@@ -634,6 +1077,7 @@ class HalamanRepository(
         library: List<ManhwaItem>,
         progressList: List<ReadingProgress>
     ): Result<List<AiRecommendationDraft>> {
+        if (isGuest) return guestLocal.runAiRecommendations(library, progressList)
         val uid = try { requireUserId() } catch (e: Exception) { return Result.failure(e) }
         val favs = library.filter { it.favorite }.map { it.title }
         val aiResult = aiService.generateRecommendations(library, progressList, favs)
@@ -674,6 +1118,7 @@ class HalamanRepository(
         pageNumber: Int,
         note: String
     ): Result<Unit> {
+        if (isGuest) return guestLocal.addPageBookmark(manhwa, chapterId, chapterNumber, pageNumber, note)
         val uid = try { requireUserId() } catch (e: Exception) { return Result.failure(e) }
         val docId = sanitizeDocId("pg_${manhwa.id}_${chapterId}_$pageNumber")
         val ref = db.collection("users").document(uid).collection("bookmarks").document(docId)
@@ -702,6 +1147,7 @@ class HalamanRepository(
     }
 
     suspend fun deleteBookmark(bookmarkId: String): Result<Unit> {
+        if (isGuest) return guestLocal.deleteBookmark(bookmarkId)
         val uid = try { requireUserId() } catch (e: Exception) { return Result.failure(e) }
         val ref = db.collection("users").document(uid).collection("bookmarks").document(bookmarkId)
         return try {
@@ -717,7 +1163,10 @@ class HalamanRepository(
 
     // --- Chapters, Offline Caching & Auto-Resume ---
 
-    suspend fun loadChaptersForManhwa(manhwa: ManhwaItem): List<ChapterSummary> {
+    suspend fun loadChaptersForManhwa(
+        manhwa: ManhwaItem,
+        preferredLanguage: String = "id"
+    ): List<ChapterSummary> {
         val offlineKeys = mutableSetOf<String>()
         val offlineList = try {
             val flowSnapshot = mutableListOf<OfflineChapterEntity>()
@@ -731,28 +1180,48 @@ class HalamanRepository(
         }
         offlineList.forEach { offlineKeys.add(it.chapterId) }
 
-        val liveChapters = if (manhwa.sourceNames.any { it.contains("MangaDex", ignoreCase = true) } && manhwa.externalId.isNotBlank()) {
-            fetcher.fetchMangaDexChapters(manhwa.id, manhwa.externalId, "MangaDex")
-        } else {
-            emptyList()
+        val primarySourceUrl = manhwa.sourceUrls.firstOrNull().orEmpty()
+        val liveChapters = when {
+            manhwa.sourceNames.any { it.contains("MangaDex", ignoreCase = true) } && manhwa.externalId.isNotBlank() ->
+                fetcher.fetchMangaDexChapters(
+                    manhwaId = manhwa.id,
+                    externalId = manhwa.externalId,
+                    sourceName = manhwa.sourceNames.firstOrNull() ?: "MangaDex API",
+                    preferredLanguage = preferredLanguage,
+                    seriesCoverUrl = manhwa.coverUrl
+                )
+            primarySourceUrl.startsWith("http", ignoreCase = true) ->
+                fetcher.fetchGenericWebsiteChapters(
+                    manhwaId = manhwa.id,
+                    seriesUrl = primarySourceUrl,
+                    sourceName = manhwa.sourceNames.firstOrNull() ?: "LuciHub",
+                    preferredLanguage = preferredLanguage,
+                    seriesCoverUrl = manhwa.coverUrl
+                )
+            else -> emptyList()
         }
 
         if (liveChapters.isNotEmpty()) {
             return liveChapters.map { it.copy(offlineSaved = it.id in offlineKeys) }
         }
 
-        val count = manhwa.totalChapters.toInt().coerceIn(1, 30)
-        val sourceLabel = manhwa.sourceNames.firstOrNull() ?: "Halaman"
+        val count = manhwa.totalChapters.toInt().coerceIn(1, 100)
+        val sourceLabel = manhwa.sourceNames.firstOrNull() ?: "LuciHub"
+        val baseTs = manhwa.effectiveUpdatedMillis().takeIf { it > 0L } ?: System.currentTimeMillis()
         return (1..count).map { num ->
             val chId = "ch_${manhwa.id}_$num"
             ChapterSummary(
                 id = chId,
                 manhwaId = manhwa.id,
                 number = num.toDouble(),
-                title = "Bab $num",
+                title = if (preferredLanguage == "en") "Chapter $num" else "Bab $num",
                 sourceName = sourceLabel,
-                pageCount = 6,
-                offlineSaved = chId in offlineKeys
+                externalUrl = primarySourceUrl,
+                pageCount = 0,
+                offlineSaved = chId in offlineKeys,
+                languageCode = preferredLanguage,
+                publishedAtMillis = baseTs - ((count - num) * 86_400_000L * 2L),
+                thumbnailUrl = manhwa.coverUrl
             )
         }.reversed()
     }
@@ -770,26 +1239,17 @@ class HalamanRepository(
             }
         }
 
-        if (chapter.externalUrl.contains("mangadex.org")) {
+        if (chapter.externalUrl.contains("mangadex.org", ignoreCase = true)) {
             val livePages = fetcher.fetchMangaDexChapterPages(chapter.id)
             if (livePages.isNotEmpty()) return livePages
+        } else if (chapter.externalUrl.startsWith("http", ignoreCase = true)) {
+            val livePanels = fetcher.fetchGenericChapterPages(chapter.externalUrl)
+            if (livePanels.isNotEmpty()) return livePanels
         }
 
-        // Readable synopsis/editorial chapter pages for manual or non-image sources
-        val baseSynopsis = manhwa.synopsis.ifBlank {
-            "Catatan bacaan untuk ${manhwa.title} (${chapter.title}). Anda dapat mengatur ukuran font, mengganti latar krem/sepia/gelap, atau menandai halaman penting ini dengan bookmark."
-        }
-        val sentences = baseSynopsis.split(Regex("(?<=[.!?])\\s+")).filter { it.isNotBlank() }
-        val blocks = mutableListOf<String>()
-        blocks.add("${chapter.title} — ${manhwa.title}\n\nSumber: ${chapter.sourceName}\nGenre: ${manhwa.effectiveGenres().joinToString(", ").ifBlank { "Umum" }}")
-        sentences.chunked(2).forEach { chunk ->
-            blocks.add(chunk.joinToString(" "))
-        }
-        if (blocks.size < 4) {
-            blocks.add("Catatan Pembaca: Gunakan kontrol floating yang tersembunyi otomatis saat menggulir untuk menjaga fokus. Ketuk tengah layar kapan saja untuk mengubah ukuran huruf, berpindah mode siang/malam, atau menyimpan halaman ini.")
-            blocks.add("Akhir ${chapter.title}. Posisi bacaan Anda disimpan otomatis secara lokal dan disinkronkan ke cloud agar Anda langsung kembali ke halaman ini saat membuka kembali ${manhwa.title}.")
-        }
-        return blocks.mapIndexed { idx, text -> ChapterPage(idx, textParagraph = text) }
+        // Do NOT generate fake novel paragraphs for manhwa titles; return empty so ReaderScreen
+        // displays an honest comic-image unavailable state with a direct "Open in Browser" button.
+        return emptyList()
     }
 
     suspend fun downloadChapterOffline(manhwa: ManhwaItem, chapter: ChapterSummary): Result<Unit> {
@@ -809,8 +1269,12 @@ class HalamanRepository(
                     pagesPayload = payload
                 )
             )
-            auth.currentUser?.uid?.let { uid ->
-                grantBadgeAndXp(uid, badgeId = "offline_ready", bonusXp = 100)
+            if (isGuest) {
+                guestLocal.grantBadge("offline_ready", 100)
+            } else {
+                auth.currentUser?.uid?.let { uid ->
+                    grantBadgeAndXp(uid, badgeId = "offline_ready", bonusXp = 100)
+                }
             }
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -855,12 +1319,30 @@ class HalamanRepository(
                 lastPageIndex = clampedPage,
                 totalPages = safeTotal,
                 scrollOffset = scrollOffset.coerceAtLeast(0),
-                readingSeconds = accumulatedSeconds
+                readingSeconds = accumulatedSeconds,
+                manhwaTitle = manhwa.title,
+                coverUrl = manhwa.coverUrl,
+                completed = chapterCompleted,
+                genresCsv = manhwa.effectiveGenres().joinToString("|||")
             )
         )
 
+        if (isGuest) {
+            if (sessionDeltaSeconds >= 5L || chapterCompleted) {
+                guestLocal.updateTelemetry(
+                    deltaSeconds = sessionDeltaSeconds.coerceAtLeast(0L),
+                    chaptersIncrement = if (chapterCompleted) 1L else 0L,
+                    bookmarkCount = bookmarkCount,
+                    activeSourceCount = activeSourceCount,
+                    offlineCount = offlineCount
+                )
+            }
+            return Result.success(Unit)
+        }
+
         val uid = auth.currentUser?.uid ?: return Result.success(Unit)
-        val progressRef = db.collection("users").document(uid).collection("progress").document(manhwa.id)
+        val safeProgressId = sanitizeDocId(manhwa.id)
+        val progressRef = db.collection("users").document(uid).collection("progress").document(safeProgressId)
         return try {
             progressRef.set(
                 mapOf(
@@ -882,7 +1364,7 @@ class HalamanRepository(
             ).await()
 
             if (sessionDeltaSeconds >= 5L || chapterCompleted) {
-                val sessId = "s_${System.currentTimeMillis()}"
+                val sessId = "s_${System.currentTimeMillis()}_${UUID.randomUUID().toString().replace("-", "").take(6)}"
                 db.collection("users").document(uid).collection("sessions").document(sessId)
                     .set(
                         mapOf(
@@ -1007,6 +1489,8 @@ class HalamanRepository(
                     "updatedAt" to FieldValue.serverTimestamp()
                 ).filterValues { it != null }
             ).await()
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             // Non-critical badge update
         }

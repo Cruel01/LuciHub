@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
     <item
-        android:width="66dp"
-        android:height="66dp"
-        android:drawable="@drawable/halaman_launcher_icon_1798038088137"
+        android:width="108dp"
+        android:height="108dp"
+        android:drawable="@drawable/lucihub_exact_vector_1798045279001"
         android:gravity="center" />
 </layer-list>

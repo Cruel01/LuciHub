@@ -53,6 +53,12 @@ data class AiRecommendationDraft(
     val suggestedGenres: List<String>
 )
 
+data class TitleQueryExpansion(
+    val primaryVariants: List<String>,
+    val coreKeywords: List<String>,
+    val allAliases: List<String>
+)
+
 class GeminiAiService {
     private val normalizeSchema = Schema.obj(
         properties = mapOf(
@@ -124,6 +130,37 @@ class GeminiAiService {
         Firebase.ai.generativeModel(
             modelName = "gemini-3.5-flash-lite",
             generationConfig = buildJsonConfig(recommendationSchema, ThinkingLevel.MINIMAL)
+        )
+    }
+
+    private val queryExpansionSchema = Schema.obj(
+        properties = mapOf(
+            "officialTitles" to Schema.array(
+                items = Schema.string(description = "Official or popular alternative English scanlation titles"),
+                description = "Up to 5 alternative English titles used by scanlation or webtoon sites"
+            ),
+            "koreanOrRomanized" to Schema.array(
+                items = Schema.string(description = "Original Korean, Japanese, Chinese, or romanized title"),
+                description = "Up to 3 original/romanized titles if known"
+            ),
+            "coreKeywords" to Schema.array(
+                items = Schema.string(description = "Short 2-3 word distinctive English keyword phrase for site search"),
+                description = "Up to 3 short search phrases such as 'golden spoon'"
+            )
+        )
+    )
+
+    private val fastSearchExpandModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = "gemini-3.5-flash-lite",
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = queryExpansionSchema
+                maxOutputTokens = 1024
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = ThinkingLevel.MINIMAL
+                }
+            }
         )
     }
 
@@ -301,6 +338,70 @@ class GeminiAiService {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "AI recommendations failed", e)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Expands a user's manhwa search query into alternative English scanlation titles,
+     * Korean/romanized names, and short distinctive search keywords using fast Gemini Flash-Lite.
+     * Uses a tight timeout so interactive search never stalls.
+     */
+    suspend fun expandManhwaSearchQuery(rawQuery: String): Result<TitleQueryExpansion> {
+        val clean = rawQuery.trim()
+        if (clean.length < 2) {
+            return Result.success(TitleQueryExpansion(emptyList(), emptyList(), emptyList()))
+        }
+        return try {
+            val prompt = """
+                You help a manhwa/webtoon reader find a comic across scanlation sites that often translate Korean/Japanese/Chinese titles differently.
+                Input title query: "$clean"
+
+                Return JSON with:
+                - officialTitles: up to 5 well-known English official or alternate fan-translation titles (example: if user types "here come the golden spoon", include "Say Ah, The Golden Spoon Is Entering", "Here Comes the Silver Spoon", etc.)
+                - koreanOrRomanized: up to 3 original/romanized titles if known
+                - coreKeywords: up to 3 short 1-3 word distinctive English keyword phrases that reliably match across translations (example: "golden spoon")
+
+                Do not invent unrelated series. Keep entries concise.
+            """.trimIndent()
+
+            val rawJson = withTimeout(6_500L) {
+                val buffer = StringBuilder()
+                fastSearchExpandModel.generateContentStream(prompt).collect { chunk ->
+                    val text = chunk.text
+                    if (!text.isNullOrEmpty()) buffer.append(text)
+                }
+                buffer.toString()
+            }
+            if (rawJson.isBlank()) {
+                return Result.failure(IllegalStateException("Respons ekspansi pencarian kosong."))
+            }
+            val root = JSONObject(rawJson)
+            fun readArr(key: String): List<String> {
+                val arr = root.optJSONArray(key) ?: return emptyList()
+                return (0 until arr.length())
+                    .mapNotNull { arr.optString(it, "").trim().takeIf { s -> s.length >= 2 && !s.equals("null", true) } }
+                    .distinct()
+            }
+            val official = readArr("officialTitles").take(5)
+            val original = readArr("koreanOrRomanized").take(3)
+            val keywords = readArr("coreKeywords").take(3)
+            val all = (official + original).distinct().take(8)
+            Result.success(
+                TitleQueryExpansion(
+                    primaryVariants = official,
+                    coreKeywords = keywords,
+                    allAliases = all
+                )
+            )
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            Log.w(TAG, "Search query expansion timed out; falling back to local keywords", e)
+            Result.failure(e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Search query expansion failed; falling back to local keywords", e)
             Result.failure(e)
         }
     }

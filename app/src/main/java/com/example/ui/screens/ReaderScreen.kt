@@ -38,9 +38,12 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.NavigateBefore
 import androidx.compose.material.icons.automirrored.rounded.NavigateNext
 import androidx.compose.material.icons.rounded.BookmarkAdd
+import androidx.compose.material.icons.rounded.BrokenImage
 import androidx.compose.material.icons.rounded.FormatSize
 import androidx.compose.material.icons.rounded.MoreHoriz
+import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -48,6 +51,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
@@ -68,7 +72,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -107,14 +113,23 @@ fun ReaderScreen(
     onBookmarkPage: (String) -> Unit,
     onExitAndSave: (Boolean) -> Unit
 ) {
+    val currentOnExitAndSave by androidx.compose.runtime.rememberUpdatedState(onExitAndSave)
+    var exitSaved by remember(readerState.manhwa?.id) { mutableStateOf(false) }
+
     BackHandler {
-        onExitAndSave(false)
+        if (!exitSaved) {
+            exitSaved = true
+            currentOnExitAndSave(false)
+        }
         onBack()
     }
 
-    DisposableEffect(Unit) {
+    DisposableEffect(readerState.manhwa?.id) {
         onDispose {
-            onExitAndSave(false)
+            if (!exitSaved) {
+                exitSaved = true
+                currentOnExitAndSave(false)
+            }
         }
     }
 
@@ -176,11 +191,80 @@ fun ReaderScreen(
             }
             .testTag("reader_surface")
     ) {
+        val uriHandler = LocalUriHandler.current
         if (readerState.loading) {
             CircularProgressIndicator(
                 modifier = Modifier.align(Alignment.Center),
                 color = MaterialTheme.colorScheme.primary
             )
+        } else if (readerState.pages.isEmpty()) {
+            val externalLink = readerState.activeChapter?.externalUrl?.takeIf { it.startsWith("https://") }
+                ?: readerState.manhwa?.sourceUrls?.firstOrNull()?.takeIf { it.startsWith("https://") }
+                ?: ""
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .widthIn(max = 420.dp)
+                    .padding(24.dp)
+            ) {
+                Column(
+                    modifier = Modifier.padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.BrokenImage,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(40.dp)
+                    )
+                    Text(
+                        text = "Panel gambar bab tidak dapat dimuat",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        textAlign = TextAlign.Center
+                    )
+                    Text(
+                        text = "Situs sumber kemungkinan melindungi halaman gambar dengan JavaScript/Cloudflare. Kamu tetap bisa membuka bab asli langsung di browser agar tampil sebagai manhwa penuh.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (externalLink.isNotBlank()) {
+                            Button(
+                                onClick = { runCatching { uriHandler.openUri(externalLink) } },
+                                shape = RoundedCornerShape(50.dp),
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("reader_open_browser_button")
+                            ) {
+                                Icon(Icons.Rounded.OpenInBrowser, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Buka di Browser")
+                            }
+                        }
+                        readerState.activeChapter?.let { active ->
+                            OutlinedButton(
+                                onClick = { onSwitchChapter(active) },
+                                shape = RoundedCornerShape(50.dp),
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("reader_retry_chapter_button")
+                            ) {
+                                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Coba Lagi")
+                            }
+                        }
+                    }
+                }
+            }
         } else {
             LazyColumn(
                 state = listState,

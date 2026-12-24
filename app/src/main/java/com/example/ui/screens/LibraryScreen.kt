@@ -49,9 +49,13 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.core.LocalAppStrings
 import com.example.data.model.BookmarkType
 import com.example.ui.components.EditorialTitleText
+import com.example.ui.components.FloatingTopBarSurface
+import com.example.ui.components.GlobeLanguageButton
 import com.example.ui.components.ManhwaCoverImage
+import com.example.ui.components.SourceBadgePill
 import com.example.ui.components.formatDurationIndonesian
 import com.example.viewmodel.HalamanUiState
 
@@ -69,8 +73,10 @@ fun LibraryScreen(
     onOpenReader: (String, String?) -> Unit,
     onDeleteBookmark: (String) -> Unit,
     onDeleteOffline: (String) -> Unit,
-    onSyncAll: () -> Unit
+    onSyncAll: () -> Unit,
+    onToggleLanguage: () -> Unit
 ) {
+    val strings = LocalAppStrings.current
     var activeTab by remember { mutableStateOf(LibraryTab.FAVORITES) }
 
     val favoriteBooks = remember(state.library) { state.library.filter { it.favorite } }
@@ -89,26 +95,45 @@ fun LibraryScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
-            .windowInsetsPadding(WindowInsets.statusBars)
     ) {
-        // Editorial header mirroring left screen ("Cart, 3 items")
-        EditorialTitleText(
-            primary = "Pustaka",
-            secondary = "$totalCount item",
-            modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp)
-        )
+        FloatingTopBarSurface {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 18.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                EditorialTitleText(
+                    primary = strings.libraryTitle,
+                    secondary = "$totalCount item",
+                    modifier = Modifier.weight(1f)
+                )
+                GlobeLanguageButton(
+                    langCode = strings.langCode,
+                    onClick = onToggleLanguage
+                )
+            }
+        }
 
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp),
+                .padding(horizontal = 18.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             LibraryTab.entries.forEach { tab ->
+                val lbl = when (tab) {
+                    LibraryTab.FAVORITES -> strings.tabFavorites
+                    LibraryTab.PAGES -> strings.tabPages
+                    LibraryTab.OFFLINE -> strings.tabOffline
+                    LibraryTab.HISTORY -> strings.tabHistory
+                }
                 FilterChip(
                     selected = activeTab == tab,
                     onClick = { activeTab = tab },
-                    label = { Text(tab.label, style = MaterialTheme.typography.labelSmall, maxLines = 1) },
+                    shape = RoundedCornerShape(50.dp),
+                    label = { Text(lbl, style = MaterialTheme.typography.labelSmall, maxLines = 1) },
                     colors = FilterChipDefaults.filterChipColors(
                         selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
                         selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
@@ -118,7 +143,7 @@ fun LibraryScreen(
             }
         }
 
-        Spacer(modifier = Modifier.height(10.dp))
+        Spacer(modifier = Modifier.height(6.dp))
 
         LazyColumn(
             modifier = Modifier.weight(1f),
@@ -146,12 +171,20 @@ fun LibraryScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                                 ) {
-                                    ManhwaCoverImage(
-                                        coverUrl = item.coverUrl,
-                                        contentDescription = item.title,
-                                        modifier = Modifier.size(width = 58.dp, height = 78.dp),
-                                        cornerRadius = 12
-                                    )
+                                    Box(modifier = Modifier.size(width = 58.dp, height = 78.dp)) {
+                                        ManhwaCoverImage(
+                                            coverUrl = item.coverUrl,
+                                            contentDescription = item.title,
+                                            modifier = Modifier.fillMaxSize(),
+                                            cornerRadius = 12
+                                        )
+                                        SourceBadgePill(
+                                            sourceName = item.sourceNames.firstOrNull().orEmpty(),
+                                            modifier = Modifier
+                                                .align(Alignment.TopEnd)
+                                                .padding(3.dp)
+                                        )
+                                    }
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(item.title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                         Text(
@@ -296,7 +329,7 @@ fun LibraryScreen(
                 Button(
                     onClick = onSyncAll,
                     enabled = !state.isSyncingSources,
-                    shape = RoundedCornerShape(18.dp),
+                    shape = RoundedCornerShape(50.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
                     modifier = Modifier
                         .fillMaxWidth()
@@ -306,7 +339,7 @@ fun LibraryScreen(
                     Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        if (state.isSyncingSources) "Menyinkronkan Semua Sumber..." else "Sinkronkan Semua Sumber"
+                        if (state.isSyncingSources) strings.syncingLabel else strings.syncAllSources
                     )
                 }
             }

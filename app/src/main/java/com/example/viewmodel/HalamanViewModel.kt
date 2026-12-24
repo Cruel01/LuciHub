@@ -10,8 +10,11 @@ import com.example.data.local.OfflineChapterEntity
 import com.example.data.model.AdapterType
 import com.example.data.model.AiRecommendation
 import com.example.data.model.BookmarkEntry
+import com.example.data.model.BulkGetSummary
 import com.example.data.model.ChapterPage
 import com.example.data.model.ChapterSummary
+import com.example.data.model.DuplicateCandidate
+import com.example.data.model.DuplicateGroup
 import com.example.data.model.LeaderboardEntry
 import com.example.data.model.ManhwaItem
 import com.example.data.model.ManhwaSource
@@ -20,8 +23,15 @@ import com.example.data.model.ReaderPreferences
 import com.example.data.model.ReaderSurfaceMode
 import com.example.data.model.ReadingProgress
 import com.example.data.model.ReadingSession
+import com.example.data.model.SmartSearchCandidate
+import com.example.data.model.SmartSearchGroup
+import com.example.data.model.SourceStatusSummary
 import com.example.data.model.ThemeScheduleMode
 import com.example.data.model.UserProfile
+import com.example.data.model.curatedBuiltInSources
+import com.example.BuildConfig
+import com.example.data.network.AppUpdateInfo
+import com.example.data.network.GitHubUpdateChecker
 import com.example.data.preferences.ReaderPreferencesRepository
 import com.example.data.repository.HalamanRepository
 import com.google.firebase.firestore.FirebaseFirestoreException
@@ -37,6 +47,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -83,13 +94,29 @@ data class HalamanUiState(
     val isRecommendingAi: Boolean = false,
     val aiErrorMessage: String? = null,
     val syncReport: String? = null,
-    val dataErrorMessage: String? = null
+    val dataErrorMessage: String? = null,
+    val isGuest: Boolean = false,
+    val bulkGetSummary: BulkGetSummary? = null,
+    val pendingDuplicates: List<DuplicateGroup> = emptyList(),
+    val showDuplicateReview: Boolean = false,
+    val detailChaptersLoading: Boolean = false,
+    val availableUpdate: AppUpdateInfo? = null,
+    val isCheckingUpdate: Boolean = false,
+    val updateStatusMessage: String? = null,
+    val isSearchingGlobal: Boolean = false,
+    val smartSearchQuery: String = "",
+    val smartSearchHasSearched: Boolean = false,
+    val smartSearchResults: List<SmartSearchGroup> = emptyList(),
+    val smartSearchStatuses: List<SourceStatusSummary> = emptyList(),
+    val smartSearchVariants: List<String> = emptyList(),
+    val savingSmartCandidateId: String? = null
 )
 
 class HalamanViewModel(
     private val uid: String,
     private val repository: HalamanRepository,
-    private val prefsRepository: ReaderPreferencesRepository
+    private val prefsRepository: ReaderPreferencesRepository,
+    private val isGuest: Boolean = false
 ) : ViewModel() {
 
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 8)
@@ -104,6 +131,21 @@ class HalamanViewModel(
     private val _aiError = MutableStateFlow<String?>(null)
     private val _syncReport = MutableStateFlow<String?>(null)
     private val _dataError = MutableStateFlow<String?>(null)
+    private val _bulkGetSummary = MutableStateFlow<BulkGetSummary?>(null)
+    private val _pendingDuplicates = MutableStateFlow<List<DuplicateGroup>>(emptyList())
+    private val _showDuplicateReview = MutableStateFlow(false)
+    private val _detailChaptersLoading = MutableStateFlow(false)
+    private val updateChecker = GitHubUpdateChecker()
+    private val _availableUpdate = MutableStateFlow<AppUpdateInfo?>(null)
+    private val _isCheckingUpdate = MutableStateFlow(false)
+    private val _updateStatusMessage = MutableStateFlow<String?>(null)
+    private val _isSearchingGlobal = MutableStateFlow(false)
+    private val _smartSearchQuery = MutableStateFlow("")
+    private val _smartSearchHasSearched = MutableStateFlow(false)
+    private val _smartSearchResults = MutableStateFlow<List<SmartSearchGroup>>(emptyList())
+    private val _smartSearchStatuses = MutableStateFlow<List<SourceStatusSummary>>(emptyList())
+    private val _smartSearchVariants = MutableStateFlow<List<String>>(emptyList())
+    private val _savingSmartCandidateId = MutableStateFlow<String?>(null)
 
     private val _detailChapters = MutableStateFlow<List<ChapterSummary>>(emptyList())
     val detailChapters: StateFlow<List<ChapterSummary>> = _detailChapters.asStateFlow()
@@ -122,7 +164,7 @@ class HalamanViewModel(
                 .filterIsInstance<FirebaseFirestoreException>()
                 .firstOrNull()
             if (fsErr == null && error is CancellationException) throw error
-            val msg = (fsErr ?: error).message ?: "Gagal memuat data cloud."
+            val msg = (fsErr ?: error).message ?: if (isGuest) "Gagal memuat data lokal." else "Gagal memuat data cloud."
             Log.e(TAG, "Stream error: $msg", error)
             _dataError.value = msg
             emit(fallback)
@@ -163,17 +205,64 @@ class HalamanViewModel(
         val syncReport: String?
     )
 
-    val uiState: StateFlow<HalamanUiState> = combine(
+    private data class ExtraUiState(
+        val dataError: String?,
+        val bulkGetSummary: BulkGetSummary?,
+        val pendingDuplicates: List<DuplicateGroup>,
+        val showDuplicateReview: Boolean,
+        val detailChaptersLoading: Boolean
+    )
+
+    private data class UpdateFlags(
+        val availableUpdate: AppUpdateInfo?,
+        val isChecking: Boolean,
+        val statusMsg: String?
+    )
+
+    private data class SmartSearchState(
+        val isSearching: Boolean,
+        val query: String,
+        val hasSearched: Boolean,
+        val results: List<SmartSearchGroup>,
+        val statuses: List<SourceStatusSummary>,
+        val variants: List<String>,
+        val savingCandidateId: String?
+    )
+
+    private val updateFlagsFlow = combine(
+        _availableUpdate,
+        _isCheckingUpdate,
+        _updateStatusMessage,
+        ::UpdateFlags
+    )
+
+    private val smartSearchFlow = combine(
+        combine(_isSearchingGlobal, _smartSearchQuery, _smartSearchHasSearched, ::Triple),
+        combine(_smartSearchResults, _smartSearchStatuses, _smartSearchVariants, ::Triple),
+        _savingSmartCandidateId
+    ) { left, right, savingId ->
+        SmartSearchState(
+            isSearching = left.first,
+            query = left.second,
+            hasSearched = left.third,
+            results = right.first,
+            statuses = right.second,
+            variants = right.third,
+            savingCandidateId = savingId
+        )
+    }
+
+    private val baseUiState: StateFlow<HalamanUiState> = combine(
         combine(profileFlow, leaderboardFlow, sourcesFlow, libraryFlow, progressFlow, ::CoreCloudData),
         combine(bookmarksFlow, recsFlow, sessionsFlow, offlineFlow, prefsFlow, ::SecondaryCloudData),
         combine(_searchQuery, _selectedSources, _selectedGenres, ::Triple),
         combine(_isSyncing, _isNormalizing, _isRecommending, _aiError, _syncReport, ::OperationFlags),
-        _dataError
-    ) { core, secondary, filters, ops, dErr ->
+        combine(_dataError, _bulkGetSummary, _pendingDuplicates, _showDuplicateReview, _detailChaptersLoading, ::ExtraUiState)
+    ) { core, secondary, filters, ops, extra ->
         HalamanUiState(
             profile = core.profile,
             leaderboard = core.leaderboard,
-            sources = core.sources,
+            sources = curatedBuiltInSources(core.sources),
             library = core.library,
             progressList = core.progressList,
             bookmarks = secondary.bookmarks,
@@ -189,12 +278,36 @@ class HalamanViewModel(
             isRecommendingAi = ops.isRecommending,
             aiErrorMessage = ops.aiError,
             syncReport = ops.syncReport,
-            dataErrorMessage = dErr
+            dataErrorMessage = extra.dataError,
+            isGuest = isGuest,
+            bulkGetSummary = extra.bulkGetSummary,
+            pendingDuplicates = extra.pendingDuplicates,
+            showDuplicateReview = extra.showDuplicateReview,
+            detailChaptersLoading = extra.detailChaptersLoading
         )
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5000L),
-        initialValue = HalamanUiState()
+        initialValue = HalamanUiState(isGuest = isGuest)
+    )
+
+    val uiState: StateFlow<HalamanUiState> = combine(baseUiState, updateFlagsFlow, smartSearchFlow) { base, upd, smart ->
+        base.copy(
+            availableUpdate = upd.availableUpdate,
+            isCheckingUpdate = upd.isChecking,
+            updateStatusMessage = upd.statusMsg,
+            isSearchingGlobal = smart.isSearching,
+            smartSearchQuery = smart.query,
+            smartSearchHasSearched = smart.hasSearched,
+            smartSearchResults = smart.results,
+            smartSearchStatuses = smart.statuses,
+            smartSearchVariants = smart.variants,
+            savingSmartCandidateId = smart.savingCandidateId
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000L),
+        initialValue = HalamanUiState(isGuest = isGuest)
     )
 
     init {
@@ -202,12 +315,29 @@ class HalamanViewModel(
             val res = repository.ensureUserInitialized()
             if (res.isFailure) {
                 _dataError.value = res.exceptionOrNull()?.localizedMessage
+            } else {
+                val currentSources = repository.observeSources(uid).first()
+                repository.ensureDefaultSourcesPresent(currentSources)
+            }
+        }
+        viewModelScope.launch {
+            val initialPrefs = prefsRepository.preferencesFlow.first()
+            if (initialPrefs.githubReleasesRepo.isNotBlank()) {
+                checkForAppUpdate(silentIfCurrent = true, overrideRepo = initialPrefs.githubReleasesRepo)
             }
         }
     }
 
     // --- Filters ---
-    fun setSearchQuery(q: String) { _searchQuery.value = q }
+    fun setSearchQuery(q: String) {
+        _searchQuery.value = q
+        if (q.trim() != _smartSearchQuery.value.trim()) {
+            _smartSearchHasSearched.value = false
+            _smartSearchResults.value = emptyList()
+            _smartSearchStatuses.value = emptyList()
+            _smartSearchVariants.value = emptyList()
+        }
+    }
     fun toggleSourceFilter(sourceName: String) {
         val current = _selectedSources.value.toMutableSet()
         if (!current.add(sourceName)) current.remove(sourceName)
@@ -225,10 +355,18 @@ class HalamanViewModel(
         _searchQuery.value = ""
         _selectedSources.value = emptySet()
         _selectedGenres.value = emptySet()
+        _smartSearchHasSearched.value = false
+        _smartSearchQuery.value = ""
+        _smartSearchResults.value = emptyList()
+        _smartSearchStatuses.value = emptyList()
+        _smartSearchVariants.value = emptyList()
     }
     fun clearAiError() { _aiError.value = null }
     fun clearSyncReport() { _syncReport.value = null }
     fun clearDataError() { _dataError.value = null }
+    fun dismissBulkGetPopup() { _bulkGetSummary.value = null }
+    fun openDuplicateReview() { _showDuplicateReview.value = true }
+    fun dismissDuplicateReview() { _showDuplicateReview.value = false }
 
     // --- Preferences ---
     fun setThemeMode(mode: ThemeScheduleMode) {
@@ -251,6 +389,72 @@ class HalamanViewModel(
     }
     fun setHideControlsOnScroll(enabled: Boolean) {
         viewModelScope.launch { prefsRepository.setHideControlsOnScroll(enabled) }
+    }
+    fun toggleAppLanguage() {
+        val current = uiState.value.preferences.appLanguage
+        val next = if (current == "en") "id" else "en"
+        viewModelScope.launch {
+            prefsRepository.setAppLanguage(next)
+            _messages.tryEmit(
+                if (next == "id") "Bahasa aplikasi diubah ke Bahasa Indonesia."
+                else "App language switched to English."
+            )
+        }
+    }
+    fun setChapterPageSize(size: Int) {
+        viewModelScope.launch { prefsRepository.setChapterPageSize(size) }
+    }
+    fun setGithubReleasesRepo(repo: String) {
+        viewModelScope.launch {
+            val clean = updateChecker.normalizeRepoSlug(repo).ifBlank { repo.trim() }
+            prefsRepository.setGithubReleasesRepo(clean)
+            if (clean.isNotBlank()) {
+                checkForAppUpdate(silentIfCurrent = false, overrideRepo = clean)
+            }
+        }
+    }
+    fun dismissUpdateNotice() {
+        _availableUpdate.value = null
+    }
+    fun checkForAppUpdate(silentIfCurrent: Boolean = false, overrideRepo: String? = null) {
+        val targetRepo = (overrideRepo ?: uiState.value.preferences.githubReleasesRepo).trim()
+        if (targetRepo.isBlank()) {
+            if (!silentIfCurrent) {
+                _updateStatusMessage.value = "Isi repositori GitHub (format: owner/repo) dulu."
+            }
+            return
+        }
+        if (_isCheckingUpdate.value) return
+        viewModelScope.launch {
+            _isCheckingUpdate.value = true
+            if (!silentIfCurrent) _updateStatusMessage.value = "Memeriksa rilis terbaru di GitHub..."
+            val result = updateChecker.checkLatestRelease(targetRepo, BuildConfig.VERSION_NAME)
+            result.onSuccess { info ->
+                if (info.isUpdateAvailable) {
+                    _availableUpdate.value = info
+                    _updateStatusMessage.value = "Pembaruan tersedia: ${info.latestTag} (versi saat ini v${info.currentVersion})."
+                    _messages.tryEmit("Update ${info.latestTag} tersedia di GitHub!")
+                } else {
+                    _availableUpdate.value = null
+                    val msg = "Sudah memakai versi terbaru (v${info.currentVersion})."
+                    _updateStatusMessage.value = msg
+                    if (!silentIfCurrent) _messages.tryEmit(msg)
+                }
+            }.onFailure { err ->
+                val msg = err.localizedMessage ?: "Gagal memeriksa pembaruan GitHub."
+                if (!silentIfCurrent) {
+                    _updateStatusMessage.value = msg
+                    _messages.tryEmit(msg)
+                }
+            }
+            _isCheckingUpdate.value = false
+        }
+    }
+    fun restoreDefaultSources() {
+        viewModelScope.launch {
+            repository.ensureDefaultSourcesPresent(uiState.value.sources)
+            _messages.tryEmit("6 sumber bawaan diperbaiki.")
+        }
     }
 
     // --- Sources CRUD ---
@@ -337,34 +541,110 @@ class HalamanViewModel(
         }
     }
 
-    // --- Live Multi-Source Sync + AI ---
-    fun syncAllSources(query: String = "") {
+    // --- Live Multi-Source Genre-Targeted Sync + Popup Summary + Duplicate Review ---
+    fun syncAllSources(
+        query: String = "",
+        selectedSourceIds: Set<String>? = null,
+        targetGenre: String = ""
+    ) {
         if (_isSyncing.value) return
         viewModelScope.launch {
             _isSyncing.value = true
             _syncReport.value = null
             try {
-                val (results, merged) = repository.syncSourcesAndMerge(
+                repository.ensureDefaultSourcesPresent(uiState.value.sources)
+                val (summary, duplicates) = repository.syncSourcesAndMerge(
                     sources = uiState.value.sources,
                     existingLibrary = uiState.value.library,
-                    query = query
+                    query = query,
+                    preferredLang = uiState.value.preferences.appLanguage,
+                    selectedSourceIds = selectedSourceIds,
+                    targetGenre = targetGenre,
+                    maxItemsPerSource = if (targetGenre.isNotBlank()) 40 else 45
                 )
-                val summary = buildString {
-                    append("Tersinkron: $merged judul diproses.")
-                    results.forEach { r ->
-                        val mark = if (r.success) "✓" else "!"
-                        append("\n$mark ${r.sourceName}: ${r.statusMessage}")
-                    }
+                _bulkGetSummary.value = summary
+                _pendingDuplicates.value = duplicates
+                _syncReport.value = null
+                val genreSuffix = targetGenre.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
+                val msg = if (duplicates.isNotEmpty()) {
+                    "${summary.savedUniqueCount} judul$genreSuffix tersimpan · ${duplicates.size} duplikat siap ditinjau."
+                } else {
+                    "Fetch selesai$genreSuffix: ${summary.savedUniqueCount} judul tersimpan."
                 }
-                _syncReport.value = summary
-                _messages.tryEmit("Sinkronisasi selesai ($merged judul).")
+                _messages.tryEmit(msg)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _syncReport.value = "Sinkronisasi gagal: ${e.localizedMessage ?: "error jaringan"}"
+                _messages.tryEmit("Fetch gagal: ${e.localizedMessage ?: "error jaringan"}")
             } finally {
                 _isSyncing.value = false
             }
+        }
+    }
+
+    // --- Smart Global Search across ALL 6 default sources (even OFF ones) ---
+    fun triggerSmartGlobalSearch(query: String = uiState.value.searchQuery) {
+        val clean = query.trim()
+        if (clean.isBlank() || _isSearchingGlobal.value) return
+        viewModelScope.launch {
+            _isSearchingGlobal.value = true
+            _smartSearchQuery.value = clean
+            _smartSearchHasSearched.value = true
+            _smartSearchResults.value = emptyList()
+            _smartSearchStatuses.value = emptyList()
+            _smartSearchVariants.value = emptyList()
+            try {
+                val outcome = repository.searchAcrossAllDefaultSources(
+                    sources = uiState.value.sources,
+                    query = clean,
+                    preferredLang = uiState.value.preferences.appLanguage
+                )
+                _smartSearchResults.value = outcome.groups
+                _smartSearchStatuses.value = outcome.statuses
+                _smartSearchVariants.value = outcome.expandedVariants
+                if (outcome.groups.isEmpty()) {
+                    _messages.tryEmit("Tidak ditemukan di 6 situs scanlation untuk \"$clean\".")
+                } else {
+                    _messages.tryEmit("Ketemu ${outcome.groups.size} judul terdekat di situs scanlation!")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _messages.tryEmit("Pencarian gagal: ${e.localizedMessage ?: "error jaringan"}")
+            } finally {
+                _isSearchingGlobal.value = false
+            }
+        }
+    }
+
+    fun saveSmartSearchCandidate(
+        candidate: SmartSearchCandidate,
+        onSaved: (String) -> Unit
+    ) {
+        if (_savingSmartCandidateId.value != null) return
+        viewModelScope.launch {
+            _savingSmartCandidateId.value = candidate.candidateId
+            val res = repository.saveSingleSmartMatch(candidate)
+            res.onSuccess { savedId ->
+                _messages.tryEmit("${candidate.title} disimpan dari ${candidate.sourceName}!")
+                onSaved(savedId)
+            }.onFailure { err ->
+                _messages.tryEmit(err.localizedMessage ?: "Gagal menyimpan manhwa.")
+            }
+            _savingSmartCandidateId.value = null
+        }
+    }
+
+    fun resolveDuplicates(selectedCandidates: Map<String, DuplicateCandidate>) {
+        viewModelScope.launch {
+            var saved = 0
+            selectedCandidates.values.forEach { candidate ->
+                val res = repository.saveSelectedDuplicateCandidate(candidate)
+                if (res.isSuccess) saved++
+            }
+            _pendingDuplicates.value = emptyList()
+            _showDuplicateReview.value = false
+            _messages.tryEmit("$saved judul duplikat disimpan sesuai sumber pilihanmu.")
         }
     }
 
@@ -408,8 +688,13 @@ class HalamanViewModel(
     // --- Detail & Offline Download ---
     fun loadDetail(manhwa: ManhwaItem) {
         viewModelScope.launch {
+            _detailChaptersLoading.value = true
             _detailResume.value = repository.getLocalResumePosition(manhwa.id)
-            _detailChapters.value = repository.loadChaptersForManhwa(manhwa)
+            _detailChapters.value = repository.loadChaptersForManhwa(
+                manhwa = manhwa,
+                preferredLanguage = uiState.value.preferences.appLanguage
+            )
+            _detailChaptersLoading.value = false
         }
     }
 
@@ -441,7 +726,10 @@ class HalamanViewModel(
         stopReaderTimer()
         viewModelScope.launch {
             _readerState.value = ReaderSessionState(manhwa = manhwa, loading = true)
-            val chapters = repository.loadChaptersForManhwa(manhwa)
+            val chapters = repository.loadChaptersForManhwa(
+                manhwa = manhwa,
+                preferredLanguage = uiState.value.preferences.appLanguage
+            )
             val localResume = repository.getLocalResumePosition(manhwa.id)
             val cloudResume = uiState.value.progressList.firstOrNull { it.manhwaId == manhwa.id }
 
@@ -455,7 +743,7 @@ class HalamanViewModel(
                 manhwaId = manhwa.id,
                 number = 1.0,
                 title = "Bab 1",
-                sourceName = manhwa.sourceNames.firstOrNull() ?: "Halaman",
+                sourceName = manhwa.sourceNames.firstOrNull() ?: "LuciHub",
                 pageCount = 4
             )
 
@@ -590,13 +878,14 @@ class HalamanViewModel(
 
     class Factory(
         private val uid: String,
-        private val application: Application
+        private val application: Application,
+        private val isGuest: Boolean = false
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
-            val repo = HalamanRepository(application.applicationContext)
+            val repo = HalamanRepository(application.applicationContext, isGuest = isGuest)
             val prefs = ReaderPreferencesRepository(application.applicationContext)
-            return HalamanViewModel(uid, repo, prefs) as T
+            return HalamanViewModel(uid, repo, prefs, isGuest = isGuest) as T
         }
     }
 }

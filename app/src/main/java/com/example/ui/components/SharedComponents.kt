@@ -2,7 +2,10 @@ package com.example.ui.components
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -13,13 +16,17 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.Explore
@@ -28,14 +35,25 @@ import androidx.compose.material.icons.outlined.PersonOutline
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.Bookmark
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.CompareArrows
 import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material.icons.rounded.Login
 import androidx.compose.material.icons.rounded.Logout
 import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.SystemUpdateAlt
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -45,12 +63,19 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -58,21 +83,146 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import com.example.BuildConfig
+import com.example.R
+import com.example.core.LocalAppStrings
+import com.example.core.formatRelativeTime
+import com.example.data.model.BulkGetSummary
+import com.example.data.model.DuplicateCandidate
+import com.example.data.model.DuplicateGroup
 import com.example.data.model.ReaderPreferences
 import com.example.data.model.ReaderSurfaceMode
 import com.example.data.model.ThemeScheduleMode
+import com.example.data.model.sourceBadgeCode
+import com.example.data.network.AppUpdateInfo
 import com.example.viewmodel.ScreenRoute
 
 /**
- * Signature editorial header mirroring "Choco croissant, 110g" / "Cart, 3 items"
- * with warm serif primary title and muted taupe secondary descriptor.
+ * Brand avatar displaying the freshly generated 2D smiling Lucielle 1:1 portrait icon.
+ */
+@Composable
+fun LucielleBrandAvatar(
+    modifier: Modifier = Modifier,
+    sizeDp: Int = 36
+) {
+    Image(
+        painter = painterResource(id = R.drawable.lucihub_exact_vector_1798045279001),
+        contentDescription = "Ikon LuciHub Lucielle",
+        contentScale = ContentScale.Crop,
+        modifier = modifier
+            .size(sizeDp.dp)
+            .clip(CircleShape)
+            .border(1.5.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.65f), CircleShape)
+    )
+}
+
+/**
+ * Small crisp top-right overlay pill identifying which scanlation source a manhwa came from.
+ */
+@Composable
+fun SourceBadgePill(
+    sourceName: String,
+    modifier: Modifier = Modifier
+) {
+    val code = sourceBadgeCode(sourceName)
+    Surface(
+        shape = RoundedCornerShape(50.dp),
+        color = Color(0xD9262225),
+        border = BorderStroke(0.5.dp, Color.White.copy(alpha = 0.25f)),
+        modifier = modifier
+    ) {
+        Text(
+            text = code,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 0.4.sp
+            ),
+            color = Color.White,
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+        )
+    }
+}
+
+/**
+ * Floating rounded header container that stays pinned above scrolling content.
+ */
+@Composable
+fun FloatingTopBarSurface(
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit
+) {
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .windowInsetsPadding(WindowInsets.statusBars)
+            .padding(horizontal = 14.dp, vertical = 8.dp)
+    ) {
+        Surface(
+            shape = RoundedCornerShape(28.dp),
+            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
+            tonalElevation = 4.dp,
+            shadowElevation = 6.dp,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            content()
+        }
+    }
+}
+
+/**
+ * Globe icon strictly dedicated to toggling the app UI language (ID <-> EN).
+ * When ID is active, MangaDex chapter fetching also prioritizes Indonesian automatically.
+ */
+@Composable
+fun GlobeLanguageButton(
+    langCode: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    IconButton(
+        onClick = onClick,
+        modifier = modifier.testTag("globe_language_button")
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(
+                imageVector = Icons.Rounded.Public,
+                contentDescription = "Ganti bahasa aplikasi (${langCode.uppercase()})",
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(22.dp)
+            )
+            Surface(
+                shape = RoundedCornerShape(50.dp),
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+            ) {
+                Text(
+                    text = langCode.uppercase().take(2),
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 7.sp, fontWeight = FontWeight.Bold),
+                    color = Color.White,
+                    modifier = Modifier.padding(horizontal = 3.dp, vertical = 0.5.dp)
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Signature editorial header pairing warm serif primary title and muted taupe secondary descriptor.
  */
 @Composable
 fun EditorialTitleText(
@@ -92,7 +242,7 @@ fun EditorialTitleText(
     }
     Text(
         text = text,
-        style = MaterialTheme.typography.headlineLarge,
+        style = MaterialTheme.typography.headlineMedium,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
         modifier = modifier
@@ -124,15 +274,12 @@ fun ManhwaCoverImage(
                 imageVector = Icons.Rounded.AutoStories,
                 contentDescription = contentDescription,
                 tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.7f),
-                modifier = Modifier.size(32.dp)
+                modifier = Modifier.size(30.dp)
             )
         }
     }
 }
 
-/**
- * Compact visual apricot "+" / bookmark corner button with 48dp accessible touch target.
- */
 @Composable
 fun QuickPlusButton(
     isActive: Boolean,
@@ -170,29 +317,26 @@ fun QuickPlusButton(
 
 private data class NavTab(
     val route: ScreenRoute,
-    val label: String,
+    val labelSelector: (com.example.core.AppStrings) -> String,
     val selectedIcon: ImageVector,
     val unselectedIcon: ImageVector,
     val tag: String
 )
 
 private val navTabs = listOf(
-    NavTab(ScreenRoute.Home, "Beranda", Icons.Rounded.Home, Icons.Outlined.Home, "nav_home"),
-    NavTab(ScreenRoute.Explorer, "Jelajah", Icons.Rounded.Explore, Icons.Outlined.Explore, "nav_explorer"),
-    NavTab(ScreenRoute.Library, "Pustaka", Icons.Rounded.Bookmark, Icons.Outlined.BookmarkBorder, "nav_library"),
-    NavTab(ScreenRoute.Profile, "Profil", Icons.Rounded.Person, Icons.Outlined.PersonOutline, "nav_profile")
+    NavTab(ScreenRoute.Home, { it.navHome }, Icons.Rounded.Home, Icons.Outlined.Home, "nav_home"),
+    NavTab(ScreenRoute.Explorer, { it.navExplorer }, Icons.Rounded.Explore, Icons.Outlined.Explore, "nav_explorer"),
+    NavTab(ScreenRoute.Library, { it.navLibrary }, Icons.Rounded.Bookmark, Icons.Outlined.BookmarkBorder, "nav_library"),
+    NavTab(ScreenRoute.Profile, { it.navProfile }, Icons.Rounded.Person, Icons.Outlined.PersonOutline, "nav_profile")
 )
 
-/**
- * Floating translucent warm pill bottom navigation bar with generous 48dp+ touch targets
- * and proper WindowInsets.navigationBars padding.
- */
 @Composable
 fun FloatingBottomNavBar(
     currentRoute: ScreenRoute,
     onNavigate: (ScreenRoute) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val strings = LocalAppStrings.current
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -201,14 +345,11 @@ fun FloatingBottomNavBar(
         contentAlignment = Alignment.Center
     ) {
         Surface(
-            shape = RoundedCornerShape(30.dp),
+            shape = RoundedCornerShape(50.dp),
             color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
             tonalElevation = 6.dp,
             shadowElevation = 10.dp,
-            border = androidx.compose.foundation.BorderStroke(
-                width = 1.dp,
-                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.6f)
-            ),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f)),
             modifier = Modifier.fillMaxWidth()
         ) {
             Row(
@@ -232,7 +373,7 @@ fun FloatingBottomNavBar(
                     )
                     Column(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(22.dp))
+                            .clip(RoundedCornerShape(50.dp))
                             .background(pillColor)
                             .clickable { onNavigate(tab.route) }
                             .padding(horizontal = 14.dp, vertical = 8.dp)
@@ -241,13 +382,13 @@ fun FloatingBottomNavBar(
                     ) {
                         Icon(
                             imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                            contentDescription = tab.label,
+                            contentDescription = tab.labelSelector(strings),
                             tint = contentColor,
                             modifier = Modifier.size(22.dp)
                         )
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = tab.label,
+                            text = tab.labelSelector(strings),
                             style = MaterialTheme.typography.labelSmall,
                             color = contentColor,
                             maxLines = 1
@@ -285,6 +426,450 @@ fun ThemeQuickToggleIcon(
     }
 }
 
+@Composable
+fun BulkGetResultDialog(
+    summary: BulkGetSummary,
+    onDismiss: () -> Unit,
+    onReviewDuplicates: () -> Unit,
+    onRetry: () -> Unit = {},
+    onOpenSources: () -> Unit = {}
+) {
+    val strings = LocalAppStrings.current
+    val hasFailures = summary.sourceStatuses.any { !it.success }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(28.dp),
+        title = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = if (summary.succeededSources > 0) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,
+                    contentDescription = null,
+                    tint = if (summary.succeededSources > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                )
+                Text(strings.getResultTitle, style = MaterialTheme.typography.titleLarge)
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 360.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                val genrePrefix = summary.targetGenre.takeIf { it.isNotBlank() }?.let { "Genre: $it · " }.orEmpty()
+                Text(
+                    text = "$genrePrefix${summary.succeededSources}/${summary.totalSources} sumber berhasil · ${summary.savedUniqueCount} judul tersimpan" +
+                        if (summary.duplicateGroupCount > 0) " · ${summary.duplicateGroupCount} duplikat terdeteksi." else ".",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+                summary.sourceStatuses.forEach { st ->
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = if (st.success) MaterialTheme.colorScheme.surfaceVariant
+                        else MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f),
+                        border = if (!st.success) BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.35f)) else null,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(11.dp),
+                            verticalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (st.success) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,
+                                    contentDescription = null,
+                                    tint = if (st.success) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = st.sourceName,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (st.httpCode > 0) {
+                                    Surface(
+                                        shape = RoundedCornerShape(50.dp),
+                                        color = if (st.success) MaterialTheme.colorScheme.tertiary.copy(alpha = 0.16f)
+                                        else MaterialTheme.colorScheme.error.copy(alpha = 0.16f)
+                                    ) {
+                                        Text(
+                                            text = "HTTP ${st.httpCode}",
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold
+                                            ),
+                                            color = if (st.success) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            Text(
+                                text = st.message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            if (!st.success && (st.endpointUrl.isNotBlank() || st.errorDetail.isNotBlank())) {
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                                    ) {
+                                        if (st.endpointUrl.isNotBlank()) {
+                                            Text(
+                                                text = "URL: ${st.endpointUrl}",
+                                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        if (st.errorDetail.isNotBlank()) {
+                                            Text(
+                                                text = st.errorDetail,
+                                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                                color = MaterialTheme.colorScheme.error,
+                                                maxLines = 4,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (hasFailures) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                onDismiss()
+                                onOpenSources()
+                            },
+                            shape = RoundedCornerShape(50.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("popup_open_sources_button")
+                        ) {
+                            Text(strings.sitesApiButton, maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                onDismiss()
+                                onRetry()
+                            },
+                            shape = RoundedCornerShape(50.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("popup_retry_fetch_button")
+                        ) {
+                            Text(strings.retryButton, maxLines = 1)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (summary.duplicateGroupCount > 0) {
+                Button(
+                    onClick = {
+                        onDismiss()
+                        onReviewDuplicates()
+                    },
+                    shape = RoundedCornerShape(50.dp),
+                    modifier = Modifier.testTag("popup_review_duplicates_button")
+                ) {
+                    Text("${strings.reviewDuplicatesNow} (${summary.duplicateGroupCount})")
+                }
+            } else {
+                Button(
+                    onClick = onDismiss,
+                    shape = RoundedCornerShape(50.dp),
+                    modifier = Modifier.testTag("popup_close_button")
+                ) {
+                    Text(strings.close)
+                }
+            }
+        },
+        dismissButton = {
+            if (summary.duplicateGroupCount > 0) {
+                TextButton(
+                    onClick = onDismiss,
+                    shape = RoundedCornerShape(50.dp)
+                ) {
+                    Text(strings.close)
+                }
+            }
+        }
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun DuplicateReviewSheet(
+    groups: List<DuplicateGroup>,
+    onDismiss: () -> Unit,
+    onResolve: (Map<String, DuplicateCandidate>) -> Unit
+) {
+    val strings = LocalAppStrings.current
+    val selections = remember(groups) {
+        mutableStateMapOf<String, DuplicateCandidate>().apply {
+            groups.forEach { g ->
+                val best = g.candidates.maxByOrNull { it.totalChapters } ?: g.candidates.firstOrNull()
+                if (best != null) put(g.normalizedKey, best)
+            }
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .windowInsetsPadding(WindowInsets.navigationBars)
+                .padding(horizontal = 20.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(Icons.Rounded.CompareArrows, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Text(strings.duplicateReviewTitle, style = MaterialTheme.typography.headlineSmall)
+            }
+            Text(
+                strings.duplicateReviewSubtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            OutlinedButton(
+                onClick = {
+                    groups.forEach { g ->
+                        val best = g.candidates.maxByOrNull { it.totalChapters } ?: g.candidates.firstOrNull()
+                        if (best != null) selections[g.normalizedKey] = best
+                    }
+                },
+                shape = RoundedCornerShape(50.dp),
+                modifier = Modifier.height(48.dp)
+            ) {
+                Text(strings.pickMostChapters)
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 380.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                groups.forEach { group ->
+                    val chosen = selections[group.normalizedKey]
+                    Surface(
+                        shape = RoundedCornerShape(22.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                group.displayTitle,
+                                style = MaterialTheme.typography.titleMedium,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            group.candidates.forEach { cand ->
+                                val isPicked = chosen?.candidateId == cand.candidateId
+                                Surface(
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = if (isPicked) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
+                                    border = if (isPicked) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary) else null,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .clickable { selections[group.normalizedKey] = cand }
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        RadioButton(
+                                            selected = isPicked,
+                                            onClick = { selections[group.normalizedKey] = cand }
+                                        )
+                                        Box(modifier = Modifier.size(width = 44.dp, height = 60.dp)) {
+                                            ManhwaCoverImage(
+                                                coverUrl = cand.coverUrl,
+                                                contentDescription = cand.title,
+                                                modifier = Modifier.fillMaxSize(),
+                                                cornerRadius = 10
+                                            )
+                                            SourceBadgePill(
+                                                sourceName = cand.sourceName,
+                                                modifier = Modifier
+                                                    .align(Alignment.TopEnd)
+                                                    .padding(2.dp)
+                                            )
+                                        }
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                cand.sourceName + if (cand.existingManhwaId != null) " (Tersimpan)" else "",
+                                                style = MaterialTheme.typography.titleSmall,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                            Text(
+                                                "${cand.totalChapters} bab · ${formatRelativeTime(cand.lastUpdatedMillis, strings.langCode)}",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Button(
+                onClick = { onResolve(selections.toMap()) },
+                shape = RoundedCornerShape(50.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp)
+                    .testTag("duplicate_save_selection_button")
+            ) {
+                Text("${strings.saveSelected} (${selections.size})")
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+        }
+    }
+}
+
+@Composable
+fun UpdateAvailableDialog(
+    info: AppUpdateInfo,
+    onDismiss: () -> Unit,
+    onDownload: (String) -> Unit
+) {
+    val uriHandler = LocalUriHandler.current
+    val targetUrl = info.downloadUrl
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(28.dp),
+        title = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.SystemUpdateAlt,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+                Column {
+                    Text(
+                        text = "Update Tersedia",
+                        style = MaterialTheme.typography.titleLarge
+                    )
+                    Text(
+                        text = "v${info.currentVersion} → ${info.latestTag}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 280.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "Versi baru LuciHub sudah dirilis di GitHub. Sangat disarankan untuk memperbarui aplikasi agar fitur dan perbaikan terbaru langsung aktif.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                if (info.releaseNotes.isNotBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = "Catatan Rilis",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = info.releaseNotes,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    if (targetUrl.startsWith("https://")) {
+                        onDownload(targetUrl)
+                        runCatching { uriHandler.openUri(targetUrl) }
+                    }
+                    onDismiss()
+                },
+                shape = RoundedCornerShape(50.dp),
+                modifier = Modifier.testTag("update_download_button")
+            ) {
+                Text("Unduh Update")
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                shape = RoundedCornerShape(50.dp),
+                modifier = Modifier.testTag("update_later_button")
+            ) {
+                Text("Nanti")
+            }
+        }
+    )
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsBottomSheet(
@@ -295,8 +880,17 @@ fun SettingsBottomSheet(
     onFontSizeChange: (Float) -> Unit,
     onSurfaceModeChange: (ReaderSurfaceMode) -> Unit,
     onHideControlsOnScrollChange: (Boolean) -> Unit,
-    onSignOut: () -> Unit
+    onSignOut: () -> Unit,
+    isGuest: Boolean = false,
+    onSignInWithGoogle: () -> Unit = {},
+    onToggleLanguage: () -> Unit = {},
+    isCheckingUpdate: Boolean = false,
+    updateStatusMessage: String? = null,
+    onSaveGithubRepo: (String) -> Unit = {},
+    onCheckForUpdate: () -> Unit = {}
 ) {
+    val isEn = prefs.appLanguage == "en"
+    var repoInput by remember(prefs.githubReleasesRepo) { mutableStateOf(prefs.githubReleasesRepo) }
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         containerColor = MaterialTheme.colorScheme.surface,
@@ -306,6 +900,7 @@ fun SettingsBottomSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .windowInsetsPadding(WindowInsets.navigationBars)
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 24.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
@@ -313,20 +908,47 @@ fun SettingsBottomSheet(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Settings,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary
-                )
+                LucielleBrandAvatar(sizeDp = 36)
                 Text(
-                    text = "Pengaturan Halaman",
-                    style = MaterialTheme.typography.headlineMedium,
+                    text = if (isEn) "LuciHub Settings" else "Pengaturan LuciHub",
+                    style = MaterialTheme.typography.headlineSmall,
                     color = MaterialTheme.colorScheme.onBackground
                 )
             }
 
+            // App Language Switcher
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(Icons.Rounded.Public, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                    Column {
+                        Text(if (isEn) "App Language" else "Bahasa Aplikasi", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            if (isEn) "English (auto-priority ID when set to ID)" else "Bahasa Indonesia (prioritas bab ID MangaDex)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                OutlinedButton(
+                    onClick = onToggleLanguage,
+                    shape = RoundedCornerShape(50.dp),
+                    modifier = Modifier.height(48.dp)
+                ) {
+                    Text(if (isEn) "EN → ID" else "ID → EN")
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.6f))
+
             Text(
-                text = "Mode Tema & Otomatis Waktu",
+                text = if (isEn) "Theme & Auto Schedule" else "Mode Tema & Otomatis Waktu",
                 style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.onBackground
             )
@@ -339,6 +961,7 @@ fun SettingsBottomSheet(
                     FilterChip(
                         selected = prefs.themeMode == mode,
                         onClick = { onThemeModeChange(mode) },
+                        shape = RoundedCornerShape(50.dp),
                         label = { Text(mode.label, maxLines = 1) },
                         colors = FilterChipDefaults.filterChipColors(
                             selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
@@ -356,6 +979,7 @@ fun SettingsBottomSheet(
                     FilterChip(
                         selected = prefs.themeMode == mode,
                         onClick = { onThemeModeChange(mode) },
+                        shape = RoundedCornerShape(50.dp),
                         label = { Text(mode.label, maxLines = 1) },
                         colors = FilterChipDefaults.filterChipColors(
                             selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
@@ -368,7 +992,7 @@ fun SettingsBottomSheet(
 
             if (prefs.themeMode == ThemeScheduleMode.AUTO_SCHEDULE) {
                 Surface(
-                    shape = RoundedCornerShape(16.dp),
+                    shape = RoundedCornerShape(20.dp),
                     color = MaterialTheme.colorScheme.surfaceVariant,
                     modifier = Modifier.fillMaxWidth()
                 ) {
@@ -429,6 +1053,7 @@ fun SettingsBottomSheet(
                     FilterChip(
                         selected = prefs.readerSurfaceMode == surface,
                         onClick = { onSurfaceModeChange(surface) },
+                        shape = RoundedCornerShape(50.dp),
                         label = { Text(surface.label, style = MaterialTheme.typography.labelSmall, maxLines = 1) },
                         modifier = Modifier.weight(1f)
                     )
@@ -454,17 +1079,151 @@ fun SettingsBottomSheet(
                 )
             }
 
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.6f))
+
+            // GitHub Releases Update Checker
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.SystemUpdateAlt,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = if (isEn) "App Updates (GitHub)" else "Pembaruan Aplikasi (GitHub)",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(50.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer
+                        ) {
+                            Text(
+                                text = "v${BuildConfig.VERSION_NAME}",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = repoInput,
+                        onValueChange = { repoInput = it },
+                        label = { Text(if (isEn) "GitHub Repo (owner/repo)" else "Repo GitHub (owner/repo)") },
+                        placeholder = { Text("contoh: user/lucihub") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(18.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_github_repo_input")
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Button(
+                            onClick = {
+                                val trimmed = repoInput.trim()
+                                if (trimmed != prefs.githubReleasesRepo.trim()) {
+                                    onSaveGithubRepo(trimmed)
+                                } else {
+                                    onCheckForUpdate()
+                                }
+                            },
+                            enabled = !isCheckingUpdate,
+                            shape = RoundedCornerShape(50.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("settings_check_update_button")
+                        ) {
+                            if (isCheckingUpdate) {
+                                CircularProgressIndicator(
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (isCheckingUpdate) {
+                                    if (isEn) "Checking..." else "Memeriksa..."
+                                } else {
+                                    if (isEn) "Check Update" else "Cek Update"
+                                }
+                            )
+                        }
+                    }
+
+                    if (!updateStatusMessage.isNullOrBlank()) {
+                        Text(
+                            text = updateStatusMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
             Spacer(modifier = Modifier.height(4.dp))
+
+            if (isGuest) {
+                Button(
+                    onClick = {
+                        onDismiss()
+                        onSignInWithGoogle()
+                    },
+                    shape = RoundedCornerShape(50.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                        .testTag("settings_google_sign_in_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Login,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Masuk dengan Google")
+                }
+            }
 
             OutlinedButton(
                 onClick = {
                     onDismiss()
                     onSignOut()
                 },
-                shape = RoundedCornerShape(16.dp),
+                shape = RoundedCornerShape(50.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(48.dp)
+                    .height(50.dp)
                     .testTag("sign_out_button")
             ) {
                 Icon(
@@ -473,7 +1232,7 @@ fun SettingsBottomSheet(
                     modifier = Modifier.size(18.dp)
                 )
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("Keluar dari Akun Google")
+                Text(if (isGuest) "Keluar dari Mode Tamu" else "Keluar dari Akun Google")
             }
 
             Spacer(modifier = Modifier.height(12.dp))

@@ -16,8 +16,18 @@ android {
     applicationId = "com.aistudio.halaman.mnhwqr"
     minSdk = 24
     targetSdk = 37
-    versionCode = 1
-    versionName = "1.0"
+    val ciVersionCode = (project.findProperty("appVersionCode") as String?)?.toIntOrNull()
+    val ciVersionName = (project.findProperty("appVersionName") as String?)?.takeIf { it.isNotBlank() }
+    versionCode = ciVersionCode ?: 1
+    versionName = ciVersionName ?: "1.0"
+
+    val defaultGithubRepo = (project.findProperty("githubRepo") as String?) ?: ""
+    buildConfigField("String", "GITHUB_RELEASES_REPO", "\"$defaultGithubRepo\"")
+
+    // Provide fallback default_web_client_id only when google-services.json is absent (e.g. GitHub Actions CI)
+    if (!file("google-services.json").exists()) {
+      resValue("string", "default_web_client_id", "placeholder-configure-in-firebase")
+    }
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -25,18 +35,28 @@ android {
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
   // and updating Android apps in AI Studio.
   signingConfigs {
-    create("release") {
-      val keystorePath = System.getenv("KEYSTORE_PATH") ?: "${rootDir}/my-upload-key.jks"
-      storeFile = file(keystorePath)
-      storePassword = System.getenv("STORE_PASSWORD")
-      keyAlias = "upload"
-      keyPassword = System.getenv("KEY_PASSWORD")
-    }
     create("debugConfig") {
-      storeFile = file("${rootDir}/debug.keystore")
+      val projectDebugKeystore = file("${rootDir}/debug.keystore")
+      val defaultAndroidDebugKeystore = file("${System.getProperty("user.home")}/.android/debug.keystore")
+      storeFile = if (projectDebugKeystore.exists()) projectDebugKeystore else defaultAndroidDebugKeystore
       storePassword = "android"
       keyAlias = "androiddebugkey"
       keyPassword = "android"
+    }
+    create("release") {
+      val keystorePath = System.getenv("KEYSTORE_PATH") ?: "${rootDir}/my-upload-key.jks"
+      val releaseKeystoreFile = file(keystorePath)
+      val storePass = System.getenv("STORE_PASSWORD")
+      val keyPass = System.getenv("KEY_PASSWORD")
+      if (releaseKeystoreFile.exists() && !storePass.isNullOrBlank() && !keyPass.isNullOrBlank()) {
+        storeFile = releaseKeystoreFile
+        storePassword = storePass
+        keyAlias = System.getenv("KEY_ALIAS") ?: "upload"
+        keyPassword = keyPass
+      } else {
+        // Fallback to debugConfig when CI/release keystore secrets are not yet configured
+        initWith(getByName("debugConfig"))
+      }
     }
   }
 

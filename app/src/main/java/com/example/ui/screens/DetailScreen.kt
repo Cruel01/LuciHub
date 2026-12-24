@@ -1,8 +1,11 @@
 package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,33 +25,48 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Clear
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.MenuBook
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -56,20 +74,26 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.core.LocalAppStrings
+import com.example.core.formatRelativeTime
 import com.example.data.local.LocalResumeEntity
 import com.example.data.model.ChapterSummary
 import com.example.data.model.ManhwaItem
+import com.example.data.model.cleanSynopsisText
 import com.example.ui.components.EditorialTitleText
 import com.example.ui.components.ManhwaCoverImage
+import com.example.ui.components.SourceBadgePill
+import kotlinx.coroutines.launch
 
-/**
- * Detail screen mirroring the central showcase phone in the reference:
- * warm cream hero backdrop, floating corner back & heart buttons, editorial title + chapter subtitle,
- * normalized genres with raw tag inspector, horizontal chapter/offline scroller,
- * and floating terracotta CTA bar at the bottom.
- */
+private val PAGE_SIZE_OPTIONS = listOf(10, 20, 30, 50)
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DetailScreen(
@@ -81,12 +105,104 @@ fun DetailScreen(
     onToggleFavorite: (ManhwaItem) -> Unit,
     onStartOrResumeReader: (ManhwaItem, String?) -> Unit,
     onDownloadChapter: (ManhwaItem, ChapterSummary) -> Unit,
-    onDeleteManhwa: (String) -> Unit
+    onDeleteManhwa: (String) -> Unit,
+    pageSize: Int = 20,
+    onPageSizeChange: (Int) -> Unit = {},
+    chaptersLoading: Boolean = false
 ) {
     BackHandler { onBack() }
     LaunchedEffect(manhwa.id) { onLoadDetail(manhwa) }
 
+    val strings = LocalAppStrings.current
+    val isEn = strings.langCode == "en"
+    val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+
     var showRawTagsDialog by remember { mutableStateOf(false) }
+    var expandSynopsis by remember { mutableStateOf(false) }
+
+    // Chapter list controls
+    var chapterQuery by remember { mutableStateOf("") }
+    var sortNewest by remember { mutableStateOf(true) }
+    var selectedLang by remember(manhwa.id) { mutableStateOf<String?>(null) } // null = auto
+    var currentPage by remember(manhwa.id) { mutableIntStateOf(1) }
+    var pageJumpInput by remember { mutableStateOf("") }
+    var pageJumpError by remember { mutableStateOf<String?>(null) }
+
+    // Count available languages
+    val langCounts = remember(chapters) {
+        chapters.groupingBy { it.languageCode.lowercase().ifBlank { "id" } }.eachCount()
+    }
+    val hasId = (langCounts["id"] ?: 0) > 0
+    val hasEn = (langCounts["en"] ?: 0) > 0
+    val effectiveLangFilter = remember(selectedLang, hasId, strings.langCode, chapters) {
+        when (selectedLang) {
+            "all" -> "all"
+            "id" -> "id"
+            "en" -> "en"
+            else -> if (strings.langCode == "id" && hasId) "id" else "all"
+        }
+    }
+
+    val cleanedSynopsis = remember(manhwa.synopsis) {
+        cleanSynopsisText(manhwa.synopsis)
+    }
+
+    val filteredChapters = remember(chapters, chapterQuery, sortNewest, effectiveLangFilter) {
+        val trimmed = chapterQuery.trim()
+        val list = chapters.filter { ch ->
+            val langOk = effectiveLangFilter == "all" ||
+                ch.languageCode.equals(effectiveLangFilter, ignoreCase = true)
+            val queryOk = if (trimmed.isBlank()) {
+                true
+            } else {
+                val numStr = formatChapterNumber(ch.number)
+                numStr.contains(trimmed, ignoreCase = true) ||
+                    ch.title.contains(trimmed, ignoreCase = true)
+            }
+            langOk && queryOk
+        }
+        if (sortNewest) {
+            list.sortedWith(compareByDescending<ChapterSummary> { it.number }.thenByDescending { it.publishedAtMillis })
+        } else {
+            list.sortedWith(compareBy<ChapterSummary> { it.number }.thenBy { it.publishedAtMillis })
+        }
+    }
+
+    val safePageSize = pageSize.coerceIn(10, 50)
+    val totalPages = ((filteredChapters.size + safePageSize - 1) / safePageSize).coerceAtLeast(1)
+    LaunchedEffect(totalPages, chapterQuery, sortNewest, effectiveLangFilter, safePageSize) {
+        if (currentPage > totalPages) currentPage = 1
+    }
+
+    val pagedChapters = remember(filteredChapters, currentPage, safePageSize) {
+        val startIdx = ((currentPage - 1) * safePageSize).coerceAtLeast(0)
+        val endIdx = (startIdx + safePageSize).coerceAtMost(filteredChapters.size)
+        if (startIdx >= filteredChapters.size) emptyList() else filteredChapters.subList(startIdx, endIdx)
+    }
+
+    val jumpToPage: (Int) -> Unit = { target ->
+        val clamped = target.coerceIn(1, totalPages)
+        currentPage = clamped
+        pageJumpError = null
+        scope.launch {
+            listState.animateScrollToItem(index = 2)
+        }
+    }
+
+    val safeResumeTitle = remember(resumePos, isEn) {
+        if (resumePos == null) {
+            null
+        } else {
+            val raw = resumePos.chapterTitle.trim()
+            if (raw.isBlank() || raw.equals("null", ignoreCase = true)) {
+                val numLabel = formatChapterNumber(resumePos.chapterNumber)
+                if (isEn) "Ch. $numLabel" else "Bab $numLabel"
+            } else {
+                raw
+            }
+        }
+    }
 
     Box(
         modifier = Modifier
@@ -94,86 +210,46 @@ fun DetailScreen(
             .background(MaterialTheme.colorScheme.background)
     ) {
         LazyColumn(
+            state = listState,
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(bottom = 120.dp)
         ) {
-            // Hero cover framed on soft warm cream backdrop
+            // Item 0: Hero cover framed on soft warm cream backdrop
             item {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(340.dp)
+                        .height(352.dp)
                         .background(MaterialTheme.colorScheme.surfaceVariant),
                     contentAlignment = Alignment.Center
                 ) {
-                    ManhwaCoverImage(
-                        coverUrl = manhwa.coverUrl,
-                        contentDescription = manhwa.title,
+                    Box(
                         modifier = Modifier
-                            .padding(top = 56.dp, bottom = 22.dp)
-                            .size(width = 186.dp, height = 258.dp)
-                            .shadow(14.dp, RoundedCornerShape(20.dp)),
-                        cornerRadius = 20
-                    )
-
-                    // Floating top bar buttons (48dp safe touch targets)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .windowInsetsPadding(WindowInsets.statusBars)
-                            .padding(horizontal = 12.dp, vertical = 8.dp)
-                            .align(Alignment.TopCenter),
-                        horizontalArrangement = Arrangement.SpaceBetween
+                            .padding(top = 74.dp, bottom = 22.dp)
+                            .size(width = 186.dp, height = 256.dp)
+                            .shadow(14.dp, RoundedCornerShape(22.dp))
                     ) {
-                        IconButton(
-                            onClick = onBack,
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.85f))
-                                .testTag("detail_back_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                                contentDescription = "Kembali",
-                                tint = MaterialTheme.colorScheme.onSurface
+                        ManhwaCoverImage(
+                            coverUrl = manhwa.coverUrl,
+                            contentDescription = manhwa.title,
+                            modifier = Modifier.fillMaxSize(),
+                            cornerRadius = 22
+                        )
+                        manhwa.sourceNames.firstOrNull()?.let { src ->
+                            SourceBadgePill(
+                                sourceName = src,
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(8.dp)
                             )
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            IconButton(
-                                onClick = {
-                                    onDeleteManhwa(manhwa.id)
-                                    onBack()
-                                },
-                                modifier = Modifier
-                                    .clip(CircleShape)
-                                    .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.85f))
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.DeleteOutline,
-                                    contentDescription = "Hapus manhwa",
-                                    tint = MaterialTheme.colorScheme.error
-                                )
-                            }
-                            IconButton(
-                                onClick = { onToggleFavorite(manhwa) },
-                                modifier = Modifier
-                                    .clip(CircleShape)
-                                    .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.85f))
-                                    .testTag("detail_favorite_button")
-                            ) {
-                                Icon(
-                                    imageVector = if (manhwa.favorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
-                                    contentDescription = "Favorit",
-                                    tint = if (manhwa.favorite) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
-                                )
-                            }
                         }
                     }
 
-                    // Floating status/rating pill mirroring "460 kcal" in reference
+                    // Bottom-right status & rating pill
                     Surface(
                         shape = RoundedCornerShape(50.dp),
-                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
+                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)),
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
                             .padding(end = 20.dp, bottom = 14.dp)
@@ -189,7 +265,7 @@ fun DetailScreen(
                 }
             }
 
-            // Editorial title + chapter count + normalized genres + synopsis
+            // Item 1: Editorial title + metadata + genres + clean expandable synopsis
             item {
                 Column(
                     modifier = Modifier
@@ -197,15 +273,19 @@ fun DetailScreen(
                         .padding(horizontal = 22.dp, vertical = 18.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
+                    val totalChapCount = chapters.size.coerceAtLeast(manhwa.totalChapters.toInt())
                     EditorialTitleText(
                         primary = manhwa.title,
-                        secondary = "${chapters.size.coerceAtLeast(manhwa.totalChapters.toInt())} bab"
+                        secondary = if (isEn) "$totalChapCount ch" else "$totalChapCount bab"
                     )
 
                     Text(
                         text = buildString {
-                            if (manhwa.author.isNotBlank()) append("Oleh ${manhwa.author} · ")
-                            append("Sumber: ${manhwa.sourceNames.joinToString(", ").ifBlank { "Manual" }}")
+                            if (manhwa.author.isNotBlank()) {
+                                append(if (isEn) "By ${manhwa.author} · " else "Oleh ${manhwa.author} · ")
+                            }
+                            append(if (isEn) "Source: " else "Sumber: ")
+                            append(manhwa.sourceNames.joinToString(", ").ifBlank { "Manual" })
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -219,13 +299,16 @@ fun DetailScreen(
                             Surface(
                                 shape = RoundedCornerShape(50.dp),
                                 color = MaterialTheme.colorScheme.primaryContainer,
-                                modifier = Modifier.clickable { showRawTagsDialog = true }
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clip(RoundedCornerShape(50.dp))
+                                    .clickable { showRawTagsDialog = true }
                             ) {
                                 Text(
                                     text = genre,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
                                 )
                             }
                         }
@@ -233,116 +316,426 @@ fun DetailScreen(
                             Surface(
                                 shape = RoundedCornerShape(50.dp),
                                 color = MaterialTheme.colorScheme.surfaceVariant,
-                                modifier = Modifier.clickable { showRawTagsDialog = true }
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clip(RoundedCornerShape(50.dp))
+                                    .clickable { showRawTagsDialog = true }
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
-                                    Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(12.dp), tint = MaterialTheme.colorScheme.primary)
-                                    Text("Tag asli", style = MaterialTheme.typography.labelSmall)
-                                }
-                            }
-                        }
-                    }
-
-                    Text(
-                        text = manhwa.synopsis.ifBlank { "Belum ada sinopsis untuk judul ini." },
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.88f)
-                    )
-                }
-            }
-
-            // Horizontal Chapter & Offline Download Cards (mirroring "Add to order" row)
-            item {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        text = "Daftar bab & mode offline",
-                        style = MaterialTheme.typography.titleLarge,
-                        modifier = Modifier.padding(horizontal = 22.dp)
-                    )
-                    LazyRow(
-                        contentPadding = PaddingValues(horizontal = 22.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        items(chapters.take(20), key = { it.id }) { ch ->
-                            Surface(
-                                shape = RoundedCornerShape(18.dp),
-                                color = MaterialTheme.colorScheme.surfaceVariant,
-                                modifier = Modifier
-                                    .width(142.dp)
-                                    .clip(RoundedCornerShape(18.dp))
-                                    .clickable { onStartOrResumeReader(manhwa, ch.id) }
-                            ) {
-                                Column(
-                                    modifier = Modifier.padding(12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Text(
-                                            text = "Bab ${if (ch.number % 1.0 == 0.0) ch.number.toInt() else ch.number}",
-                                            style = MaterialTheme.typography.titleSmall,
-                                            color = MaterialTheme.colorScheme.primary
-                                        )
-                                        IconButton(
-                                            onClick = { onDownloadChapter(manhwa, ch) },
-                                            modifier = Modifier.testTag("download_chapter_${ch.id}")
-                                        ) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(30.dp)
-                                                    .clip(CircleShape)
-                                                    .background(
-                                                        if (ch.offlineSaved) MaterialTheme.colorScheme.tertiary
-                                                        else MaterialTheme.colorScheme.primary
-                                                    ),
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                Icon(
-                                                    imageVector = if (ch.offlineSaved) Icons.Rounded.DownloadDone else Icons.Rounded.Download,
-                                                    contentDescription = "Unduh offline ${ch.title}",
-                                                    tint = Color.White,
-                                                    modifier = Modifier.size(16.dp)
-                                                )
-                                            }
-                                        }
-                                    }
+                                    Icon(
+                                        Icons.Rounded.AutoAwesome,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(13.dp),
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
                                     Text(
-                                        text = ch.title,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis
+                                        if (isEn) "Raw tags" else "Tag asli",
+                                        style = MaterialTheme.typography.labelSmall
                                     )
                                 }
                             }
                         }
                     }
+
+                    // Clean synopsis with expandable toggle
+                    val displaySynopsis = cleanedSynopsis.ifBlank {
+                        if (isEn) "No synopsis available for this title."
+                        else "Belum ada sinopsis untuk judul ini."
+                    }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .animateContentSize()
+                    ) {
+                        Text(
+                            text = displaySynopsis,
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.88f),
+                            maxLines = if (expandSynopsis) Int.MAX_VALUE else 4,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (displaySynopsis.length > 200) {
+                            TextButton(
+                                onClick = { expandSynopsis = !expandSynopsis },
+                                contentPadding = PaddingValues(horizontal = 0.dp, vertical = 4.dp),
+                                modifier = Modifier.testTag("detail_synopsis_toggle")
+                            ) {
+                                Text(
+                                    text = if (expandSynopsis) {
+                                        if (isEn) "Show less" else "Ringkas"
+                                    } else {
+                                        if (isEn) "Read more" else "Selengkapnya"
+                                    },
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Item 2: LuaComic-style chapter header + search + sort + language filter + page size
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = strings.chapterListTitle,
+                            style = MaterialTheme.typography.titleLarge,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = if (isEn) "${filteredChapters.size} ch" else "${filteredChapters.size} bab",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+
+                    // Search + Sort row
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = chapterQuery,
+                            onValueChange = {
+                                chapterQuery = it
+                                currentPage = 1
+                            },
+                            placeholder = {
+                                Text(
+                                    strings.chapterSearchPlaceholder,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp))
+                            },
+                            trailingIcon = {
+                                if (chapterQuery.isNotEmpty()) {
+                                    IconButton(onClick = { chapterQuery = ""; currentPage = 1 }) {
+                                        Icon(Icons.Rounded.Clear, contentDescription = if (isEn) "Clear" else "Hapus")
+                                    }
+                                }
+                            },
+                            singleLine = true,
+                            shape = RoundedCornerShape(50.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("detail_chapter_search")
+                        )
+
+                        Surface(
+                            shape = RoundedCornerShape(50.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .height(52.dp)
+                                .clip(RoundedCornerShape(50.dp))
+                                .clickable { sortNewest = !sortNewest }
+                                .testTag("detail_chapter_sort")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    Icons.Rounded.SwapVert,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = if (sortNewest) strings.sortNewest else strings.sortOldest,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                    }
+
+                    // Language filter chips + Items-per-page selector
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (hasId || hasEn) {
+                            FilterChip(
+                                selected = effectiveLangFilter == "id",
+                                onClick = { selectedLang = "id"; currentPage = 1 },
+                                shape = RoundedCornerShape(50.dp),
+                                label = { Text("ID (${langCounts["id"] ?: 0})") },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                            )
+                            FilterChip(
+                                selected = effectiveLangFilter == "en",
+                                onClick = { selectedLang = "en"; currentPage = 1 },
+                                shape = RoundedCornerShape(50.dp),
+                                label = { Text("EN (${langCounts["en"] ?: 0})") },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                            )
+                            FilterChip(
+                                selected = effectiveLangFilter == "all",
+                                onClick = { selectedLang = "all"; currentPage = 1 },
+                                shape = RoundedCornerShape(50.dp),
+                                label = { Text("${strings.allLanguages} (${chapters.size})") },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "${strings.itemsPerPage}:",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        PAGE_SIZE_OPTIONS.forEach { sizeOption ->
+                            val selected = safePageSize == sizeOption
+                            Surface(
+                                shape = RoundedCornerShape(50.dp),
+                                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clip(RoundedCornerShape(50.dp))
+                                    .clickable {
+                                        onPageSizeChange(sizeOption)
+                                        currentPage = 1
+                                    }
+                                    .testTag("page_size_$sizeOption")
+                            ) {
+                                Text(
+                                    text = "$sizeOption",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = if (selected) Color.White else MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.weight(1f))
+                        if (totalPages > 1) {
+                            Text(
+                                text = "${if (isEn) "Page" else "Hal"} $currentPage/$totalPages",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(2.dp))
+                }
+            }
+
+            // Chapter list body
+            if (chaptersLoading && chapters.isEmpty()) {
+                item {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 36.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                    }
+                }
+            } else if (pagedChapters.isEmpty()) {
+                item {
+                    Surface(
+                        shape = RoundedCornerShape(22.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp, vertical = 8.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(20.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = if (isEn) "No matching chapters found." else "Tidak ada bab yang cocok.",
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                            if (chapterQuery.isNotBlank() || effectiveLangFilter != "all") {
+                                TextButton(
+                                    onClick = {
+                                        chapterQuery = ""
+                                        selectedLang = "all"
+                                        currentPage = 1
+                                    },
+                                    shape = RoundedCornerShape(50.dp)
+                                ) {
+                                    Text(if (isEn) "Show all chapters" else "Tampilkan semua bab")
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                items(pagedChapters, key = { it.id }) { ch ->
+                    LuaComicChapterRow(
+                        chapter = ch,
+                        fallbackCoverUrl = manhwa.coverUrl,
+                        isEn = isEn,
+                        freeLabel = strings.freeLabel,
+                        onOpen = { onStartOrResumeReader(manhwa, ch.id) },
+                        onDownload = { onDownloadChapter(manhwa, ch) },
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 5.dp)
+                    )
+                }
+            }
+
+            // Smart Ellipsis Pagination Bar (< 1 2 3 4 ... 20 > + jump input)
+            if (filteredChapters.isNotEmpty() && totalPages > 1) {
+                item {
+                    SmartPaginationBar(
+                        currentPage = currentPage,
+                        totalPages = totalPages,
+                        jumpInput = pageJumpInput,
+                        jumpError = pageJumpError,
+                        jumpPlaceholder = strings.jumpPagePlaceholder,
+                        goLabel = strings.goButton,
+                        onPageSelect = jumpToPage,
+                        onJumpInputChange = { txt ->
+                            pageJumpInput = txt.filter { it.isDigit() }.take(4)
+                            pageJumpError = null
+                        },
+                        onJumpSubmit = {
+                            val parsed = pageJumpInput.toIntOrNull()
+                            if (parsed == null || parsed !in 1..totalPages) {
+                                pageJumpError = if (isEn) "Enter 1–$totalPages" else "Masukkan 1–$totalPages"
+                            } else {
+                                jumpToPage(parsed)
+                                pageJumpInput = ""
+                            }
+                        },
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)
+                    )
                 }
             }
         }
 
-        // Floating Bottom Apricot CTA Bar mirroring "$5.90 Add to cart"
+        // PINNED Floating Top Bar outside LazyColumn so bright covers never obscure controls
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .windowInsetsPadding(WindowInsets.statusBars)
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                shadowElevation = 6.dp,
+                tonalElevation = 4.dp,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
+            ) {
+                IconButton(
+                    onClick = onBack,
+                    modifier = Modifier.testTag("detail_back_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                        contentDescription = if (isEn) "Back" else "Kembali",
+                        tint = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                    shadowElevation = 6.dp,
+                    tonalElevation = 4.dp,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
+                ) {
+                    IconButton(
+                        onClick = {
+                            onDeleteManhwa(manhwa.id)
+                            onBack()
+                        },
+                        modifier = Modifier.testTag("detail_delete_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteOutline,
+                            contentDescription = if (isEn) "Delete manhwa" else "Hapus manhwa",
+                            tint = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                    shadowElevation = 6.dp,
+                    tonalElevation = 4.dp,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
+                ) {
+                    IconButton(
+                        onClick = { onToggleFavorite(manhwa) },
+                        modifier = Modifier.testTag("detail_favorite_button")
+                    ) {
+                        Icon(
+                            imageVector = if (manhwa.favorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                            contentDescription = if (isEn) "Favorite" else "Favorit",
+                            tint = if (manhwa.favorite) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+            }
+        }
+
+        // Floating Bottom Rounded Apricot CTA Bar
         Box(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
                 .windowInsetsPadding(WindowInsets.navigationBars)
-                .padding(horizontal = 22.dp, vertical = 14.dp)
+                .padding(horizontal = 20.dp, vertical = 14.dp)
         ) {
             Button(
                 onClick = { onStartOrResumeReader(manhwa, resumePos?.chapterId) },
-                shape = RoundedCornerShape(20.dp),
+                shape = RoundedCornerShape(50.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(58.dp)
-                    .shadow(8.dp, RoundedCornerShape(20.dp))
+                    .shadow(10.dp, RoundedCornerShape(50.dp))
                     .testTag("detail_read_cta")
             ) {
                 Row(
@@ -356,13 +749,23 @@ fun DetailScreen(
                     ) {
                         Icon(Icons.Rounded.MenuBook, contentDescription = null)
                         Text(
-                            text = if (resumePos != null) "Hal ${resumePos.lastPageIndex + 1}/${resumePos.totalPages}" else "Siap dibaca",
+                            text = if (resumePos != null) {
+                                "${if (isEn) "Pg" else "Hal"} ${resumePos.lastPageIndex + 1}/${resumePos.totalPages.coerceAtLeast(1)}"
+                            } else {
+                                if (isEn) "Ready to read" else "Siap dibaca"
+                            },
                             style = MaterialTheme.typography.labelLarge
                         )
                     }
                     Text(
-                        text = if (resumePos != null) "Lanjutkan · ${resumePos.chapterTitle}" else "Mulai Membaca",
-                        style = MaterialTheme.typography.labelLarge
+                        text = if (safeResumeTitle != null) {
+                            "${strings.continueReadingPrefix} · $safeResumeTitle"
+                        } else {
+                            strings.startReading
+                        },
+                        style = MaterialTheme.typography.labelLarge,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -372,23 +775,363 @@ fun DetailScreen(
     if (showRawTagsDialog) {
         AlertDialog(
             onDismissRequest = { showRawTagsDialog = false },
-            title = { Text("Normalisasi Tag Lintas Situs") },
+            shape = RoundedCornerShape(28.dp),
+            title = {
+                Text(if (isEn) "Cross-Site Tag Normalization" else "Normalisasi Tag Lintas Situs")
+            },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        "Genre Kanonikal (Terpadu): ${manhwa.normalizedGenres.joinToString(", ").ifBlank { "Belum dinormalisasi AI" }}",
+                        text = if (isEn) {
+                            "Canonical Genres: ${manhwa.normalizedGenres.joinToString(", ").ifBlank { "Not normalized by AI yet" }}"
+                        } else {
+                            "Genre Kanonikal (Terpadu): ${manhwa.normalizedGenres.joinToString(", ").ifBlank { "Belum dinormalisasi AI" }}"
+                        },
                         style = MaterialTheme.typography.bodyMedium
                     )
                     Text(
-                        "Tag Mentah Situs Asal: ${manhwa.rawTags.joinToString(", ").ifBlank { "Tidak ada" }}",
+                        text = if (isEn) {
+                            "Original Source Tags: ${manhwa.rawTags.joinToString(", ").ifBlank { "None" }}"
+                        } else {
+                            "Tag Mentah Situs Asal: ${manhwa.rawTags.joinToString(", ").ifBlank { "Tidak ada" }}"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             },
             confirmButton = {
-                TextButton(onClick = { showRawTagsDialog = false }) { Text("Tutup") }
+                Button(
+                    onClick = { showRawTagsDialog = false },
+                    shape = RoundedCornerShape(50.dp)
+                ) {
+                    Text(strings.close)
+                }
             }
         )
     }
 }
+
+@Composable
+private fun LuaComicChapterRow(
+    chapter: ChapterSummary,
+    fallbackCoverUrl: String,
+    isEn: Boolean,
+    freeLabel: String,
+    onOpen: () -> Unit,
+    onDownload: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val numText = formatChapterNumber(chapter.number)
+    val mainLabel = if (isEn) "Chapter $numText" else "Bab $numText"
+    val cleanSubtitle = remember(chapter.title, numText) {
+        val t = chapter.title.trim()
+        when {
+            t.isBlank() || t.equals("null", ignoreCase = true) -> null
+            t.equals("Chapter $numText", ignoreCase = true) -> null
+            t.equals("Bab $numText", ignoreCase = true) -> null
+            t.equals("Ch. $numText", ignoreCase = true) -> null
+            t.equals(numText, ignoreCase = true) -> null
+            else -> t.replace(Regex("""^(Chapter|Bab|Ch\.?)\s*\d+(\.\d+)?\s*[-:·]?\s*""", RegexOption.IGNORE_CASE), "")
+                .trim()
+                .ifBlank { null }
+        }
+    }
+    val relTime = remember(chapter.publishedAtMillis, isEn) {
+        formatRelativeTime(chapter.publishedAtMillis, if (isEn) "en" else "id")
+    }
+    val langCode = chapter.languageCode.uppercase().ifBlank { "ID" }.take(2)
+
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .clickable { onOpen() }
+            .testTag("chapter_row_${chapter.id}")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            ManhwaCoverImage(
+                coverUrl = chapter.thumbnailUrl.ifBlank { fallbackCoverUrl },
+                contentDescription = mainLabel,
+                modifier = Modifier.size(width = 80.dp, height = 56.dp),
+                cornerRadius = 12
+            )
+
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = mainLabel,
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(50.dp),
+                        color = if (langCode == "ID") MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface
+                    ) {
+                        Text(
+                            text = langCode,
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, fontWeight = FontWeight.Bold),
+                            color = if (langCode == "ID") MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                        )
+                    }
+                }
+
+                if (cleanSubtitle != null) {
+                    Text(
+                        text = cleanSubtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.78f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Text(
+                    text = relTime,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1
+                )
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                IconButton(
+                    onClick = onDownload,
+                    modifier = Modifier.testTag("download_chapter_${chapter.id}")
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(30.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (chapter.offlineSaved) MaterialTheme.colorScheme.tertiary
+                                else MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = if (chapter.offlineSaved) Icons.Rounded.DownloadDone else Icons.Rounded.Download,
+                            contentDescription = if (isEn) "Download offline $mainLabel" else "Unduh offline $mainLabel",
+                            tint = if (chapter.offlineSaved) Color.White else MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+                Surface(
+                    shape = RoundedCornerShape(50.dp),
+                    color = MaterialTheme.colorScheme.surface
+                ) {
+                    Text(
+                        text = freeLabel,
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Smart ellipsis pagination bar: < 1 2 3 4 ... 20 > with direct page jump box.
+ */
+@Composable
+private fun SmartPaginationBar(
+    currentPage: Int,
+    totalPages: Int,
+    jumpInput: String,
+    jumpError: String?,
+    jumpPlaceholder: String,
+    goLabel: String,
+    onPageSelect: (Int) -> Unit,
+    onJumpInputChange: (String) -> Unit,
+    onJumpSubmit: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val tokens = remember(currentPage, totalPages) {
+        buildPaginationTokens(currentPage, totalPages)
+    }
+
+    Surface(
+        shape = RoundedCornerShape(24.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 14.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(
+                    onClick = { if (currentPage > 1) onPageSelect(currentPage - 1) },
+                    enabled = currentPage > 1,
+                    modifier = Modifier.testTag("pagination_prev")
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.surface),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
+                            contentDescription = "Previous",
+                            tint = if (currentPage > 1) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)
+                        )
+                    }
+                }
+
+                tokens.forEach { token ->
+                    if (token == -1) {
+                        Text(
+                            text = "…",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 6.dp)
+                        )
+                    } else {
+                        val isActive = token == currentPage
+                        Box(
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .padding(horizontal = 2.dp)
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(
+                                    if (isActive) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.surface
+                                )
+                                .clickable { onPageSelect(token) }
+                                .testTag("pagination_page_$token"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "$token",
+                                style = MaterialTheme.typography.labelLarge.copy(
+                                    fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium
+                                ),
+                                color = if (isActive) Color.White else MaterialTheme.colorScheme.onSurface,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    }
+                }
+
+                IconButton(
+                    onClick = { if (currentPage < totalPages) onPageSelect(currentPage + 1) },
+                    enabled = currentPage < totalPages,
+                    modifier = Modifier.testTag("pagination_next")
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.surface),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                            contentDescription = "Next",
+                            tint = if (currentPage < totalPages) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)
+                        )
+                    }
+                }
+            }
+
+            // Direct page jump box
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = jumpInput,
+                    onValueChange = onJumpInputChange,
+                    placeholder = {
+                        Text(jumpPlaceholder, style = MaterialTheme.typography.bodySmall)
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(50.dp),
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Number,
+                        imeAction = ImeAction.Go
+                    ),
+                    keyboardActions = KeyboardActions(onGo = { onJumpSubmit() }),
+                    modifier = Modifier
+                        .width(120.dp)
+                        .testTag("pagination_jump_input")
+                )
+                Button(
+                    onClick = onJumpSubmit,
+                    shape = RoundedCornerShape(50.dp),
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("pagination_jump_button")
+                ) {
+                    Text(goLabel)
+                }
+            }
+
+            if (jumpError != null) {
+                Text(
+                    text = jumpError,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Generates compact page number tokens using -1 as an ellipsis marker.
+ * Example for total=20, current=1: [1, 2, 3, 4, -1, 20]
+ * Example for total=20, current=10: [1, -1, 9, 10, 11, -1, 20]
+ */
+private fun buildPaginationTokens(current: Int, total: Int): List<Int> {
+    if (total <= 6) return (1..total).toList()
+    val result = mutableListOf<Int>()
+    when {
+        current <= 3 -> {
+            result.addAll(listOf(1, 2, 3, 4, -1, total))
+        }
+        current >= total - 2 -> {
+            result.addAll(listOf(1, -1, total - 3, total - 2, total - 1, total))
+        }
+        else -> {
+            result.addAll(listOf(1, -1, current - 1, current, current + 1, -1, total))
+        }
+    }
+    return result
+}
+
+private fun formatChapterNumber(number: Double): String =
+    if (number % 1.0 == 0.0) number.toInt().toString() else number.toString()

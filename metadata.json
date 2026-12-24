@@ -1,6 +1,6 @@
 {
-  "name": "Halaman",
-  "description": "Aplikasi pembaca manhwa editorial multi-sumber dengan normalisasi genre AI, rekomendasi personal, mode offline, bookmark halaman, pemantauan bacaan real-time, gamifikasi, dan tema siang/malam otomatis.",
+  "name": "LuciHub",
+  "description": "Pembaca manhwa editorial multi-scanlation bergaya toko dengan ikon Lucielle, filter bahasa Indonesia otomatis, daftar bab ala LuaComic dengan paginasi elipsis, layar tinjau duplikat, normalisasi genre AI, mode offline, dan tema siang/malam otomatis.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

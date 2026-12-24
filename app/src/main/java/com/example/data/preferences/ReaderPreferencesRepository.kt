@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.BuildConfig
 import com.example.data.model.ReaderPreferences
 import com.example.data.model.ReaderSurfaceMode
 import com.example.data.model.ThemeScheduleMode
@@ -27,6 +28,18 @@ class ReaderPreferencesRepository(private val context: Context) {
         val READER_FONT_SIZE = floatPreferencesKey("reader_font_size")
         val READER_SURFACE = stringPreferencesKey("reader_surface")
         val HIDE_CONTROLS_ON_SCROLL = booleanPreferencesKey("hide_controls_on_scroll")
+        val GUEST_MODE = booleanPreferencesKey("guest_mode")
+        val APP_LANGUAGE = stringPreferencesKey("app_language")
+        val CHAPTER_PAGE_SIZE = intPreferencesKey("chapter_page_size")
+        val GITHUB_RELEASES_REPO = stringPreferencesKey("github_releases_repo")
+    }
+
+    val guestModeFlow: Flow<Boolean> = context.halamanDataStore.data.map { prefs ->
+        prefs[Keys.GUEST_MODE] ?: false
+    }
+
+    suspend fun setGuestMode(enabled: Boolean) {
+        context.halamanDataStore.edit { it[Keys.GUEST_MODE] = enabled }
     }
 
     val preferencesFlow: Flow<ReaderPreferences> = context.halamanDataStore.data.map { prefs ->
@@ -36,7 +49,11 @@ class ReaderPreferencesRepository(private val context: Context) {
             nightStartHour = prefs[Keys.NIGHT_START_HOUR] ?: 18,
             readerFontSizeSp = (prefs[Keys.READER_FONT_SIZE] ?: 17f).coerceIn(14f, 28f),
             readerSurfaceMode = ReaderSurfaceMode.fromRaw(prefs[Keys.READER_SURFACE]),
-            hideControlsOnScroll = prefs[Keys.HIDE_CONTROLS_ON_SCROLL] ?: true
+            hideControlsOnScroll = prefs[Keys.HIDE_CONTROLS_ON_SCROLL] ?: true,
+            appLanguage = prefs[Keys.APP_LANGUAGE] ?: "id",
+            chapterPageSize = (prefs[Keys.CHAPTER_PAGE_SIZE] ?: 20).coerceIn(10, 100),
+            githubReleasesRepo = prefs[Keys.GITHUB_RELEASES_REPO]?.takeIf { it.isNotBlank() }
+                ?: BuildConfig.GITHUB_RELEASES_REPO
         )
     }
 
@@ -63,5 +80,18 @@ class ReaderPreferencesRepository(private val context: Context) {
 
     suspend fun setHideControlsOnScroll(enabled: Boolean) {
         context.halamanDataStore.edit { it[Keys.HIDE_CONTROLS_ON_SCROLL] = enabled }
+    }
+
+    suspend fun setAppLanguage(langCode: String) {
+        val safe = if (langCode.equals("en", ignoreCase = true)) "en" else "id"
+        context.halamanDataStore.edit { it[Keys.APP_LANGUAGE] = safe }
+    }
+
+    suspend fun setChapterPageSize(size: Int) {
+        context.halamanDataStore.edit { it[Keys.CHAPTER_PAGE_SIZE] = size.coerceIn(10, 100) }
+    }
+
+    suspend fun setGithubReleasesRepo(repo: String) {
+        context.halamanDataStore.edit { it[Keys.GITHUB_RELEASES_REPO] = repo.trim() }
     }
 }
