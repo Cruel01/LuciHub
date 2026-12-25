@@ -2,6 +2,9 @@ name: Android Release APK
 
 on:
   push:
+    branches:
+      - main
+      - master
     tags:
       - 'v*'
   workflow_dispatch:
@@ -21,6 +24,10 @@ on:
 
 permissions:
   contents: write
+
+concurrency:
+  group: android-release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build-and-release:
@@ -53,16 +60,26 @@ jobs:
 
       - name: Resolve version & tag
         id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             RAW_VER="${{ github.event.inputs.version_name }}"
             CLEAN_VER="${RAW_VER#v}"
             TAG="v${CLEAN_VER}"
             CUSTOM_CODE="${{ github.event.inputs.version_code }}"
-          else
+            NOTES="${{ github.event.inputs.release_notes || 'Pembaruan terbaru aplikasi LuciHub.' }}"
+          elif [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             TAG="${GITHUB_REF_NAME}"
             CLEAN_VER="${TAG#v}"
             CUSTOM_CODE=""
+            NOTES="Rilis otomatis LuciHub ${TAG}."
+          else
+            LATEST_TAG=$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/latest" 2>/dev/null | python3 -c "import sys,json; print(json.load(sys.stdin).get('tag_name',''))" 2>/dev/null || echo "")
+            CLEAN_VER=$(python3 -c "import sys; t=sys.argv[1].lstrip('vV').split('-')[0]; p=[int(''.join(c for c in x if c.isdigit()) or '0') for x in t.split('.') if x]; maj=p[0] if len(p)>=1 and p[0]>0 else 1; minv=p[1] if len(p)>=2 else 0; prev=p[2] if len(p)>=3 else (0 if len(p)==2 else -1); rn=int(sys.argv[2]); print(f'{maj}.{minv}.{max(rn, prev+1)}')" "$LATEST_TAG" "${GITHUB_RUN_NUMBER}")
+            TAG="v${CLEAN_VER}"
+            CUSTOM_CODE=""
+            NOTES="Rilis otomatis LuciHub (${TAG}) dari pembaruan branch ${GITHUB_REF_NAME}."
           fi
           if [ -n "$CUSTOM_CODE" ]; then
             VCODE="$CUSTOM_CODE"
@@ -73,6 +90,7 @@ jobs:
           echo "version_code=${VCODE}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "repo=${GITHUB_REPOSITORY}" >> "$GITHUB_OUTPUT"
+          echo "notes=${NOTES}" >> "$GITHUB_OUTPUT"
           echo "Building LuciHub ${TAG} (versionCode=${VCODE})"
 
       - name: Ensure fallback Android debug keystore exists
@@ -154,7 +172,7 @@ jobs:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: LuciHub ${{ steps.meta.outputs.tag }}
           body: |
-            ${{ github.event.inputs.release_notes || 'Rilis otomatis aplikasi Android LuciHub.' }}
+            ${{ steps.meta.outputs.notes }}
           files: LuciHub-${{ steps.meta.outputs.tag }}.apk
           generate_release_notes: true
           make_latest: true
