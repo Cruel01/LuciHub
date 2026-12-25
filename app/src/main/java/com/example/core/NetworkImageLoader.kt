@@ -68,6 +68,7 @@ object NetworkImageLoader {
         return ImageLoader.Builder(context.applicationContext)
             .okHttpClient(okHttpClient)
             .respectCacheHeaders(false)
+            .allowHardware(false)
             .crossfade(false)
             .build()
     }

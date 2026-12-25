@@ -312,6 +312,21 @@ data class ReadingSession(
 )
 
 // --- Chapter & Reader Domain Models ---
+enum class ChapterAccessStatus {
+    OK,
+    PAYWALLED,
+    BLOCKED,
+    EMPTY
+}
+
+data class ChapterPagesResult(
+    val pages: List<ChapterPage> = emptyList(),
+    val status: ChapterAccessStatus = if (pages.isNotEmpty()) ChapterAccessStatus.OK else ChapterAccessStatus.EMPTY,
+    val coinPrice: Int = 0,
+    val unlockAtMillis: Long = 0L,
+    val message: String = ""
+)
+
 data class ChapterSummary(
     val id: String,
     val manhwaId: String,
@@ -323,7 +338,11 @@ data class ChapterSummary(
     val offlineSaved: Boolean = false,
     val languageCode: String = "id",
     val publishedAtMillis: Long = 0L,
-    val thumbnailUrl: String = ""
+    val thumbnailUrl: String = "",
+    val isLocked: Boolean = false,
+    val coinPrice: Int = 0,
+    val unlockAtMillis: Long = 0L,
+    val lockReason: String = ""
 )
 
 data class ChapterPage(

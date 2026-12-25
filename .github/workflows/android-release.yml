@@ -213,9 +213,21 @@ jobs:
             echo "STORE_PASSWORD=$STORE_PASSWORD" >> "$GITHUB_ENV"
             echo "KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
             echo "KEY_ALIAS=${KEY_ALIAS:-upload}" >> "$GITHUB_ENV"
+            echo "signing_mode=Keystore Tetap (Aman untuk update langsung)" >> "$GITHUB_OUTPUT"
+            echo "is_persistent=true" >> "$GITHUB_OUTPUT"
             echo "Release keystore configured."
+            if [ -n "$GITHUB_STEP_SUMMARY" ]; then
+              echo "### Signing Config" >> "$GITHUB_STEP_SUMMARY"
+              echo "- Status: **Keystore Tetap** (aman untuk update menimpa APK versi sebelumnya)." >> "$GITHUB_STEP_SUMMARY"
+            fi
           else
-            echo "No release keystore secrets — APK will fall back to debug signing."
+            echo "signing_mode=Debug Sementara (Berpotensi bentrok paket saat update)" >> "$GITHUB_OUTPUT"
+            echo "is_persistent=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::RELEASE_KEYSTORE_BASE64 / STORE_PASSWORD / KEY_PASSWORD belum lengkap — APK memakai debug keystore sementara. Update APK di atas instalasi lama akan bentrok tanda tangan."
+            if [ -n "$GITHUB_STEP_SUMMARY" ]; then
+              echo "### Signing Config" >> "$GITHUB_STEP_SUMMARY"
+              echo "- Status: **Debug Sementara** — atur secret \`RELEASE_KEYSTORE_BASE64\`, \`STORE_PASSWORD\`, \`KEY_PASSWORD\`, dan \`KEY_ALIAS\` agar update APK tidak bentrok." >> "$GITHUB_STEP_SUMMARY"
+            fi
           fi
 
       - name: Grant execute permission for gradlew
@@ -255,15 +267,39 @@ jobs:
             echo "::warning::Release build does NOT include Firebase google_app_id resources — app will run safely in Guest Mode."
           fi
 
-      - name: Rename APK artifact
+      - name: Rename APK artifact & inspect signing fingerprint
+        id: apk_meta
         run: |
           APK_SRC=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
           if [ -z "$APK_SRC" ]; then
             echo "APK not found!"
             exit 1
           fi
-          cp "$APK_SRC" "LuciHub-${{ steps.meta.outputs.tag }}.apk"
-          ls -lh "LuciHub-${{ steps.meta.outputs.tag }}.apk"
+          APK_OUT="LuciHub-${{ steps.meta.outputs.tag }}.apk"
+          cp "$APK_SRC" "$APK_OUT"
+          ls -lh "$APK_OUT"
+
+          CERT_INFO=$(keytool -printcert -jarfile "$APK_OUT" 2>/dev/null || true)
+          if [ -z "$CERT_INFO" ]; then
+            SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+            APKSIGNER=$(find "$SDK_ROOT/build-tools" -name apksigner -type f 2>/dev/null | sort -V | tail -n 1)
+            if [ -n "$APKSIGNER" ]; then
+              CERT_INFO=$("$APKSIGNER" verify --print-certs "$APK_OUT" 2>/dev/null || true)
+            fi
+          fi
+          SHA1=$(echo "$CERT_INFO" | grep -m1 -i "SHA1:\|SHA-1 digest:" | sed 's/.*[: ] //' | tr -d '[:space:]')
+          SHA256=$(echo "$CERT_INFO" | grep -m1 -i "SHA256:\|SHA-256 digest:" | sed 's/.*[: ] //' | tr -d '[:space:]')
+          SHA1="${SHA1:-tidak-terbaca}"
+          SHA256="${SHA256:-tidak-terbaca}"
+          echo "sha1=${SHA1}" >> "$GITHUB_OUTPUT"
+          echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
+          echo "Signing SHA-1: ${SHA1}"
+          echo "Signing SHA-256: ${SHA256}"
+          if [ -n "$GITHUB_STEP_SUMMARY" ]; then
+            echo "- APK: \`${APK_OUT}\`" >> "$GITHUB_STEP_SUMMARY"
+            echo "- SHA-1: \`${SHA1}\`" >> "$GITHUB_STEP_SUMMARY"
+            echo "- SHA-256: \`${SHA256}\`" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Create or Update GitHub Release
         uses: softprops/action-gh-release@v2
@@ -274,6 +310,10 @@ jobs:
             ${{ steps.meta.outputs.notes }}
 
             - **Status Firebase:** ${{ steps.firebase_verify.outputs.final_badge }}
+            - **Status Signing:** ${{ steps.signing.outputs.signing_mode }}
+            - **Fingerprint SHA-1:** `${{ steps.apk_meta.outputs.sha1 }}`
+            - **Fingerprint SHA-256:** `${{ steps.apk_meta.outputs.sha256 }}`
+            - **Catatan Update:** ${{ steps.signing.outputs.is_persistent == 'true' && 'Ditandatangani keystore tetap; aman dipasang langsung sebagai pembaruan.' || 'Jika muncul pesan paket bentrok saat update, uninstall versi lama sekali atau atur GitHub Secret RELEASE_KEYSTORE_BASE64 agar rilis berikutnya memakai kunci tetap.' }}
           files: LuciHub-${{ steps.meta.outputs.tag }}.apk
           generate_release_notes: true
           make_latest: true

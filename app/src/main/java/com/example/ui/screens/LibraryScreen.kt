@@ -151,6 +151,7 @@ fun LibraryScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
                 .padding(horizontal = 18.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
@@ -165,12 +166,12 @@ fun LibraryScreen(
                     selected = activeTab == tab,
                     onClick = { activeTab = tab },
                     shape = RoundedCornerShape(50.dp),
-                    label = { Text(lbl, style = MaterialTheme.typography.labelSmall, maxLines = 1) },
+                    label = { Text(lbl, style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false) },
                     colors = FilterChipDefaults.filterChipColors(
                         selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
                         selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
                     ),
-                    modifier = Modifier.weight(1f).testTag("library_tab_${tab.name.lowercase()}")
+                    modifier = Modifier.testTag("library_tab_${tab.name.lowercase()}")
                 )
             }
         }

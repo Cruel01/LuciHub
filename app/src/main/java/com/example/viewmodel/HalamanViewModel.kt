@@ -80,7 +80,11 @@ data class ReaderSessionState(
     val elapsedSessionSeconds: Long = 0L,
     val error: String? = null,
     val nextChapterPreloaded: Boolean = false,
-    val preloadedNextImageUrls: List<String> = emptyList()
+    val preloadedNextImageUrls: List<String> = emptyList(),
+    val accessStatus: com.example.data.model.ChapterAccessStatus = com.example.data.model.ChapterAccessStatus.OK,
+    val accessMessage: String = "",
+    val detectedCoinPrice: Int = 0,
+    val detectedUnlockAtMillis: Long = 0L
 )
 
 data class HalamanUiState(
@@ -1033,7 +1037,26 @@ class HalamanViewModel(
             )
 
             val cacheKey = "${manhwa.id}__${targetChapter.id}"
-            val pages = preloadedChapterPages[cacheKey] ?: repository.loadChapterPages(manhwa, targetChapter)
+            val cachedPages = preloadedChapterPages[cacheKey]
+            val loadResult = if (cachedPages != null) {
+                com.example.data.model.ChapterPagesResult(
+                    pages = cachedPages,
+                    status = com.example.data.model.ChapterAccessStatus.OK
+                )
+            } else {
+                repository.loadChapterPagesDetailed(manhwa, targetChapter)
+            }
+            val pages = loadResult.pages
+            val effectiveChapter = if (loadResult.status == com.example.data.model.ChapterAccessStatus.PAYWALLED && !targetChapter.isLocked) {
+                targetChapter.copy(
+                    isLocked = true,
+                    coinPrice = loadResult.coinPrice,
+                    unlockAtMillis = loadResult.unlockAtMillis,
+                    lockReason = loadResult.message
+                )
+            } else {
+                targetChapter
+            }
             val resumePage = when {
                 localResume != null && localResume.chapterId == targetChapter.id -> localResume.lastPageIndex
                 cloudResume != null && cloudResume.chapterId == targetChapter.id -> cloudResume.lastPageIndex.toInt()
@@ -1044,18 +1067,22 @@ class HalamanViewModel(
 
             _readerState.value = ReaderSessionState(
                 manhwa = manhwa,
-                chapters = chapters,
-                activeChapter = targetChapter,
+                chapters = chapters.map { if (it.id == effectiveChapter.id) effectiveChapter else it },
+                activeChapter = effectiveChapter,
                 pages = pages,
                 currentPageIndex = resumePage,
                 initialScrollOffset = resumeScroll,
                 loading = false,
                 elapsedSessionSeconds = 0L,
                 nextChapterPreloaded = false,
-                preloadedNextImageUrls = emptyList()
+                preloadedNextImageUrls = emptyList(),
+                accessStatus = loadResult.status,
+                accessMessage = loadResult.message,
+                detectedCoinPrice = loadResult.coinPrice.takeIf { it > 0 } ?: effectiveChapter.coinPrice,
+                detectedUnlockAtMillis = loadResult.unlockAtMillis.takeIf { it > 0L } ?: effectiveChapter.unlockAtMillis
             )
             startReaderTimer()
-            preloadNextChapter(manhwa, chapters, targetChapter)
+            preloadNextChapter(manhwa, chapters, effectiveChapter)
         }
     }
 
@@ -1065,7 +1092,7 @@ class HalamanViewModel(
         saveCurrentProgressNow(completed = false)
         val cacheKey = "${manhwa.id}__${chapter.id}"
         val cachedPages = preloadedChapterPages[cacheKey]
-        if (cachedPages != null) {
+        if (cachedPages != null && !chapter.isLocked) {
             _readerState.value = currentState.copy(
                 activeChapter = chapter,
                 pages = cachedPages,
@@ -1074,7 +1101,11 @@ class HalamanViewModel(
                 loading = false,
                 error = null,
                 nextChapterPreloaded = false,
-                preloadedNextImageUrls = emptyList()
+                preloadedNextImageUrls = emptyList(),
+                accessStatus = com.example.data.model.ChapterAccessStatus.OK,
+                accessMessage = "",
+                detectedCoinPrice = 0,
+                detectedUnlockAtMillis = 0L
             )
             preloadNextChapter(manhwa, currentState.chapters, chapter)
             return
@@ -1086,15 +1117,30 @@ class HalamanViewModel(
                 nextChapterPreloaded = false,
                 preloadedNextImageUrls = emptyList()
             )
-            val pages = repository.loadChapterPages(manhwa, chapter)
+            val loadResult = repository.loadChapterPagesDetailed(manhwa, chapter)
+            val effectiveChapter = if (loadResult.status == com.example.data.model.ChapterAccessStatus.PAYWALLED && !chapter.isLocked) {
+                chapter.copy(
+                    isLocked = true,
+                    coinPrice = loadResult.coinPrice,
+                    unlockAtMillis = loadResult.unlockAtMillis,
+                    lockReason = loadResult.message
+                )
+            } else {
+                chapter
+            }
             _readerState.value = _readerState.value.copy(
-                activeChapter = chapter,
-                pages = pages,
+                chapters = _readerState.value.chapters.map { if (it.id == effectiveChapter.id) effectiveChapter else it },
+                activeChapter = effectiveChapter,
+                pages = loadResult.pages,
                 currentPageIndex = 0,
                 initialScrollOffset = 0,
-                loading = false
+                loading = false,
+                accessStatus = loadResult.status,
+                accessMessage = loadResult.message,
+                detectedCoinPrice = loadResult.coinPrice.takeIf { it > 0 } ?: effectiveChapter.coinPrice,
+                detectedUnlockAtMillis = loadResult.unlockAtMillis.takeIf { it > 0L } ?: effectiveChapter.unlockAtMillis
             )
-            preloadNextChapter(manhwa, _readerState.value.chapters, chapter)
+            preloadNextChapter(manhwa, _readerState.value.chapters, effectiveChapter)
         }
     }
 
@@ -1106,6 +1152,7 @@ class HalamanViewModel(
         preloadJob?.cancel()
         val idx = chapters.indexOfFirst { it.id == activeChapter.id }
         val next = if (idx > 0) chapters[idx - 1] else return
+        if (next.isLocked) return
         val key = "${manhwa.id}__${next.id}"
         preloadedChapterPages[key]?.let { existing ->
             val urls = existing.mapNotNull { it.imageUrl?.takeIf { u -> u.isNotBlank() } }.take(6)
@@ -1117,7 +1164,8 @@ class HalamanViewModel(
         }
         preloadJob = viewModelScope.launch {
             try {
-                val nextPages = repository.loadChapterPages(manhwa, next)
+                val nextResult = repository.loadChapterPagesDetailed(manhwa, next)
+                val nextPages = nextResult.pages
                 if (nextPages.isNotEmpty()) {
                     if (preloadedChapterPages.size >= 2) {
                         val oldestKey = preloadedChapterPages.keys.firstOrNull()

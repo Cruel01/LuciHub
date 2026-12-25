@@ -1,7 +1,9 @@
 package com.example.data.network
 
 import com.example.data.model.AdapterType
+import com.example.data.model.ChapterAccessStatus
 import com.example.data.model.ChapterPage
+import com.example.data.model.ChapterPagesResult
 import com.example.data.model.ChapterSummary
 import com.example.data.model.ManhwaSource
 import com.example.data.model.ManhwaStatus
@@ -2392,6 +2394,7 @@ class MultiSourceFetcher(
                             .ifBlank { optCleanString(attr, "publishAt") }
                             .ifBlank { optCleanString(attr, "updatedAt") }
                     )
+                    val isFutureRelease = pubMs > System.currentTimeMillis() + 60_000L
                     allChapters.add(
                         ChapterSummary(
                             id = id,
@@ -2403,7 +2406,10 @@ class MultiSourceFetcher(
                             pageCount = pages,
                             languageCode = lang,
                             publishedAtMillis = pubMs,
-                            thumbnailUrl = seriesCoverUrl
+                            thumbnailUrl = seriesCoverUrl,
+                            isLocked = isFutureRelease,
+                            unlockAtMillis = if (isFutureRelease) pubMs else 0L,
+                            lockReason = if (isFutureRelease) "Belum dirilis" else ""
                         )
                     )
                 }
@@ -2510,7 +2516,8 @@ class MultiSourceFetcher(
                 rawId: String,
                 rawTitle: String,
                 externalUrl: String,
-                pubMs: Long
+                pubMs: Long,
+                lockInfo: ChapterLockInfo = ChapterLockInfo()
             ) {
                 if (num < 0.0 || num > 20000.0) return
                 val numDisplay = if (num % 1.0 == 0.0) num.toInt().toString() else num.toString()
@@ -2532,18 +2539,33 @@ class MultiSourceFetcher(
                     pageCount = 0,
                     languageCode = preferredLanguage,
                     publishedAtMillis = if (pubMs > 0L) pubMs else System.currentTimeMillis(),
-                    thumbnailUrl = seriesCoverUrl
+                    thumbnailUrl = seriesCoverUrl,
+                    isLocked = lockInfo.isLocked,
+                    coinPrice = lockInfo.coinPrice,
+                    unlockAtMillis = lockInfo.unlockAtMillis,
+                    lockReason = lockInfo.reason
                 )
                 val existing = found[num]
                 if (existing == null ||
                     (existing.id.startsWith("web_") && !id.startsWith("web_")) ||
-                    (existing.title.length < finalTitle.length && !finalTitle.startsWith("Bab ") && !finalTitle.startsWith("Chapter "))
+                    (existing.title.length < finalTitle.length && !finalTitle.startsWith("Bab ") && !finalTitle.startsWith("Chapter ")) ||
+                    (!existing.isLocked && candidate.isLocked)
                 ) {
-                    found[num] = candidate
+                    val merged = if (existing != null && existing.isLocked && !candidate.isLocked && !lockInfo.explicitlyUnlocked) {
+                        candidate.copy(
+                            isLocked = true,
+                            coinPrice = existing.coinPrice.takeIf { it > 0 } ?: candidate.coinPrice,
+                            unlockAtMillis = existing.unlockAtMillis.takeIf { it > 0L } ?: candidate.unlockAtMillis,
+                            lockReason = existing.lockReason.ifBlank { candidate.lockReason }
+                        )
+                    } else {
+                        candidate
+                    }
+                    found[num] = merged
                 }
             }
 
-            fun parseChapterJsonArray(arr: JSONArray?) {
+            fun parseChapterJsonArray(arr: JSONArray?, defaultLocked: Boolean = false) {
                 if (arr == null) return
                 for (i in 0 until arr.length()) {
                     val ch = arr.optJSONObject(i) ?: continue
@@ -2573,7 +2595,12 @@ class MultiSourceFetcher(
                     )
                     val chId = optCleanString(ch, "id").takeIf { it.isNotBlank() }
                         ?.let { "api_${manhwaId}_$it" } ?: ""
-                    upsertChapter(num, chId, chTitle, href, pubMs)
+                    val lockInfo = detectChapterLock(
+                        obj = ch,
+                        defaultLocked = defaultLocked,
+                        dateParser = ::parseIsoTimestamp
+                    )
+                    upsertChapter(num, chId, chTitle, href, pubMs, lockInfo)
                 }
             }
 
@@ -2616,8 +2643,8 @@ class MultiSourceFetcher(
                     }
                 }
                 parseChapterJsonArray(obj.optJSONArray("chapters"))
-                parseChapterJsonArray(obj.optJSONArray("free_chapters"))
-                parseChapterJsonArray(obj.optJSONArray("paid_chapters"))
+                parseChapterJsonArray(obj.optJSONArray("free_chapters"), defaultLocked = false)
+                parseChapterJsonArray(obj.optJSONArray("paid_chapters"), defaultLocked = true)
                 parseChapterJsonArray(rootObj.optJSONArray("chapters"))
                 parseChapterJsonArray(rootObj.optJSONArray("data"))
                 return found.isNotEmpty() || discoveredSeriesId.isNotBlank()
@@ -2863,12 +2890,19 @@ class MultiSourceFetcher(
     suspend fun fetchGenericChapterPages(
         chapterUrl: String,
         seriesCoverUrl: String = ""
-    ): List<ChapterPage> = withContext(Dispatchers.IO) {
+    ): List<ChapterPage> = fetchGenericChapterPagesDetailed(chapterUrl, seriesCoverUrl).pages
+
+    suspend fun fetchGenericChapterPagesDetailed(
+        chapterUrl: String,
+        seriesCoverUrl: String = ""
+    ): ChapterPagesResult = withContext(Dispatchers.IO) {
         val cleanUrl = normalizeBaseUrl(chapterUrl)
-        if (cleanUrl.isBlank()) return@withContext emptyList()
+        if (cleanUrl.isBlank()) {
+            return@withContext ChapterPagesResult(status = ChapterAccessStatus.EMPTY)
+        }
         try {
             val uri = URI(cleanUrl)
-            val host = uri.host ?: return@withContext emptyList()
+            val host = uri.host ?: return@withContext ChapterPagesResult(status = ChapterAccessStatus.EMPTY)
             val origin = "${uri.scheme ?: "https"}://$host"
             val mediaBase = if (!host.startsWith("api.") && !host.startsWith("media.")) {
                 "https://media.$host"
@@ -2877,11 +2911,11 @@ class MultiSourceFetcher(
             }
 
             val noiseSegmentRx = Regex(
-                """/(?:ads?|advert|banners?|avatars?|icons?|logos?|emojis?|stickers?|buttons?|spinners?|badges?|assets/flags?)(?:/|$|\?)""",
+                """/(?:ads?|advert|banners?|avatars?|icons?|logos?|emojis?|stickers?|buttons?|spinners?|badges?|assets/flags?|brand|site[-_]?icons?|_next/static)(?:/|$|\?)""",
                 RegexOption.IGNORE_CASE
             )
             val noiseFilenameRx = Regex(
-                """(?:^|[/._-])(?:logo|favicon|avatar|discord|banner|advert|placeholder|loading|spinner|watermark|credit[-_]?banner|subscribe|patreon|kofi|paypal|qr[-_]?code|promo)(?:[/._-]|\.(?:jpg|jpeg|png|webp|avif)|$)""",
+                """(?:^|[/._-])(?:logo|favicon|avatar|discord|banner|advert|placeholder|loading|spinner|watermark|credit[-_]?banner|subscribe|patreon|kofi|paypal|qr[-_]?code|promo|emblem|brand[-_]?mark|site[-_]?logo|header[-_]?logo|footer[-_]?logo|nav[-_]?logo|mascot|apple[-_]?touch[-_]?icon|android[-_]?chrome|og[-_]?image|lua[-_]?logo|luacomic[-_]?logo|valir[-_]?logo|asura[-_]?logo|nyx[-_]?logo|vortex[-_]?logo|moon[-_]?icon|crescent)(?:[/._-]|\.(?:jpg|jpeg|png|webp|avif)|$)""",
                 RegexOption.IGNORE_CASE
             )
             val extRx = Regex("""\.(?:jpg|jpeg|png|webp|avif)(?:$|\?)""", RegexOption.IGNORE_CASE)
@@ -2889,6 +2923,12 @@ class MultiSourceFetcher(
                 """/(?:covers?|thumbs?|thumbnails?)/|(?:^|[/._-])(?:cover|poster|thumb|thumbnail)\.(?:jpg|jpeg|png|webp|avif)(?:$|\?)""",
                 RegexOption.IGNORE_CASE
             )
+
+            var paywallDetected = false
+            var blockedDetected = false
+            var detectedCoinPrice = 0
+            var detectedUnlockAt = 0L
+            var detectedLockReason = ""
 
             val imageUrls = linkedSetOf<String>()
             fun acceptUrl(raw: String, relativeBase: String = origin) {
@@ -2995,10 +3035,39 @@ class MultiSourceFetcher(
                 for (apiUrl in chapterJsonEndpoints) {
                     try {
                         val apiResp = executeGet(apiUrl, preferJson = true, referer = cleanUrl)
+                        if (apiResp.code == 401 || apiResp.code == 402) {
+                            paywallDetected = true
+                            detectedLockReason = "Bab terkunci / memerlukan koin di situs sumber."
+                            continue
+                        }
+                        if (apiResp.code == 403 || apiResp.code == 429 || apiResp.code == 503) {
+                            if (hasPaywallSignal(apiResp.body)) {
+                                paywallDetected = true
+                                detectedLockReason = "Bab berbayar / memerlukan akses premium."
+                            } else {
+                                blockedDetected = true
+                            }
+                            continue
+                        }
                         val trimmed = apiResp.body.trimStart()
                         if (apiResp.code in 200..299 && (trimmed.startsWith("{") || trimmed.startsWith("["))) {
                             val relBase = if (apiUrl.contains("api.$host")) mediaBase else origin
                             val parsed: Any = if (trimmed.startsWith("[")) JSONArray(trimmed) else JSONObject(trimmed)
+                            if (parsed is JSONObject) {
+                                val lockCandidate = parsed.optJSONObject("chapter")
+                                    ?: parsed.optJSONObject("data")
+                                    ?: parsed
+                                val lock = detectChapterLock(lockCandidate, dateParser = ::parseIsoTimestamp)
+                                if (lock.isLocked) {
+                                    paywallDetected = true
+                                    if (lock.coinPrice > detectedCoinPrice) detectedCoinPrice = lock.coinPrice
+                                    if (lock.unlockAtMillis > detectedUnlockAt) detectedUnlockAt = lock.unlockAtMillis
+                                    if (lock.reason.isNotBlank()) detectedLockReason = lock.reason
+                                } else if (hasPaywallSignal(optCleanString(parsed, "message"))) {
+                                    paywallDetected = true
+                                    detectedLockReason = "Bab berbayar / memerlukan koin."
+                                }
+                            }
                             extractImagesFromJsonNode(parsed, relBase)
                             if (imageUrls.size >= 3) break
                         }
@@ -3010,15 +3079,35 @@ class MultiSourceFetcher(
             // 2. HTML chapter page + Next.js __NEXT_DATA__ & __next_f JSON arrays + HTML <img> tags
             if (imageUrls.size < 3) {
                 val resp = executeGet(cleanUrl, preferJson = false, referer = origin)
-                if (resp.code in 200..299 && resp.body.isNotBlank()) {
+                if (resp.code == 401 || resp.code == 402) {
+                    paywallDetected = true
+                    if (detectedLockReason.isBlank()) detectedLockReason = "Bab terkunci / berbayar di situs sumber."
+                } else if (resp.code == 403 || resp.code == 429 || resp.code == 503) {
+                    if (hasPaywallSignal(resp.body)) {
+                        paywallDetected = true
+                        if (detectedLockReason.isBlank()) detectedLockReason = "Bab berbayar / memerlukan akses premium."
+                    } else {
+                        blockedDetected = true
+                    }
+                } else if (resp.code in 200..299 && resp.body.isNotBlank()) {
                     val html = resp.body
                     val unescaped = html.replace("\\\"", "\"").replace("\\/", "/").replace("&amp;", "&")
+
+                    if (hasPaywallSignal(unescaped)) {
+                        paywallDetected = true
+                        if (detectedLockReason.isBlank()) detectedLockReason = "Bab berbayar atau terkunci (memerlukan koin/akses awal)."
+                        val priceMatch = Regex("""(?:price|coin_price|coinPrice|coins?)\D{0,10}(\d{1,4})""", RegexOption.IGNORE_CASE).find(unescaped)
+                        val parsedPrice = priceMatch?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+                        if (parsedPrice in 1..999 && detectedCoinPrice == 0) {
+                            detectedCoinPrice = parsedPrice
+                        }
+                    }
 
                     // Reject pure text novel chapters if page declares isNovel
                     if (Regex(""""(?:isNovel|is_novel)"\s*:\s*true""", RegexOption.IGNORE_CASE).containsMatchIn(unescaped) &&
                         !unescaped.contains("chapter_data", ignoreCase = true)
                     ) {
-                        return@withContext emptyList()
+                        return@withContext ChapterPagesResult(status = ChapterAccessStatus.EMPTY, message = "Bab ini berupa teks novel.")
                     }
 
                     // 2a. Parse __NEXT_DATA__ JSON for chapter images
@@ -3081,11 +3170,144 @@ class MultiSourceFetcher(
                 imageUrls.toList()
             }
 
-            cleaned.take(300).mapIndexed { idx, imgUrl ->
+            val pages = cleaned.take(300).mapIndexed { idx, imgUrl ->
                 ChapterPage(index = idx, imageUrl = imgUrl)
             }
+            when {
+                paywallDetected && pages.size <= 2 -> ChapterPagesResult(
+                    pages = emptyList(),
+                    status = ChapterAccessStatus.PAYWALLED,
+                    coinPrice = detectedCoinPrice,
+                    unlockAtMillis = detectedUnlockAt,
+                    message = detectedLockReason.ifBlank { "Bab ini berbayar atau terkunci di situs sumber." }
+                )
+                pages.isNotEmpty() -> ChapterPagesResult(
+                    pages = pages,
+                    status = ChapterAccessStatus.OK,
+                    coinPrice = detectedCoinPrice,
+                    unlockAtMillis = detectedUnlockAt
+                )
+                paywallDetected -> ChapterPagesResult(
+                    pages = emptyList(),
+                    status = ChapterAccessStatus.PAYWALLED,
+                    coinPrice = detectedCoinPrice,
+                    unlockAtMillis = detectedUnlockAt,
+                    message = detectedLockReason.ifBlank { "Bab ini berbayar atau terkunci di situs sumber." }
+                )
+                blockedDetected -> ChapterPagesResult(
+                    pages = emptyList(),
+                    status = ChapterAccessStatus.BLOCKED,
+                    message = "Server sumber menolak atau membatasi akses (Cloudflare/403). Coba Mode WebView."
+                )
+                else -> ChapterPagesResult(
+                    pages = emptyList(),
+                    status = ChapterAccessStatus.EMPTY,
+                    message = "Panel gambar bab tidak ditemukan."
+                )
+            }
         } catch (_: Exception) {
-            emptyList()
+            ChapterPagesResult(
+                pages = emptyList(),
+                status = ChapterAccessStatus.BLOCKED,
+                message = "Gagal menghubungi server gambar bab."
+            )
         }
     }
+}
+
+internal data class ChapterLockInfo(
+    val isLocked: Boolean = false,
+    val coinPrice: Int = 0,
+    val unlockAtMillis: Long = 0L,
+    val reason: String = "",
+    val explicitlyUnlocked: Boolean = false
+)
+
+internal fun hasPaywallSignal(text: String): Boolean {
+    if (text.isBlank()) return false
+    val rx = Regex(
+        """(?:paywall|unlock\s+(?:this\s+)?chapter|purchase\s+(?:this\s+)?chapter|buy\s+(?:with|this)\s+coins?|requires?\s+\d+\s+coins?|coins?\s+to\s+unlock|premium\s+chapter|early[-_\s]access|members?\s+only|locked\s+chapter|chapter\s+is\s+locked|"is_locked"\s*:\s*true|"isLocked"\s*:\s*true|"is_paid"\s*:\s*true|"isPaid"\s*:\s*true|"requires_coin"\s*:\s*true|"has_access"\s*:\s*false|"hasAccess"\s*:\s*false|"is_free"\s*:\s*false|"isFree"\s*:\s*false)""",
+        RegexOption.IGNORE_CASE
+    )
+    return rx.containsMatchIn(text)
+}
+
+internal fun detectChapterLock(
+    obj: JSONObject,
+    defaultLocked: Boolean = false,
+    nowMs: Long = System.currentTimeMillis(),
+    dateParser: (String) -> Long = { 0L }
+): ChapterLockInfo {
+    fun optBool(vararg keys: String): Boolean? {
+        for (k in keys) {
+            if (!obj.has(k) || obj.isNull(k)) continue
+            val v = obj.opt(k)
+            when (v) {
+                is Boolean -> return v
+                is Number -> return v.toInt() != 0
+                is String -> when (v.trim().lowercase()) {
+                    "true", "1", "yes" -> return true
+                    "false", "0", "no" -> return false
+                }
+            }
+        }
+        return null
+    }
+
+    fun optPositiveInt(vararg keys: String): Int {
+        for (k in keys) {
+            if (!obj.has(k) || obj.isNull(k)) continue
+            val raw = obj.opt(k)
+            val parsed = when (raw) {
+                is Number -> raw.toInt()
+                is String -> raw.trim().toDoubleOrNull()?.toInt() ?: 0
+                else -> 0
+            }
+            if (parsed > 0) return parsed
+        }
+        return 0
+    }
+
+    val explicitUnlock = (optBool("unlocked", "is_unlocked", "isUnlocked", "is_purchased", "isPurchased") == true) ||
+        (optBool("has_access", "hasAccess") == true)
+    if (explicitUnlock) {
+        return ChapterLockInfo(isLocked = false, explicitlyUnlocked = true)
+    }
+
+    val price = optPositiveInt("price", "coin_price", "coinPrice", "coins", "cost", "unlock_price", "unlockPrice")
+    val lockBool = optBool(
+        "is_locked", "isLocked", "locked",
+        "is_paid", "isPaid",
+        "is_premium", "isPremium",
+        "early_access", "earlyAccess",
+        "requires_coin", "requiresCoin",
+        "is_vip", "vip"
+    ) == true
+    val accessDenied = (optBool("has_access", "hasAccess") == false) || (optBool("is_free", "isFree") == false)
+
+    val unlockMs = listOf("free_at", "freeAt", "unlock_at", "unlockAt", "public_at", "publicAt", "early_access_until", "earlyAccessUntil")
+        .firstNotNullOfOrNull { key ->
+            val raw = obj.optString(key, "").trim()
+            if (raw.isBlank() || raw.equals("null", true)) null
+            else dateParser(raw).takeIf { it > 0L }
+        } ?: 0L
+    val futureUnlock = unlockMs > nowMs + 60_000L
+
+    val locked = defaultLocked || lockBool || accessDenied || price > 0 || futureUnlock
+    if (!locked) return ChapterLockInfo(isLocked = false)
+
+    val reason = when {
+        price > 0 -> "$price koin"
+        futureUnlock -> "Akses awal"
+        defaultLocked -> "Bab berbayar"
+        lockBool -> "Terkunci"
+        accessDenied -> "Akses terbatas"
+        else -> "Berbayar"
+    }
+    return ChapterLockInfo(
+        isLocked = true,
+        coinPrice = price,
+        unlockAtMillis = if (futureUnlock) unlockMs else 0L,
+        reason = reason
+    )
 }

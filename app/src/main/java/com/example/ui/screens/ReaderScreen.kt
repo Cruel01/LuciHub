@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -38,8 +39,10 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
@@ -49,6 +52,7 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.Pause
@@ -107,6 +111,7 @@ import coil.imageLoader
 import coil.network.HttpException
 import coil.request.CachePolicy
 import com.example.core.NetworkImageLoader
+import com.example.data.model.ChapterAccessStatus
 import com.example.data.model.ChapterSummary
 import com.example.data.model.ProgressLinePosition
 import com.example.data.model.ReaderPreferences
@@ -119,6 +124,9 @@ import kotlinx.coroutines.launch
 import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.UnknownHostException
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import javax.net.ssl.SSLException
 
 /**
@@ -342,84 +350,185 @@ fun ReaderScreen(
                 )
             }
         } else if (readerState.pages.isEmpty()) {
-            Surface(
-                shape = RoundedCornerShape(24.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant,
+            val isPaywalled = readerState.accessStatus == ChapterAccessStatus.PAYWALLED ||
+                readerState.activeChapter?.isLocked == true
+            val coinPrice = readerState.detectedCoinPrice.takeIf { it > 0 }
+                ?: readerState.activeChapter?.coinPrice ?: 0
+            val unlockAt = readerState.detectedUnlockAtMillis.takeIf { it > 0L }
+                ?: readerState.activeChapter?.unlockAtMillis ?: 0L
+            val unlockDateText = remember(unlockAt) {
+                if (unlockAt > 0L) {
+                    SimpleDateFormat("d MMM yyyy HH:mm", Locale.forLanguageTag("id-ID")).format(Date(unlockAt))
+                } else ""
+            }
+            val prevFree = if (chapterIdx >= 0) {
+                readerState.chapters.drop(chapterIdx + 1).firstOrNull { !it.isLocked }
+            } else null
+            val nextFree = if (chapterIdx > 0) {
+                readerState.chapters.take(chapterIdx).lastOrNull { !it.isLocked }
+            } else null
+
+            Box(
                 modifier = Modifier
-                    .align(Alignment.Center)
-                    .widthIn(max = 420.dp)
-                    .padding(24.dp)
+                    .fillMaxSize()
+                    .windowInsetsPadding(WindowInsets.statusBars)
+                    .windowInsetsPadding(WindowInsets.navigationBars)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 84.dp),
+                contentAlignment = Alignment.Center
             ) {
-                Column(
-                    modifier = Modifier.padding(24.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                Surface(
+                    shape = RoundedCornerShape(24.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    border = if (isPaywalled) {
+                        BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f))
+                    } else null,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .widthIn(max = 420.dp)
+                        .testTag(if (isPaywalled) "reader_paywall_card" else "reader_empty_card")
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.BrokenImage,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(40.dp)
-                    )
-                    Text(
-                        text = "Panel gambar bab tidak dapat dimuat",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        textAlign = TextAlign.Center
-                    )
-                    Text(
-                        text = "Situs sumber mungkin memakai proteksi Cloudflare/JavaScript. Kamu bisa langsung membuka bab ini dengan Mode WebView di dalam aplikasi.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center
-                    )
                     Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
+                        modifier = Modifier.padding(24.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        if (externalLink.isNotBlank()) {
-                            Button(
-                                onClick = { useWebViewMode = true },
+                        Icon(
+                            imageVector = if (isPaywalled) Icons.Rounded.Lock else Icons.Rounded.BrokenImage,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(40.dp)
+                        )
+                        Text(
+                            text = if (isPaywalled) {
+                                "Bab berbayar / belum bisa diakses"
+                            } else {
+                                "Panel gambar bab tidak dapat dimuat"
+                            },
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            textAlign = TextAlign.Center
+                        )
+                        if (isPaywalled && (coinPrice > 0 || unlockDateText.isNotBlank())) {
+                            Surface(
                                 shape = RoundedCornerShape(50.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(48.dp)
-                                    .testTag("reader_open_webview_button")
+                                color = MaterialTheme.colorScheme.primaryContainer
                             ) {
-                                Icon(Icons.Rounded.Language, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text("Buka Mode WebView")
+                                val badgeParts = buildList {
+                                    if (coinPrice > 0) add("$coinPrice koin")
+                                    if (unlockDateText.isNotBlank()) add("Gratis $unlockDateText")
+                                }
+                                Text(
+                                    text = badgeParts.joinToString(" · "),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                )
                             }
                         }
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                        Text(
+                            text = when {
+                                isPaywalled && readerState.accessMessage.isNotBlank() ->
+                                    "${readerState.accessMessage}. Jika kamu memiliki akses di situs sumber, buka lewat Mode WebView atau Browser."
+                                isPaywalled ->
+                                    "Bab ini terkunci atau memerlukan koin/akses awal di situs sumber. Kamu tetap bisa membukanya di Mode WebView atau pindah ke bab gratis."
+                                readerState.accessMessage.isNotBlank() ->
+                                    "${readerState.accessMessage} Kamu bisa langsung mencoba Mode WebView di dalam aplikasi."
+                                else ->
+                                    "Situs sumber mungkin memakai proteksi Cloudflare/JavaScript. Kamu bisa langsung membuka bab ini dengan Mode WebView di dalam aplikasi."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center
+                        )
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
                         ) {
-                            readerState.activeChapter?.let { active ->
-                                OutlinedButton(
-                                    onClick = { onSwitchChapter(active) },
+                            if (externalLink.isNotBlank()) {
+                                Button(
+                                    onClick = { useWebViewMode = true },
                                     shape = RoundedCornerShape(50.dp),
                                     modifier = Modifier
-                                        .height(48.dp)
-                                        .testTag("reader_retry_chapter_button")
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                        .testTag("reader_open_webview_button")
                                 ) {
-                                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Coba Lagi")
+                                    Icon(Icons.Rounded.Language, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text("Buka Mode WebView")
                                 }
                             }
-                            if (externalLink.isNotBlank()) {
-                                OutlinedButton(
-                                    onClick = { runCatching { uriHandler.openUri(externalLink) } },
-                                    shape = RoundedCornerShape(50.dp),
-                                    modifier = Modifier
-                                        .height(48.dp)
-                                        .testTag("reader_open_browser_button")
+                            if (isPaywalled && (prevFree != null || nextFree != null)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Icon(Icons.Rounded.OpenInBrowser, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Browser")
+                                    if (prevFree != null) {
+                                        OutlinedButton(
+                                            onClick = { onSwitchChapter(prevFree) },
+                                            shape = RoundedCornerShape(50.dp),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .heightIn(min = 48.dp)
+                                                .testTag("reader_paywall_prev_free_button")
+                                        ) {
+                                            Text(
+                                                text = "Bab Gratis Sebelumnya",
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                    if (nextFree != null) {
+                                        OutlinedButton(
+                                            onClick = { onSwitchChapter(nextFree) },
+                                            shape = RoundedCornerShape(50.dp),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .heightIn(min = 48.dp)
+                                                .testTag("reader_paywall_next_free_button")
+                                        ) {
+                                            Text(
+                                                text = "Bab Gratis Berikutnya",
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                readerState.activeChapter?.let { active ->
+                                    OutlinedButton(
+                                        onClick = { onSwitchChapter(active) },
+                                        shape = RoundedCornerShape(50.dp),
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("reader_retry_chapter_button")
+                                    ) {
+                                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Coba Lagi")
+                                    }
+                                }
+                                if (externalLink.isNotBlank()) {
+                                    OutlinedButton(
+                                        onClick = { runCatching { uriHandler.openUri(externalLink) } },
+                                        shape = RoundedCornerShape(50.dp),
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("reader_open_browser_button")
+                                    ) {
+                                        Icon(Icons.Rounded.OpenInBrowser, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Browser")
+                                    }
                                 }
                             }
                         }
@@ -438,7 +547,9 @@ fun ReaderScreen(
                     .clipToBounds()
             ) {
                 val maxWidthPx = with(density) { maxWidth.toPx() }
-                LazyColumn(
+                    val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+                    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+                    LazyColumn(
                     state = listState,
                     modifier = Modifier
                         .fillMaxSize()
@@ -497,7 +608,10 @@ fun ReaderScreen(
                             scaleY = zoomScale
                             translationX = panX
                         },
-                    contentPadding = PaddingValues(top = 72.dp, bottom = 140.dp),
+                    contentPadding = PaddingValues(
+                        top = statusTop + 88.dp,
+                        bottom = navBottom + 168.dp
+                    ),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     if (readerState.pages.size in 1..2) {
@@ -659,8 +773,11 @@ fun ReaderScreen(
                                         val drawable = state.result.drawable
                                         val w = drawable.intrinsicWidth
                                         val h = drawable.intrinsicHeight
-                                        if (w in 1..20 && h in 1..20) {
-                                            failedPageReasons[idx] = "Server mengirim gambar kosong/placeholder (${w}×${h}px)."
+                                        val isSpacer = (w <= 0 || h <= 0) ||
+                                            (w in 1..20 || h in 1..20) ||
+                                            (w.toFloat() / h.toFloat() > 25f)
+                                        if (isSpacer) {
+                                            failedPageReasons[idx] = "Server mengirim gambar kosong/spacer (${w}×${h}px)."
                                         } else {
                                             failedPageReasons.remove(idx)
                                         }
@@ -1045,7 +1162,8 @@ fun ReaderScreen(
                         Text(
                             text = "Hal ${readerState.currentPageIndex + 1}",
                             style = MaterialTheme.typography.labelMedium,
-                            modifier = Modifier.width(50.dp)
+                            maxLines = 1,
+                            modifier = Modifier.widthIn(min = 50.dp)
                         )
                         Slider(
                             value = readerState.currentPageIndex.toFloat(),

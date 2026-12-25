@@ -12,6 +12,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -43,8 +44,12 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.Pause
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.RestartAlt
@@ -182,16 +187,25 @@ internal fun ReaderChapterPickerSheet(
                 ) {
                     items(chapters, key = { it.id }) { chapter ->
                         val isActive = chapter.id == activeChapterId
+                        val locked = chapter.isLocked
+                        val unlockShort = remember(chapter.unlockAtMillis) {
+                            if (chapter.unlockAtMillis > System.currentTimeMillis()) {
+                                SimpleDateFormat("d MMM", Locale.forLanguageTag("id-ID"))
+                                    .format(Date(chapter.unlockAtMillis))
+                            } else ""
+                        }
                         Surface(
                             shape = RoundedCornerShape(16.dp),
-                            color = if (isActive) {
-                                MaterialTheme.colorScheme.primaryContainer
-                            } else {
-                                MaterialTheme.colorScheme.surfaceVariant
+                            color = when {
+                                isActive -> MaterialTheme.colorScheme.primaryContainer
+                                locked -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f)
+                                else -> MaterialTheme.colorScheme.surfaceVariant
                             },
-                            border = if (isActive) {
-                                BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.6f))
-                            } else null,
+                            border = when {
+                                isActive -> BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.6f))
+                                locked -> BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+                                else -> null
+                            },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(min = 52.dp)
@@ -210,17 +224,19 @@ internal fun ReaderChapterPickerSheet(
                                     Text(
                                         text = chapter.title,
                                         style = MaterialTheme.typography.titleSmall,
-                                        color = if (isActive) {
-                                            MaterialTheme.colorScheme.onPrimaryContainer
-                                        } else {
-                                            MaterialTheme.colorScheme.onSurface
+                                        color = when {
+                                            isActive -> MaterialTheme.colorScheme.onPrimaryContainer
+                                            locked -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                                            else -> MaterialTheme.colorScheme.onSurface
                                         },
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     val metaParts = buildList {
                                         if (chapter.sourceName.isNotBlank()) add(chapter.sourceName)
-                                        if (chapter.pageCount > 0) add("${chapter.pageCount} hal")
+                                        if (chapter.pageCount > 0 && !locked) add("${chapter.pageCount} hal")
+                                        if (locked && unlockShort.isNotBlank()) add("Gratis $unlockShort")
+                                        else if (locked && chapter.lockReason.isNotBlank()) add(chapter.lockReason)
                                     }
                                     if (metaParts.isNotEmpty()) {
                                         Text(
@@ -230,11 +246,40 @@ internal fun ReaderChapterPickerSheet(
                                                 MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
                                             } else {
                                                 MaterialTheme.colorScheme.onSurfaceVariant
-                                            }
+                                            },
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
                                         )
                                     }
                                 }
-                                if (chapter.offlineSaved) {
+                                if (locked) {
+                                    Surface(
+                                        shape = RoundedCornerShape(50.dp),
+                                        color = MaterialTheme.colorScheme.surface,
+                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
+                                        modifier = Modifier.testTag("reader_chapter_locked_${chapter.id}")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Lock,
+                                                contentDescription = "Bab berbayar",
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(12.dp)
+                                            )
+                                            Text(
+                                                text = if (chapter.coinPrice > 0) "${chapter.coinPrice} koin" else "Berbayar",
+                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                                color = MaterialTheme.colorScheme.primary,
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
+                                }
+                                if (chapter.offlineSaved && !locked) {
                                     Icon(
                                         imageVector = Icons.Rounded.CloudDone,
                                         contentDescription = "Tersimpan offline",
@@ -298,7 +343,10 @@ internal fun ReaderSettingsSheet(
                 Text(
                     text = "Pengaturan Baca",
                     style = MaterialTheme.typography.headlineSmall,
-                    color = MaterialTheme.colorScheme.onSurface
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
                 )
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -448,20 +496,24 @@ internal fun ReaderSettingsSheet(
                         color = MaterialTheme.colorScheme.outline.copy(alpha = 0.28f)
                     )
 
-                    // Progress line 5-position picker
-                    Row(
+                    // Progress line 5-position picker stacked cleanly for narrow screens
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 16.dp, vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Text(
                             text = "Garis progres",
                             style = MaterialTheme.typography.titleSmall,
                             color = MaterialTheme.colorScheme.onSurface
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
                             ProgressLinePosition.entries.forEach { pos ->
                                 val selected = prefs.progressLinePosition == pos
                                 val tag = "reader_progress_${pos.name.lowercase()}"

@@ -17,7 +17,9 @@ import com.example.data.model.AiRecommendation
 import com.example.data.model.BookmarkEntry
 import com.example.data.model.BookmarkType
 import com.example.data.model.BulkGetSummary
+import com.example.data.model.ChapterAccessStatus
 import com.example.data.model.ChapterPage
+import com.example.data.model.ChapterPagesResult
 import com.example.data.model.ChapterSummary
 import com.example.data.model.DefaultSourcesCatalog
 import com.example.data.model.DuplicateCandidate
@@ -1415,36 +1417,71 @@ class HalamanRepository(
 
     private class StopCollectSentinel : Exception()
 
-    suspend fun loadChapterPages(manhwa: ManhwaItem, chapter: ChapterSummary): List<ChapterPage> {
+    suspend fun loadChapterPages(manhwa: ManhwaItem, chapter: ChapterSummary): List<ChapterPage> =
+        loadChapterPagesDetailed(manhwa, chapter).pages
+
+    suspend fun loadChapterPagesDetailed(manhwa: ManhwaItem, chapter: ChapterSummary): ChapterPagesResult {
         val key = "${manhwa.id}__${chapter.id}"
         val cached = offlineDao.getChapterByKey(key)
         if (cached != null && cached.pagesPayload.isNotBlank()) {
             val parts = cached.pagesPayload.split(PAGE_DELIMITER).filter { it.isNotBlank() }
-            return parts.mapIndexed { idx, value ->
+            val pages = parts.mapIndexed { idx, value ->
                 if (value.startsWith("http")) ChapterPage(idx, imageUrl = value)
                 else ChapterPage(idx, textParagraph = value)
             }
+            return ChapterPagesResult(pages = pages, status = ChapterAccessStatus.OK)
+        }
+
+        if (chapter.isLocked) {
+            return ChapterPagesResult(
+                pages = emptyList(),
+                status = ChapterAccessStatus.PAYWALLED,
+                coinPrice = chapter.coinPrice,
+                unlockAtMillis = chapter.unlockAtMillis,
+                message = chapter.lockReason.ifBlank { "Bab ini berbayar atau terkunci di situs sumber." }
+            )
         }
 
         if (chapter.externalUrl.contains("mangadex.org", ignoreCase = true)) {
             val livePages = fetcher.fetchMangaDexChapterPages(chapter.id)
-            if (livePages.isNotEmpty()) return livePages
+            return if (livePages.isNotEmpty()) {
+                ChapterPagesResult(pages = livePages, status = ChapterAccessStatus.OK)
+            } else {
+                ChapterPagesResult(
+                    pages = emptyList(),
+                    status = ChapterAccessStatus.EMPTY,
+                    message = "Panel MangaDex tidak tersedia."
+                )
+            }
         } else if (chapter.externalUrl.startsWith("http", ignoreCase = true)) {
-            val livePanels = fetcher.fetchGenericChapterPages(
+            return fetcher.fetchGenericChapterPagesDetailed(
                 chapterUrl = chapter.externalUrl,
                 seriesCoverUrl = manhwa.coverUrl
             )
-            if (livePanels.isNotEmpty()) return livePanels
         }
 
         // Do NOT generate fake novel paragraphs for manhwa titles; return empty so ReaderScreen
         // displays an honest comic-image unavailable state with a direct "Open in Browser" button.
-        return emptyList()
+        return ChapterPagesResult(
+            pages = emptyList(),
+            status = ChapterAccessStatus.EMPTY,
+            message = "Panel gambar bab tidak tersedia."
+        )
     }
 
     suspend fun downloadChapterOffline(manhwa: ManhwaItem, chapter: ChapterSummary): Result<Unit> {
+        if (chapter.isLocked) {
+            return Result.failure(IllegalStateException("Bab berbayar/terkunci tidak dapat diunduh offline."))
+        }
         return try {
-            val pages = loadChapterPages(manhwa, chapter)
+            val result = loadChapterPagesDetailed(manhwa, chapter)
+            if (result.status == ChapterAccessStatus.PAYWALLED) {
+                return Result.failure(IllegalStateException(result.message.ifBlank { "Bab berbayar/terkunci tidak dapat diunduh offline." }))
+            }
+            val pages = result.pages
+            if (pages.isEmpty()) {
+                return Result.failure(IllegalStateException(result.message.ifBlank { "Tidak ada panel gambar yang dapat diunduh." }))
+            }
             val payload = pages.mapNotNull { it.imageUrl ?: it.textParagraph }.joinToString(PAGE_DELIMITER)
             offlineDao.insertChapter(
                 OfflineChapterEntity(

@@ -46,8 +46,12 @@ import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.LibraryAddCheck
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SwapVert
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -529,7 +533,7 @@ fun DetailScreen(
 
                     // Batch selection controls bar
                     if (batchSelectMode) {
-                        val unsavedOnPage = pagedChapters.filter { !it.offlineSaved }.map { it.id }.toSet()
+                        val unsavedOnPage = pagedChapters.filter { !it.offlineSaved && !it.isLocked }.map { it.id }.toSet()
                         Surface(
                             shape = RoundedCornerShape(18.dp),
                             color = MaterialTheme.colorScheme.surfaceVariant,
@@ -560,7 +564,7 @@ fun DetailScreen(
                                 Spacer(modifier = Modifier.weight(1f))
                                 Button(
                                     onClick = {
-                                        val chosen = chapters.filter { it.id in selectedChapterIds && !it.offlineSaved }
+                                        val chosen = chapters.filter { it.id in selectedChapterIds && !it.offlineSaved && !it.isLocked }
                                         onDownloadChaptersBatch(manhwa, chosen)
                                         batchSelectMode = false
                                         selectedChapterIds = emptySet()
@@ -751,7 +755,7 @@ fun DetailScreen(
                         selected = isSelected,
                         onOpen = {
                             if (batchSelectMode) {
-                                if (!ch.offlineSaved) {
+                                if (!ch.offlineSaved && !ch.isLocked) {
                                     selectedChapterIds = if (isSelected) selectedChapterIds - ch.id else selectedChapterIds + ch.id
                                 }
                             } else {
@@ -903,6 +907,7 @@ fun DetailScreen(
                             style = MaterialTheme.typography.labelLarge
                         )
                     }
+                    Spacer(modifier = Modifier.width(12.dp))
                     Text(
                         text = if (safeResumeTitle != null) {
                             "${strings.continueReadingPrefix} · $safeResumeTitle"
@@ -911,7 +916,9 @@ fun DetailScreen(
                         },
                         style = MaterialTheme.typography.labelLarge,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.End,
+                        modifier = Modifier.weight(1f)
                     )
                 }
             }
@@ -988,10 +995,32 @@ private fun LuaComicChapterRow(
     val relTime = remember(chapter.publishedAtMillis, isEn) {
         formatRelativeTime(chapter.publishedAtMillis, if (isEn) "en" else "id")
     }
+    val unlockDateShort = remember(chapter.unlockAtMillis, isEn) {
+        if (chapter.unlockAtMillis > System.currentTimeMillis()) {
+            val locale = if (isEn) Locale.ENGLISH else Locale.forLanguageTag("id-ID")
+            SimpleDateFormat("d MMM", locale).format(Date(chapter.unlockAtMillis))
+        } else ""
+    }
+    val locked = chapter.isLocked
+    val paidBadgeText = remember(chapter.coinPrice, isEn) {
+        when {
+            chapter.coinPrice > 0 && isEn -> "${chapter.coinPrice} coins"
+            chapter.coinPrice > 0 -> "${chapter.coinPrice} koin"
+            isEn -> "Paid"
+            else -> "Berbayar"
+        }
+    }
 
     Surface(
         shape = RoundedCornerShape(18.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant,
+        color = if (locked) {
+            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.78f)
+        } else {
+            MaterialTheme.colorScheme.surfaceVariant
+        },
+        border = if (locked) {
+            BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+        } else null,
         modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(18.dp))
@@ -1005,12 +1034,30 @@ private fun LuaComicChapterRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            ManhwaCoverImage(
-                coverUrl = chapter.thumbnailUrl.ifBlank { fallbackCoverUrl },
-                contentDescription = mainLabel,
-                modifier = Modifier.size(width = 80.dp, height = 56.dp),
-                cornerRadius = 12
-            )
+            Box(modifier = Modifier.size(width = 80.dp, height = 56.dp)) {
+                ManhwaCoverImage(
+                    coverUrl = chapter.thumbnailUrl.ifBlank { fallbackCoverUrl },
+                    contentDescription = mainLabel,
+                    modifier = Modifier.fillMaxSize(),
+                    cornerRadius = 12
+                )
+                if (locked) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color.Black.copy(alpha = 0.42f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Lock,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+            }
 
             Column(
                 modifier = Modifier.weight(1f),
@@ -1019,7 +1066,11 @@ private fun LuaComicChapterRow(
                 Text(
                     text = mainLabel,
                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                    color = MaterialTheme.colorScheme.onSurface,
+                    color = if (locked) {
+                        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f)
+                    } else {
+                        MaterialTheme.colorScheme.onSurface
+                    },
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -1028,17 +1079,25 @@ private fun LuaComicChapterRow(
                     Text(
                         text = cleanSubtitle,
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.78f),
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (locked) 0.58f else 0.78f),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
 
+                val metaText = if (locked && unlockDateShort.isNotBlank()) {
+                    if (isEn) "$relTime · Free $unlockDateShort" else "$relTime · Gratis $unlockDateShort"
+                } else if (locked && chapter.lockReason.isNotBlank()) {
+                    "$relTime · ${chapter.lockReason}"
+                } else {
+                    relTime
+                }
                 Text(
-                    text = relTime,
+                    text = metaText,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
 
@@ -1048,11 +1107,37 @@ private fun LuaComicChapterRow(
             ) {
                 if (selectionMode) {
                     Checkbox(
-                        checked = chapter.offlineSaved || selected,
-                        enabled = !chapter.offlineSaved,
+                        checked = !locked && (chapter.offlineSaved || selected),
+                        enabled = !chapter.offlineSaved && !locked,
                         onCheckedChange = { onOpen() },
                         modifier = Modifier.testTag("batch_check_${chapter.id}")
                     )
+                } else if (locked) {
+                    Surface(
+                        shape = RoundedCornerShape(50.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.38f)),
+                        modifier = Modifier.testTag("chapter_locked_badge_${chapter.id}")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Lock,
+                                contentDescription = paidBadgeText,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = paidBadgeText,
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1
+                            )
+                        }
+                    }
                 } else {
                     IconButton(
                         onClick = onDownload,
@@ -1084,6 +1169,7 @@ private fun LuaComicChapterRow(
                             text = freeLabel,
                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                             color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                         )
                     }
