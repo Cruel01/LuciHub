@@ -41,6 +41,8 @@ import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.LibraryAdd
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.AlertDialog
@@ -91,14 +93,20 @@ import com.example.data.model.ManhwaSource
 import com.example.data.model.ManhwaStatus
 import com.example.data.model.MatchKind
 import com.example.data.model.MatchTier
+import com.example.data.model.ReloadScopeMode
 import com.example.data.model.SmartSearchCandidate
 import com.example.data.model.SmartSearchGroup
 import com.example.data.model.TitleMatchHelper
 import com.example.data.model.curatedBuiltInSources
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.ImeAction
+import com.example.ui.components.DeleteAllReadingsDialog
 import com.example.ui.components.EditorialTitleText
 import com.example.ui.components.FloatingTopBarSurface
 import com.example.ui.components.GlobeLanguageButton
 import com.example.ui.components.ManhwaCoverImage
+import com.example.ui.components.ReloadExistingDialog
 import com.example.ui.components.QuickPlusButton
 import com.example.ui.components.SourceBadgePill
 import com.example.viewmodel.HalamanUiState
@@ -132,12 +140,17 @@ fun ExplorerScreen(
     onSaveSmartCandidateAndOpen: (SmartSearchCandidate) -> Unit = onSaveSmartCandidate,
     onRemoveRecentSearch: (String) -> Unit = {},
     onClearRecentSearches: () -> Unit = {},
-    onRequestFetchConfirmation: () -> Unit = { onSyncSelected(emptySet(), "") }
+    onRequestFetchConfirmation: () -> Unit = { onSyncSelected(emptySet(), "") },
+    onRequestFetchNewWithGenre: (String) -> Unit = { g -> onSyncSelected(emptySet(), g) },
+    onReloadSavedReadings: (ReloadScopeMode, String, String) -> Unit = { _, _, _ -> onRequestFetchConfirmation() },
+    onDeleteAllReadings: () -> Unit = {}
 ) {
     val strings = LocalAppStrings.current
     var editingManhwa by remember { mutableStateOf<ManhwaItem?>(null) }
     var showAddManhwaDialog by remember { mutableStateOf(false) }
     var showFilterSheet by remember { mutableStateOf(false) }
+    var showDeleteAllDialog by remember { mutableStateOf(false) }
+    var showReloadDialog by remember { mutableStateOf(false) }
     var previewGroup by remember { mutableStateOf<SmartSearchGroup?>(null) }
     var previewInitialCandidateId by remember { mutableStateOf<String?>(null) }
     val sortedSources = remember(state.sources) { curatedBuiltInSources(state.sources) }
@@ -147,6 +160,13 @@ fun ExplorerScreen(
     // Only show source chips for sources that actually have fetched books
     val fetchedSourceNames = remember(state.library) {
         state.library.flatMap { it.sourceNames }.distinct()
+    }
+    val savedGenres = remember(state.library) {
+        state.library.flatMap { it.effectiveGenres() }
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinctBy { it.lowercase() }
+            .sorted()
     }
 
     val filteredLibrary = remember(
@@ -200,6 +220,14 @@ fun ExplorerScreen(
                     },
                     singleLine = true,
                     shape = RoundedCornerShape(50.dp),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(
+                        onSearch = {
+                            if (state.searchQuery.isNotBlank()) {
+                                onTriggerSmartSearch(state.searchQuery)
+                            }
+                        }
+                    ),
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 18.dp)
@@ -496,8 +524,135 @@ fun ExplorerScreen(
                 }
             }
 
+            if (hasLibraryItems) {
+                item {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 18.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (strings.langCode == "en") {
+                                "${filteredLibrary.size} of ${state.library.size} saved titles"
+                            } else {
+                                "${filteredLibrary.size} dari ${state.library.size} bacaan tersimpan"
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(
+                            onClick = { showDeleteAllDialog = true },
+                            enabled = !state.isSyncingSources,
+                            shape = RoundedCornerShape(50.dp),
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("explorer_delete_all_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteOutline,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (strings.langCode == "en") "Clear All" else "Hapus Semua",
+                                color = MaterialTheme.colorScheme.error,
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                    }
+                }
+            }
+
+            val hasActiveSearchQuery = state.searchQuery.isNotBlank()
+
+            // Always show a direct website search card whenever the user types a query,
+            // even if partial/unrelated items matched in the local catalog.
+            if (hasActiveSearchQuery && filteredLibrary.isNotEmpty()) {
+                item {
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 18.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Public,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (strings.langCode == "en") {
+                                        "Not what you wanted locally?"
+                                    } else {
+                                        "Belum ketemu yang dicari?"
+                                    },
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = if (strings.langCode == "en") {
+                                        "Search \"${state.searchQuery.trim()}\" across all 6 sites"
+                                    } else {
+                                        "Cari \"${state.searchQuery.trim()}\" di 6 situs scanlation"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Button(
+                                onClick = { onTriggerSmartSearch(state.searchQuery) },
+                                enabled = !state.isSearchingGlobal,
+                                shape = RoundedCornerShape(50.dp),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("smart_search_global_button")
+                            ) {
+                                if (state.isSearchingGlobal) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        color = MaterialTheme.colorScheme.onPrimary,
+                                        strokeWidth = 2.dp
+                                    )
+                                } else {
+                                    Text(
+                                        text = if (state.smartSearchHasSearched) {
+                                            if (strings.langCode == "en") "Retry" else "Cari Ulang"
+                                        } else {
+                                            if (strings.langCode == "en") "Search Sites" else "Cari Situs"
+                                        },
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             if (filteredLibrary.isEmpty()) {
-                val hasActiveSearchQuery = state.searchQuery.isNotBlank()
                 item {
                     Surface(
                         shape = RoundedCornerShape(24.dp),
@@ -532,7 +687,7 @@ fun ExplorerScreen(
                                 text = when {
                                     hasActiveSearchQuery -> "Judul \"${state.searchQuery.trim()}\" belum ada di pustaka. Cari melalui situs scanlation?"
                                     hasLibraryItems -> "Coba ubah filter sumber atau genre."
-                                    else -> "Ketuk tombol Fetch di kanan bawah untuk memilih situs dan genre yang ingin diambil."
+                                    else -> "Ketuk tombol Fetch di kanan bawah untuk mengambil katalog terbaru dari situs yang aktif."
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -585,7 +740,6 @@ fun ExplorerScreen(
                                     Text(strings.resetFilter)
                                 }
                             } else {
-                                // Keep AI Tag & Manual Add as small subtle buttons inside the empty card
                                 Row(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalAlignment = Alignment.CenterVertically
@@ -632,158 +786,21 @@ fun ExplorerScreen(
                         }
                     }
                 }
-
-                // Smart Global Search Results (grouped by title with scanlation choices)
-                if (hasActiveSearchQuery && state.smartSearchHasSearched && !state.isSearchingGlobal) {
-                    if (state.smartSearchVariants.isNotEmpty()) {
-                        item {
-                            AnimatedVisibility(
-                                visible = state.smartSearchVariants.isNotEmpty(),
-                                enter = fadeIn(),
-                                exit = fadeOut()
-                            ) {
-                                Surface(
-                                    shape = RoundedCornerShape(16.dp),
-                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 18.dp)
-                                ) {
-                                    Column(
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.AutoAwesome,
-                                                contentDescription = null,
-                                                tint = MaterialTheme.colorScheme.primary,
-                                                modifier = Modifier.size(14.dp)
-                                            )
-                                            Text(
-                                                text = "Mencari juga dengan alias / kata kunci inti:",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                        }
-                                        @OptIn(ExperimentalLayoutApi::class)
-                                        FlowRow(
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                            verticalArrangement = Arrangement.spacedBy(4.dp)
-                                        ) {
-                                            state.smartSearchVariants.forEach { variant ->
-                                                Surface(
-                                                    shape = RoundedCornerShape(50.dp),
-                                                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
-                                                ) {
-                                                    Text(
-                                                        text = variant,
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis,
-                                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if (state.smartSearchResults.isNotEmpty()) {
-                        val directGroups = state.smartSearchResults.filter { it.matchTier == MatchTier.DIRECT }
-                        val relatedGroups = state.smartSearchResults.filter { it.matchTier == MatchTier.RELATED }
-
-                        if (directGroups.isNotEmpty()) {
-                            item {
-                                SmartSearchSectionHeader(
-                                    title = "Cocok dengan Kata Kunci (${directGroups.size})",
-                                    subtitle = "Judul, alias terjemahan, atau tema yang sesuai langsung",
-                                    accent = true,
-                                    modifier = Modifier
-                                        .padding(horizontal = 20.dp, vertical = 4.dp)
-                                        .testTag("smart_section_direct")
-                                )
-                            }
-                            items(directGroups, key = { "smart_direct_${it.normalizedKey}" }) { group ->
-                                SmartSearchGroupCard(
-                                    group = group,
-                                    onOpenPreview = { selected ->
-                                        previewInitialCandidateId = selected?.candidateId
-                                        previewGroup = group
-                                    },
-                                    modifier = Modifier.padding(horizontal = 18.dp)
-                                )
-                            }
-                        }
-
-                        if (relatedGroups.isNotEmpty()) {
-                            item {
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 20.dp, vertical = 8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    if (directGroups.isNotEmpty()) {
-                                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
-                                    }
-                                    SmartSearchSectionHeader(
-                                        title = "Terkait Tema (${relatedGroups.size})",
-                                        subtitle = "Saran cerita dengan tema mirip — berbeda dari kata kunci utama",
-                                        accent = false,
-                                        modifier = Modifier.testTag("smart_section_related")
-                                    )
-                                }
-                            }
-                            items(relatedGroups, key = { "smart_related_${it.normalizedKey}" }) { group ->
-                                SmartSearchGroupCard(
-                                    group = group,
-                                    onOpenPreview = { selected ->
-                                        previewInitialCandidateId = selected?.candidateId
-                                        previewGroup = group
-                                    },
-                                    modifier = Modifier.padding(horizontal = 18.dp)
-                                )
-                            }
-                        }
-                    } else {
-                        item {
-                            Surface(
-                                shape = RoundedCornerShape(20.dp),
-                                color = MaterialTheme.colorScheme.surfaceVariant,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 18.dp)
-                            ) {
-                                Column(
-                                    modifier = Modifier.padding(16.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Text(
-                                        text = "Belum ditemukan di 6 situs scanlation",
-                                        style = MaterialTheme.typography.titleSmall
-                                    )
-                                    state.smartSearchStatuses.forEach { st ->
-                                        Text(
-                                            text = "${st.sourceName}: ${if (st.success) "0 hasil" else st.message}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = if (st.success) MaterialTheme.colorScheme.onSurfaceVariant
-                                            else MaterialTheme.colorScheme.error,
-                                            maxLines = 2
-                                        )
-                                    }
-                                }
-                            }
-                        }
+            } else {
+                if (hasActiveSearchQuery) {
+                    item {
+                        Text(
+                            text = if (strings.langCode == "en") {
+                                "In Local Library (${filteredLibrary.size})"
+                            } else {
+                                "Di Pustaka Lokal (${filteredLibrary.size})"
+                            },
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp)
+                        )
                     }
                 }
-            } else {
                 items(filteredLibrary, key = { it.id }) { item ->
                     ExplorerManhwaRow(
                         item = item,
@@ -794,6 +811,180 @@ fun ExplorerScreen(
                         onDelete = { onDeleteManhwa(item.id) },
                         modifier = Modifier.padding(horizontal = 18.dp)
                     )
+                }
+            }
+
+            // Smart Global Search Results (ALWAYS shown when user runs site search, even if local matches exist)
+            if (hasActiveSearchQuery && state.isSearchingGlobal) {
+                item {
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 18.dp)
+                            .testTag("smart_search_loading_card")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(18.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(22.dp),
+                                strokeWidth = 2.5.dp,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = "Mencari \"${state.searchQuery.trim()}\" di 6 situs scanlation...",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
+            } else if (hasActiveSearchQuery && state.smartSearchHasSearched) {
+                if (state.smartSearchVariants.isNotEmpty()) {
+                    item {
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 18.dp)
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.AutoAwesome,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = "Mencari juga dengan alias / kata kunci inti:",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                @OptIn(ExperimentalLayoutApi::class)
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    state.smartSearchVariants.forEach { variant ->
+                                        Surface(
+                                            shape = RoundedCornerShape(50.dp),
+                                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+                                        ) {
+                                            Text(
+                                                text = variant,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (state.smartSearchResults.isNotEmpty()) {
+                    val directGroups = state.smartSearchResults.filter { it.matchTier == MatchTier.DIRECT }
+                    val relatedGroups = state.smartSearchResults.filter { it.matchTier == MatchTier.RELATED }
+
+                    if (directGroups.isNotEmpty()) {
+                        item {
+                            SmartSearchSectionHeader(
+                                title = "Cocok dengan Kata Kunci (${directGroups.size})",
+                                subtitle = "Judul, alias terjemahan, atau tema yang sesuai langsung",
+                                accent = true,
+                                modifier = Modifier
+                                    .padding(horizontal = 20.dp, vertical = 4.dp)
+                                    .testTag("smart_section_direct")
+                            )
+                        }
+                        items(directGroups, key = { "smart_direct_${it.normalizedKey}" }) { group ->
+                            SmartSearchGroupCard(
+                                group = group,
+                                onOpenPreview = { selected ->
+                                    previewInitialCandidateId = selected?.candidateId
+                                    previewGroup = group
+                                },
+                                modifier = Modifier.padding(horizontal = 18.dp)
+                            )
+                        }
+                    }
+
+                    if (relatedGroups.isNotEmpty()) {
+                        item {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 20.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                if (directGroups.isNotEmpty()) {
+                                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
+                                }
+                                SmartSearchSectionHeader(
+                                    title = "Terkait Tema (${relatedGroups.size})",
+                                    subtitle = "Saran cerita dengan tema mirip — berbeda dari kata kunci utama",
+                                    accent = false,
+                                    modifier = Modifier.testTag("smart_section_related")
+                                )
+                            }
+                        }
+                        items(relatedGroups, key = { "smart_related_${it.normalizedKey}" }) { group ->
+                            SmartSearchGroupCard(
+                                group = group,
+                                onOpenPreview = { selected ->
+                                    previewInitialCandidateId = selected?.candidateId
+                                    previewGroup = group
+                                },
+                                modifier = Modifier.padding(horizontal = 18.dp)
+                            )
+                        }
+                    }
+                } else {
+                    item {
+                        Surface(
+                            shape = RoundedCornerShape(20.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 18.dp)
+                                .testTag("smart_search_empty_status_card")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "Belum ditemukan di 6 situs scanlation",
+                                    style = MaterialTheme.typography.titleSmall
+                                )
+                                state.smartSearchStatuses.forEach { st ->
+                                    Text(
+                                        text = "${st.sourceName}: ${if (st.success) "0 hasil" else st.message}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (st.success) MaterialTheme.colorScheme.onSurfaceVariant
+                                        else MaterialTheme.colorScheme.error,
+                                        maxLines = 2
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -823,7 +1014,7 @@ fun ExplorerScreen(
                             .testTag("explorer_top_sources_button")
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.Dns,
+                            imageVector = Icons.Rounded.LibraryAdd,
                             contentDescription = strings.sitesApiButton,
                             tint = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(22.dp)
@@ -837,9 +1028,9 @@ fun ExplorerScreen(
             }
         }
 
-        // Floating Fetch pill opens direct Ya/Tidak confirmation popup
+        // Floating Reload pill opens scope confirmation popup (All / By Site / By Genre)
         FloatingActionButton(
-            onClick = { if (!state.isSyncingSources) onRequestFetchConfirmation() },
+            onClick = { if (!state.isSyncingSources) showReloadDialog = true },
             containerColor = MaterialTheme.colorScheme.primary,
             contentColor = MaterialTheme.colorScheme.onPrimary,
             shape = RoundedCornerShape(50.dp),
@@ -860,15 +1051,29 @@ fun ExplorerScreen(
                         strokeWidth = 2.dp
                     )
                 } else {
-                    Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(20.dp))
+                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(20.dp))
                 }
                 Text(
-                    text = if (state.isSyncingSources) strings.syncingLabel else strings.fetchButton,
+                    text = if (state.isSyncingSources) strings.syncingLabel else strings.reloadButton,
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.onPrimary
                 )
             }
         }
+    }
+
+    if (showReloadDialog) {
+        ReloadExistingDialog(
+            totalSavedCount = state.library.size,
+            availableSources = fetchedSourceNames,
+            availableGenres = savedGenres,
+            isEn = strings.langCode == "en",
+            onConfirm = { mode, src, genre ->
+                showReloadDialog = false
+                onReloadSavedReadings(mode, src, genre)
+            },
+            onDismiss = { showReloadDialog = false }
+        )
     }
 
     if (showFilterSheet) {
@@ -887,9 +1092,26 @@ fun ExplorerScreen(
     if (showSourcesSheet) {
         ManageSourcesSheet(
             sources = sortedSources,
+            isSyncing = state.isSyncingSources,
             onDismiss = onDismissSourcesSheet,
             onToggleEnabled = onToggleSourceEnabled,
-            onRestoreDefaults = onRestoreDefaultSources
+            onRestoreDefaults = onRestoreDefaultSources,
+            onFetchNewReadings = { genre ->
+                onDismissSourcesSheet()
+                onRequestFetchNewWithGenre(genre)
+            }
+        )
+    }
+
+    if (showDeleteAllDialog) {
+        DeleteAllReadingsDialog(
+            totalCount = state.library.size,
+            isEn = strings.langCode == "en",
+            onConfirm = {
+                showDeleteAllDialog = false
+                onDeleteAllReadings()
+            },
+            onDismiss = { showDeleteAllDialog = false }
         )
     }
 
@@ -1567,16 +1789,21 @@ private fun SmartSearchPreviewSheet(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun ManageSourcesSheet(
     sources: List<ManhwaSource>,
+    isSyncing: Boolean,
     onDismiss: () -> Unit,
     onToggleEnabled: (ManhwaSource, Boolean) -> Unit,
-    onRestoreDefaults: () -> Unit
+    onRestoreDefaults: () -> Unit,
+    onFetchNewReadings: (targetGenre: String) -> Unit
 ) {
+    var selectedGenre by remember { mutableStateOf("") }
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
         onDismissRequest = onDismiss,
+        sheetState = sheetState,
         containerColor = MaterialTheme.colorScheme.surface,
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
     ) {
@@ -1589,9 +1816,65 @@ private fun ManageSourcesSheet(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text(
-                text = "Situs & API",
+                text = "Tambah Bacaan & Situs",
                 style = MaterialTheme.typography.headlineSmall
             )
+
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "Ambil Bacaan Baru (Maks. 50 judul)",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                    )
+                    Text(
+                        text = "Judul dengan bab sampel kosong akan dilewati otomatis supaya semua bacaan yang masuk bisa dibuka.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        FilterChip(
+                            selected = selectedGenre.isBlank(),
+                            onClick = { selectedGenre = "" },
+                            shape = RoundedCornerShape(50.dp),
+                            label = { Text("Semua Genre", style = MaterialTheme.typography.labelSmall) }
+                        )
+                        CanonicalGenres.FEATURED_HOME.forEach { g ->
+                            FilterChip(
+                                selected = selectedGenre == g,
+                                onClick = { selectedGenre = g },
+                                shape = RoundedCornerShape(50.dp),
+                                label = { Text(g, style = MaterialTheme.typography.labelSmall) }
+                            )
+                        }
+                    }
+                    Button(
+                        onClick = { onFetchNewReadings(selectedGenre) },
+                        enabled = !isSyncing,
+                        shape = RoundedCornerShape(50.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("sources_fetch_new_button")
+                    ) {
+                        Icon(Icons.Rounded.LibraryAdd, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            if (selectedGenre.isBlank()) "Ambil Bacaan Baru" else "Ambil $selectedGenre Baru"
+                        )
+                    }
+                }
+            }
 
             OutlinedButton(
                 onClick = onRestoreDefaults,

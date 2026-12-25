@@ -21,8 +21,10 @@ import com.example.data.model.ManhwaItem
 import com.example.data.model.ManhwaSource
 import com.example.data.model.ManhwaStatus
 import com.example.data.model.PendingFetchRequest
+import com.example.data.model.ProgressLinePosition
 import com.example.data.model.ReaderPreferences
 import com.example.data.model.ReaderSurfaceMode
+import com.example.data.model.ReloadScopeMode
 import com.example.data.model.ReadingProgress
 import com.example.data.model.ReadingSession
 import com.example.data.model.ReadingShelfStatus
@@ -394,8 +396,16 @@ class HalamanViewModel(
     fun clearAiError() { _aiError.value = null }
     fun clearSyncReport() { _syncReport.value = null }
     fun clearDataError() { _dataError.value = null }
-    fun dismissBulkGetPopup() { _bulkGetSummary.value = null }
-    fun openDuplicateReview() { _showDuplicateReview.value = true }
+    fun dismissBulkGetPopup(openDuplicatesIfPending: Boolean = true) {
+        _bulkGetSummary.value = null
+        if (openDuplicatesIfPending && _pendingDuplicates.value.isNotEmpty()) {
+            _showDuplicateReview.value = true
+        }
+    }
+    fun openDuplicateReview() {
+        _bulkGetSummary.value = null
+        _showDuplicateReview.value = true
+    }
     fun dismissDuplicateReview() { _showDuplicateReview.value = false }
 
     // --- Preferences ---
@@ -419,6 +429,18 @@ class HalamanViewModel(
     }
     fun setHideControlsOnScroll(enabled: Boolean) {
         viewModelScope.launch { prefsRepository.setHideControlsOnScroll(enabled) }
+    }
+    fun setContinuousReading(enabled: Boolean) {
+        viewModelScope.launch { prefsRepository.setContinuousReading(enabled) }
+    }
+    fun setAutoScrollSpeed(pxPerSec: Int) {
+        viewModelScope.launch { prefsRepository.setAutoScrollSpeed(pxPerSec) }
+    }
+    fun setProgressLinePosition(position: ProgressLinePosition) {
+        viewModelScope.launch { prefsRepository.setProgressLinePosition(position) }
+    }
+    fun resetReaderSettings() {
+        viewModelScope.launch { prefsRepository.resetReaderSettings() }
     }
     fun toggleAppLanguage() {
         val current = uiState.value.preferences.appLanguage
@@ -570,6 +592,28 @@ class HalamanViewModel(
         }
     }
 
+    fun deleteAllReadings() {
+        if (_isSyncing.value) return
+        viewModelScope.launch {
+            repository.clearAllReadings()
+                .onSuccess {
+                    preloadedChapterPages.clear()
+                    _pendingDuplicates.value = emptyList()
+                    _showDuplicateReview.value = false
+                    _pendingFetch.value = null
+                    _smartSearchHasSearched.value = false
+                    _smartSearchResults.value = emptyList()
+                    _smartSearchStatuses.value = emptyList()
+                    _smartSearchVariants.value = emptyList()
+                    prefsRepository.clearFetchPageCursors()
+                    _messages.tryEmit("Semua bacaan dihapus. Siap re-fetch dari halaman 1.")
+                }
+                .onFailure {
+                    _messages.tryEmit(it.localizedMessage ?: "Gagal menghapus semua bacaan.")
+                }
+        }
+    }
+
     fun toggleFavorite(item: ManhwaItem) {
         viewModelScope.launch {
             repository.toggleFavorite(item)
@@ -640,7 +684,7 @@ class HalamanViewModel(
         _pendingFetch.value = PendingFetchRequest(
             sourcesSummary = summaryName,
             sourceCount = targets.size.coerceAtLeast(1),
-            estimatedMaxItems = targets.size.coerceAtLeast(1) * DEFAULT_WAVE_CAPACITY,
+            estimatedMaxItems = DEFAULT_WAVE_CAPACITY,
             wavePageLabel = wavePageLabel,
             targetGenre = targetGenre,
             selectedSourceIds = selectedSourceIds
@@ -684,21 +728,25 @@ class HalamanViewModel(
                     selectedSourceIds = selectedSourceIds,
                     targetGenre = targetGenre,
                     maxItemsPerSource = DEFAULT_WAVE_CAPACITY,
-                    pageBySourceId = pageBySourceId
+                    pageBySourceId = pageBySourceId,
+                    validateReadableChapters = true
                 )
                 if (summary.nextPageCursors.isNotEmpty()) {
                     prefsRepository.updateFetchPageCursors(summary.nextPageCursors)
                 }
                 _pendingDuplicates.value = duplicates
+                _bulkGetSummary.value = summary
                 _syncReport.value = null
                 val msg = if (summary.succeededSources == 0) {
                     val reason = summary.sourceStatuses.firstOrNull()?.message
-                        ?: "cek koneksi atau aktifkan sumber di Situs & API"
+                        ?: "cek koneksi atau aktifkan sumber di Tambah Bacaan & Situs"
                     "Fetch gagal: $reason"
                 } else {
                     val parts = mutableListOf<String>()
                     parts += "+${summary.newlyAddedCount} judul baru"
                     if (summary.updatedCount > 0) parts += "${summary.updatedCount} diperbarui"
+                    if (summary.rejectedJunkCount > 0) parts += "${summary.rejectedJunkCount} sampah ditolak"
+                    if (summary.skippedEmptyCount > 0) parts += "${summary.skippedEmptyCount} kosong dilewati"
                     if (duplicates.isNotEmpty()) parts += "${duplicates.size} duplikat siap ditinjau"
                     val endSuffix = if (summary.reachedEndSources.isNotEmpty()) {
                         " · Akhir katalog ${summary.reachedEndSources.joinToString(", ")} (berikutnya mulai hal. 1)"
@@ -711,6 +759,50 @@ class HalamanViewModel(
                 throw e
             } catch (e: Exception) {
                 _messages.tryEmit("Fetch gagal: ${e.localizedMessage ?: "error jaringan"}")
+            } finally {
+                _isSyncing.value = false
+            }
+        }
+    }
+
+    /**
+     * Reloads chapter metadata only for already-saved titles matching the chosen scope
+     * (ALL, SOURCE, or GENRE). Never pulls random new titles into the catalog.
+     */
+    fun reloadSavedReadings(
+        scopeMode: ReloadScopeMode,
+        selectedSource: String = "",
+        selectedGenre: String = ""
+    ) {
+        if (_isSyncing.value) return
+        val targets = uiState.value.library.filter { item ->
+            when (scopeMode) {
+                ReloadScopeMode.ALL -> true
+                ReloadScopeMode.SOURCE -> selectedSource.isNotBlank() &&
+                    item.sourceNames.any { it.equals(selectedSource, ignoreCase = true) }
+                ReloadScopeMode.GENRE -> selectedGenre.isNotBlank() && (
+                    item.effectiveGenres().any { it.equals(selectedGenre, ignoreCase = true) } ||
+                        item.rawTags.any { it.equals(selectedGenre, ignoreCase = true) }
+                    )
+            }
+        }
+        if (targets.isEmpty()) {
+            _messages.tryEmit("Belum ada bacaan tersimpan yang cocok untuk di-reload.")
+            return
+        }
+        viewModelScope.launch {
+            _isSyncing.value = true
+            try {
+                val (updated, failed) = repository.reloadExistingReadings(
+                    items = targets,
+                    preferredLang = uiState.value.preferences.appLanguage
+                )
+                val suffix = if (failed > 0) " · $failed gagal/kosong" else ""
+                _messages.tryEmit("Reload selesai: $updated diperbarui$suffix")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _messages.tryEmit("Reload gagal: ${e.localizedMessage ?: "error jaringan"}")
             } finally {
                 _isSyncing.value = false
             }

@@ -10,6 +10,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -42,6 +44,7 @@ import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.Home
@@ -107,6 +110,7 @@ import com.example.data.model.DuplicateGroup
 import com.example.data.model.PendingFetchRequest
 import com.example.data.model.ReaderPreferences
 import com.example.data.model.ReaderSurfaceMode
+import com.example.data.model.ReloadScopeMode
 import com.example.data.model.ThemeScheduleMode
 import com.example.data.model.sourceBadgeCode
 import com.example.data.network.AppUpdateInfo
@@ -260,6 +264,10 @@ fun ManhwaCoverImage(
     modifier: Modifier = Modifier,
     cornerRadius: Int = 18
 ) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    androidx.compose.runtime.LaunchedEffect(context) {
+        com.example.core.NetworkImageLoader.ensureInstalled(context)
+    }
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(cornerRadius.dp))
@@ -267,11 +275,30 @@ fun ManhwaCoverImage(
         contentAlignment = Alignment.Center
     ) {
         if (coverUrl.isNotBlank()) {
-            AsyncImage(
-                model = coverUrl,
+            val request = remember(coverUrl) {
+                com.example.core.NetworkImageLoader.buildImageRequest(context, coverUrl)
+            }
+            coil.compose.SubcomposeAsyncImage(
+                model = request,
                 contentDescription = contentDescription,
                 contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize()
+                modifier = Modifier.fillMaxSize(),
+                loading = {
+                    Icon(
+                        imageVector = Icons.Rounded.AutoStories,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.45f),
+                        modifier = Modifier.size(28.dp)
+                    )
+                },
+                error = {
+                    Icon(
+                        imageVector = Icons.Rounded.AutoStories,
+                        contentDescription = contentDescription,
+                        tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.7f),
+                        modifier = Modifier.size(30.dp)
+                    )
+                }
             )
         } else {
             Icon(
@@ -482,7 +509,7 @@ fun FetchConfirmationDialog(
                     )
                 }
                 Text(
-                    text = "Katalog diambil per gelombang otomatis agar aman dari batas API dan otomatis lanjut ke halaman berikutnya pada fetch selanjutnya. Apakah Anda yakin?",
+                    text = "Maksimal 50 judul per gelombang agar stabil. Judul yang bab sampelnya kosong atau tidak bisa diakses akan dilewati otomatis.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -552,8 +579,29 @@ fun BulkGetResultDialog(
                     text = "$genrePrefix${summary.succeededSources}/${summary.totalSources} sumber berhasil · ${summary.savedUniqueCount} judul tersimpan" +
                         if (summary.duplicateGroupCount > 0) " · ${summary.duplicateGroupCount} duplikat terdeteksi." else ".",
                     style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurface
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.testTag("bulk_result_summary_text")
                 )
+                if (summary.rejectedJunkCount > 0 || summary.skippedEmptyCount > 0) {
+                    val qualityNotes = buildList {
+                        if (summary.rejectedJunkCount > 0) add("${summary.rejectedJunkCount} sampah/tanpa cover ditolak")
+                        if (summary.skippedEmptyCount > 0) add("${summary.skippedEmptyCount} bab kosong dilewati")
+                    }.joinToString(" · ")
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("bulk_result_quality_banner")
+                    ) {
+                        Text(
+                            text = qualityNotes,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                        )
+                    }
+                }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
                 summary.sourceStatuses.forEach { st ->
                     Surface(
@@ -605,6 +653,13 @@ fun BulkGetResultDialog(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
+                            if (st.rejectedJunkCount > 0) {
+                                Text(
+                                    text = "${st.rejectedJunkCount} item tidak valid/chapter/tanpa cover disaring.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                             if (!st.success && (st.endpointUrl.isNotBlank() || st.errorDetail.isNotBlank())) {
                                 Surface(
                                     shape = RoundedCornerShape(12.dp),
@@ -645,10 +700,7 @@ fun BulkGetResultDialog(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         OutlinedButton(
-                            onClick = {
-                                onDismiss()
-                                onOpenSources()
-                            },
+                            onClick = onOpenSources,
                             shape = RoundedCornerShape(50.dp),
                             modifier = Modifier
                                 .weight(1f)
@@ -658,10 +710,7 @@ fun BulkGetResultDialog(
                             Text(strings.sitesApiButton, maxLines = 1)
                         }
                         OutlinedButton(
-                            onClick = {
-                                onDismiss()
-                                onRetry()
-                            },
+                            onClick = onRetry,
                             shape = RoundedCornerShape(50.dp),
                             modifier = Modifier
                                 .weight(1f)
@@ -677,10 +726,7 @@ fun BulkGetResultDialog(
         confirmButton = {
             if (summary.duplicateGroupCount > 0) {
                 Button(
-                    onClick = {
-                        onDismiss()
-                        onReviewDuplicates()
-                    },
+                    onClick = onReviewDuplicates,
                     shape = RoundedCornerShape(50.dp),
                     modifier = Modifier.testTag("popup_review_duplicates_button")
                 ) {
@@ -700,7 +746,8 @@ fun BulkGetResultDialog(
             if (summary.duplicateGroupCount > 0) {
                 TextButton(
                     onClick = onDismiss,
-                    shape = RoundedCornerShape(50.dp)
+                    shape = RoundedCornerShape(50.dp),
+                    modifier = Modifier.testTag("popup_close_duplicates_pending_button")
                 ) {
                     Text(strings.close)
                 }
@@ -1357,6 +1404,234 @@ fun SettingsBottomSheet(
             Spacer(modifier = Modifier.height(12.dp))
         }
     }
+}
+
+@Composable
+fun DeleteAllReadingsDialog(
+    totalCount: Int,
+    isEn: Boolean = false,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            Icon(
+                imageVector = Icons.Rounded.DeleteOutline,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.error,
+                modifier = Modifier.size(28.dp)
+            )
+        },
+        title = {
+            Text(
+                text = if (isEn) "Delete all $totalCount titles?" else "Hapus semua $totalCount bacaan?",
+                style = MaterialTheme.typography.titleLarge
+            )
+        },
+        text = {
+            Text(
+                text = if (isEn) {
+                    "Your catalog, bookmarks, reading progress, and offline chapters will be cleared. Fetch page cursors will also reset to page 1 so you can re-fetch cleanly."
+                } else {
+                    "Katalog bacaan, bookmark, progres baca, dan unduhan offline akan dihapus. Posisi halaman fetch juga di-reset ke halaman 1 supaya kamu bisa re-fetch bersih dari awal."
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        },
+        confirmButton = {
+            Button(
+                onClick = onConfirm,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.error,
+                    contentColor = MaterialTheme.colorScheme.onError
+                ),
+                shape = RoundedCornerShape(50.dp),
+                modifier = Modifier
+                    .height(48.dp)
+                    .testTag("delete_all_confirm_button")
+            ) {
+                Text(if (isEn) "Delete All" else "Hapus Semua")
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                shape = RoundedCornerShape(50.dp),
+                modifier = Modifier
+                    .height(48.dp)
+                    .testTag("delete_all_cancel_button")
+            ) {
+                Text(if (isEn) "Cancel" else "Batal")
+            }
+        }
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun ReloadExistingDialog(
+    totalSavedCount: Int,
+    availableSources: List<String>,
+    availableGenres: List<String>,
+    isEn: Boolean = false,
+    onConfirm: (scopeMode: ReloadScopeMode, selectedSource: String, selectedGenre: String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var mode by remember { mutableStateOf(ReloadScopeMode.ALL) }
+    var selectedSource by remember(availableSources) { mutableStateOf(availableSources.firstOrNull().orEmpty()) }
+    var selectedGenre by remember(availableGenres) { mutableStateOf(availableGenres.firstOrNull().orEmpty()) }
+
+    val canConfirm = when (mode) {
+        ReloadScopeMode.ALL -> totalSavedCount > 0
+        ReloadScopeMode.SOURCE -> selectedSource.isNotBlank()
+        ReloadScopeMode.GENRE -> selectedGenre.isNotBlank()
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(28.dp),
+        icon = {
+            Icon(
+                imageVector = Icons.Rounded.Refresh,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(28.dp)
+            )
+        },
+        title = {
+            Text(
+                text = if (isEn) "Reload Saved Readings" else "Reload Bacaan Tersimpan",
+                style = MaterialTheme.typography.titleLarge
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = if (isEn) {
+                        "Choose whether to refresh all $totalSavedCount saved titles or filter by site or genre. New titles are only fetched from Add Readings & Sites."
+                    } else {
+                        "Pilih untuk memperbarui semua $totalSavedCount bacaan tersimpan atau filter berdasarkan situs/genre. Untuk menambah bacaan baru, gunakan menu Tambah Bacaan & Situs."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    FilterChip(
+                        selected = mode == ReloadScopeMode.ALL,
+                        onClick = { mode = ReloadScopeMode.ALL },
+                        shape = RoundedCornerShape(50.dp),
+                        label = { Text(if (isEn) "All ($totalSavedCount)" else "Semua ($totalSavedCount)") },
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("reload_scope_all")
+                    )
+                    FilterChip(
+                        selected = mode == ReloadScopeMode.SOURCE,
+                        onClick = { mode = ReloadScopeMode.SOURCE },
+                        enabled = availableSources.isNotEmpty(),
+                        shape = RoundedCornerShape(50.dp),
+                        label = { Text(if (isEn) "By Site" else "Per Situs") },
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("reload_scope_source")
+                    )
+                    FilterChip(
+                        selected = mode == ReloadScopeMode.GENRE,
+                        onClick = { mode = ReloadScopeMode.GENRE },
+                        enabled = availableGenres.isNotEmpty(),
+                        shape = RoundedCornerShape(50.dp),
+                        label = { Text(if (isEn) "By Genre" else "Per Genre") },
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("reload_scope_genre")
+                    )
+                }
+
+                if (mode == ReloadScopeMode.SOURCE) {
+                    if (availableSources.isEmpty()) {
+                        Text(
+                            text = if (isEn) "No saved sites found yet." else "Belum ada situs tersimpan.",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            availableSources.forEach { src ->
+                                FilterChip(
+                                    selected = selectedSource == src,
+                                    onClick = { selectedSource = src },
+                                    shape = RoundedCornerShape(50.dp),
+                                    label = { Text(src, style = MaterialTheme.typography.labelSmall) },
+                                    modifier = Modifier.heightIn(min = 48.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (mode == ReloadScopeMode.GENRE) {
+                    if (availableGenres.isEmpty()) {
+                        Text(
+                            text = if (isEn) "No saved genres found yet." else "Belum ada genre tersimpan.",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            availableGenres.forEach { g ->
+                                FilterChip(
+                                    selected = selectedGenre == g,
+                                    onClick = { selectedGenre = g },
+                                    shape = RoundedCornerShape(50.dp),
+                                    label = { Text(g, style = MaterialTheme.typography.labelSmall) },
+                                    modifier = Modifier.heightIn(min = 48.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirm(mode, selectedSource, selectedGenre) },
+                enabled = canConfirm,
+                shape = RoundedCornerShape(50.dp),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("reload_confirm_button")
+            ) {
+                Text(if (isEn) "Start Reload" else "Mulai Reload")
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                shape = RoundedCornerShape(50.dp),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("reload_cancel_button")
+            ) {
+                Text(if (isEn) "Cancel" else "Batal")
+            }
+        }
+    )
 }
 
 fun formatDurationIndonesian(totalSeconds: Long): String {

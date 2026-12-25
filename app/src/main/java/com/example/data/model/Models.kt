@@ -86,6 +86,25 @@ enum class ReaderSurfaceMode(val label: String) {
     }
 }
 
+enum class ProgressLinePosition(val labelId: String, val labelEn: String) {
+    TOP("Atas", "Top"),
+    BOTTOM("Bawah", "Bottom"),
+    LEFT("Kiri", "Left"),
+    RIGHT("Kanan", "Right"),
+    HIDDEN("Sembunyi", "Off");
+
+    companion object {
+        fun fromRaw(raw: String?): ProgressLinePosition =
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: BOTTOM
+    }
+}
+
+enum class ReloadScopeMode {
+    ALL,
+    SOURCE,
+    GENRE
+}
+
 // --- Canonical Genre List ---
 object CanonicalGenres {
     val ALL = listOf(
@@ -324,7 +343,10 @@ data class ReaderPreferences(
     val chapterPageSize: Int = 20,
     val githubReleasesRepo: String = "",
     val recentSearches: List<String> = emptyList(),
-    val fetchPageCursors: Map<String, Int> = emptyMap()
+    val fetchPageCursors: Map<String, Int> = emptyMap(),
+    val continuousReading: Boolean = false,
+    val autoScrollSpeedPxPerSec: Int = 180,
+    val progressLinePosition: ProgressLinePosition = ProgressLinePosition.BOTTOM
 )
 
 data class BatchDownloadState(
@@ -455,7 +477,7 @@ object DefaultSourcesCatalog {
     val ALL = listOf(
         DefaultSourceSeed("src_luacomic", "Luacomic", "https://luacomic.org", AdapterType.HEAN_CMS, defaultEnabled = true),
         DefaultSourceSeed("src_valirscan", "Valirscan", "https://valirscans.org", AdapterType.HEAN_CMS, defaultEnabled = false),
-        DefaultSourceSeed("src_asurascan", "Asurascan", "https://asuracomic.net", AdapterType.ASURA_NEXT, defaultEnabled = false),
+        DefaultSourceSeed("src_asurascan", "Asurascan", "https://asurascans.com", AdapterType.ASURA_NEXT, defaultEnabled = false),
         DefaultSourceSeed("src_nyxscan", "Nyxscan", "https://nyxscans.com", AdapterType.IKEN_CMS, defaultEnabled = false),
         DefaultSourceSeed("src_vortexscan", "Vortexscan", "https://vortexscans.org", AdapterType.IKEN_CMS, defaultEnabled = false),
         DefaultSourceSeed("src_mangadex", "MangaDex API", "https://api.mangadex.org", AdapterType.MANGADEX, defaultEnabled = false)
@@ -517,7 +539,8 @@ data class SourceStatusSummary(
     val message: String,
     val httpCode: Int = 0,
     val endpointUrl: String = "",
-    val errorDetail: String = ""
+    val errorDetail: String = "",
+    val rejectedJunkCount: Int = 0
 )
 
 data class BulkGetSummary(
@@ -529,6 +552,8 @@ data class BulkGetSummary(
     val targetGenre: String = "",
     val newlyAddedCount: Int = savedUniqueCount,
     val updatedCount: Int = 0,
+    val skippedEmptyCount: Int = 0,
+    val rejectedJunkCount: Int = 0,
     val reachedEndSources: List<String> = emptyList(),
     val nextPageCursors: Map<String, Int> = emptyMap()
 )

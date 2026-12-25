@@ -108,12 +108,14 @@ class MultiSourceFetcherIntegrationTest {
     }
 
     @Test
-    fun `HeanCMS preserves Cloudflare 403 status instead of masking with later 404`() = runTest {
+    fun `HeanCMS preserves Cloudflare 403 status instead of falling back to HTML`() = runTest {
+        val requestedUrls = mutableListOf<String>()
         val fetcher = buildMockFetcher { url ->
-            if (url.startsWith("https://luacomic.org/api/posts")) {
+            synchronized(requestedUrls) { requestedUrls.add(url) }
+            if (url.startsWith("https://api.luacomic.org/query")) {
                 MockHttpReply.Ok("<html><title>Just a moment...</title>cf-chl-bypass</html>", code = 403, contentType = "text/html")
             } else {
-                MockHttpReply.Ok("Not found", code = 404, contentType = "text/html")
+                MockHttpReply.Ok("<html><a href='/series/fake'><img src='https://cdn.test/a.jpg'/>Fake</a></html>", code = 200, contentType = "text/html")
             }
         }
         val src = ManhwaSource(
@@ -127,10 +129,11 @@ class MultiSourceFetcherIntegrationTest {
         assertFalse(res.success)
         assertEquals(403, res.httpCode)
         assertTrue("Expected Cloudflare message, got: ${res.statusMessage}", res.statusMessage.contains("Cloudflare", true))
+        assertTrue("HeanCMS must not scrape generic HTML after CF 403", requestedUrls.none { it.endsWith("/series") || it == "https://luacomic.org" })
     }
 
     @Test
-    fun `HeanCMS falls back to api subdomain when main api posts returns 404`() = runTest {
+    fun `HeanCMS falls back from api subdomain query to main api query when subdomain returns 404`() = runTest {
         val payload = """
             {
               "data": [
@@ -139,6 +142,7 @@ class MultiSourceFetcherIntegrationTest {
                   "title": "Reaper of the Drifting Moon",
                   "series_type": "Manhwa",
                   "status": "Ongoing",
+                  "thumbnail": "uploads/series/reaper.jpg",
                   "series_slug": "reaper-moon",
                   "tags": [{"name": "Murim"}, {"name": "Action"}],
                   "total_chapters": 90
@@ -147,7 +151,7 @@ class MultiSourceFetcherIntegrationTest {
             }
         """.trimIndent()
         val fetcher = buildMockFetcher { url ->
-            if (url.startsWith("https://api.luacomic.org/api/posts")) {
+            if (url.startsWith("https://luacomic.org/api/query")) {
                 MockHttpReply.Ok(payload)
             } else {
                 MockHttpReply.Ok("404", code = 404, contentType = "text/html")
@@ -164,6 +168,7 @@ class MultiSourceFetcherIntegrationTest {
         assertTrue("Expected fallback success, got: ${res.statusMessage}", res.success)
         assertEquals(1, res.items.size)
         assertEquals("Reaper of the Drifting Moon", res.items.first().title)
+        assertEquals("https://media.luacomic.org/uploads/series/reaper.jpg", res.items.first().coverUrl)
     }
 
     @Test
@@ -222,6 +227,7 @@ class MultiSourceFetcherIntegrationTest {
                           "title": "Say Ah, The Golden Spoon Is Entering",
                           "series_type": "Comic",
                           "status": "Ongoing",
+                          "thumbnail": "https://cdn.valir.test/golden-spoon.jpg",
                           "series_slug": "say-ah-golden-spoon",
                           "tags": [{"name": "Fantasy"}],
                           "total_chapters": 50
@@ -299,6 +305,7 @@ class MultiSourceFetcherIntegrationTest {
                   "id": 1,
                   "title": "Sweet Office Romance",
                   "series_type": "Comic",
+                  "thumbnail": "https://media.luacomic.org/uploads/sweet.jpg",
                   "tags": [{"name": "Romance"}],
                   "series_slug": "sweet-office"
                 },
@@ -306,6 +313,7 @@ class MultiSourceFetcherIntegrationTest {
                   "id": 2,
                   "title": "Bloody Dungeon Survival",
                   "series_type": "Comic",
+                  "thumbnail": "https://media.luacomic.org/uploads/bloody.jpg",
                   "tags": [{"name": "Horror"}, {"name": "Thriller"}],
                   "series_slug": "bloody-dungeon"
                 }
@@ -463,20 +471,22 @@ class MultiSourceFetcherIntegrationTest {
     @Test
     fun `HeanCMS adaptive wave fetch paginates without repeating and advances nextPageSuggestion`() = runTest {
         fun pagePayload(page: Int, count: Int): String {
-            val startId = (page - 1) * 50 + 1
+            val startId = (page - 1) * 30 + 1
             val items = (0 until count).joinToString(",") { offset ->
                 val id = startId + offset
-                """{"id": $id, "title": "Wave Comic $id", "series_type": "Comic", "series_slug": "wave-comic-$id", "tags": [{"name": "Action"}], "total_chapters": 20}"""
+                """{"id": $id, "title": "Wave Comic $id", "series_type": "Comic", "thumbnail": "https://media.luacomic.org/uploads/wave-$id.jpg", "series_slug": "wave-comic-$id", "tags": [{"name": "Action"}], "total_chapters": 20}"""
             }
             return """{"data": [$items]}"""
         }
 
         val fetcher = buildMockFetcher { url ->
             val page = Regex("""page=(\d+)""").find(url)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 1
-            if (url.contains("luacomic.org/api/posts")) {
+            if (url.contains("api.luacomic.org/query")) {
                 when (page) {
-                    in 1..4 -> MockHttpReply.Ok(pagePayload(page, 50))
-                    else -> MockHttpReply.Ok(pagePayload(page, 12))
+                    1 -> MockHttpReply.Ok(pagePayload(page, 30))
+                    2 -> MockHttpReply.Ok(pagePayload(page, 30))
+                    3 -> MockHttpReply.Ok(pagePayload(page, 12))
+                    else -> MockHttpReply.Ok(pagePayload(page, 0))
                 }
             } else {
                 MockHttpReply.Ok("404", code = 404, contentType = "text/html")
@@ -490,22 +500,234 @@ class MultiSourceFetcherIntegrationTest {
             enabled = true
         )
 
-        // Wave 1 (capacity 150, pages 1..3 @ 50 per page)
-        val wave1 = fetcher.fetchFromSource(src, maxItemsPerSource = 150, startPage = 1)
+        // Wave 1 (capacity 50, pages 1..2 @ 30 per page -> capped at 50)
+        val wave1 = fetcher.fetchFromSource(src, maxItemsPerSource = 50, startPage = 1)
         assertTrue(wave1.success)
-        assertEquals(150, wave1.items.size)
+        assertEquals(50, wave1.items.size)
         assertEquals("Wave Comic 1", wave1.items.first().title)
-        assertEquals("Wave Comic 150", wave1.items.last().title)
+        assertEquals("Wave Comic 50", wave1.items.last().title)
         assertFalse(wave1.reachedEnd)
-        assertEquals(4, wave1.nextPageSuggestion)
+        assertEquals(3, wave1.nextPageSuggestion)
 
-        // Wave 2 starts automatically at page 4 -> hits site end (50 on p4 + 12 on p5 = 62 items)
-        val wave2 = fetcher.fetchFromSource(src, maxItemsPerSource = 150, startPage = wave1.nextPageSuggestion)
+        // Wave 2 starts automatically at page 3 -> hits site end (12 items)
+        val wave2 = fetcher.fetchFromSource(src, maxItemsPerSource = 50, startPage = wave1.nextPageSuggestion)
         assertTrue(wave2.success)
-        assertEquals(62, wave2.items.size)
-        assertEquals("Wave Comic 151", wave2.items.first().title)
-        assertEquals("Wave Comic 212", wave2.items.last().title)
+        assertEquals(12, wave2.items.size)
+        assertEquals("Wave Comic 61", wave2.items.first().title)
+        assertEquals("Wave Comic 72", wave2.items.last().title)
         assertTrue(wave2.reachedEnd)
         assertEquals(1, wave2.nextPageSuggestion)
+    }
+
+    @Test
+    fun `fetchGenericChapterPages prioritizes data-src over placeholder src and skips next_chapter sibling`() = runTest {
+        val html = """
+            <html><body>
+              <img src="https://luacomic.org/assets/placeholder.png" data-src="https://media.luacomic.org/uploads/series/avatar-king/ch-1/01.webp" />
+              <img src="https://luacomic.org/assets/placeholder.png" data-src="https://media.luacomic.org/uploads/series/avatar-king/ch-1/02.webp" />
+              <img src="https://luacomic.org/assets/placeholder.png" data-src="https://media.luacomic.org/uploads/series/avatar-king/ch-1/03.webp" />
+              <img src="https://luacomic.org/assets/placeholder.png" data-src="https://media.luacomic.org/uploads/series/avatar-king/ch-1/04.webp" />
+            </body></html>
+        """.trimIndent()
+        val fetcher = buildMockFetcher { url ->
+            if (url == "https://luacomic.org/series/avatar-king/chapter-1") {
+                MockHttpReply.Ok(html, contentType = "text/html")
+            } else {
+                MockHttpReply.Ok("404", code = 404, contentType = "text/html")
+            }
+        }
+        val pages = fetcher.fetchGenericChapterPages("https://luacomic.org/series/avatar-king/chapter-1")
+        assertEquals(4, pages.size)
+        assertTrue(pages.all { it.imageUrl?.contains("/avatar-king/ch-1/") == true })
+        assertFalse(pages.any { it.imageUrl?.contains("placeholder") == true })
+    }
+
+    @Test
+    fun `NetworkImageLoader infers root site Referer and attaches browser headers for media CDNs`() {
+        val app = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.app.Application>()
+        assertEquals(
+            "https://luacomic.org/",
+            com.example.core.NetworkImageLoader.inferRefererFromUrl("https://media.luacomic.org/uploads/shuelina/01.webp")
+        )
+        assertEquals(
+            "https://luacomic.org/",
+            com.example.core.NetworkImageLoader.normalizeOriginReferer("https://luacomic.org/series/obsessed-with-shuelina/chapter-87")
+        )
+        val req = com.example.core.NetworkImageLoader.buildImageRequest(
+            context = app,
+            imageUrl = "https://media.luacomic.org/uploads/shuelina/01.webp",
+            sourceOrChapterUrl = "https://luacomic.org/series/obsessed-with-shuelina/chapter-87"
+        )
+        assertEquals("https://luacomic.org/", req.headers["Referer"])
+        assertEquals("https://luacomic.org", req.headers["Origin"])
+        assertTrue(req.headers["User-Agent"].orEmpty().contains("Chrome/"))
+    }
+
+    @Test
+    fun `searchTitlesAcrossSources always includes original short query spoon even with expanded variants`() = runTest {
+        val requestedUrls = mutableListOf<String>()
+        val fetcher = buildMockFetcher { url ->
+            synchronized(requestedUrls) { requestedUrls.add(url) }
+            if (url.contains("title=spoon", ignoreCase = true)) {
+                MockHttpReply.Ok(
+                    """
+                    {
+                      "data": [
+                        {
+                          "id": "md-spoon-1",
+                          "type": "manga",
+                          "attributes": {
+                            "title": {"en": "The Golden Spoon"},
+                            "description": {"en": "A magical spoon changes fate."},
+                            "status": "ongoing",
+                            "tags": []
+                          },
+                          "relationships": [
+                            {"type": "cover_art", "attributes": {"fileName": "spoon.jpg"}}
+                          ]
+                        }
+                      ]
+                    }
+                    """.trimIndent()
+                )
+            } else {
+                MockHttpReply.Ok("""{"data": []}""")
+            }
+        }
+        val src = ManhwaSource(
+            id = "src_mangadex",
+            name = "MangaDex API",
+            baseUrl = "https://api.mangadex.org",
+            adapterType = AdapterType.MANGADEX.name,
+            enabled = false
+        )
+        val results = fetcher.searchTitlesAcrossSources(
+            sources = listOf(src),
+            query = "spoon",
+            expandedQueries = listOf("silver spoon", "golden spoon", "the golden spoon"),
+            limitPerSource = 10
+        )
+        assertTrue("Expected original query 'spoon' to be sent: $requestedUrls", requestedUrls.any { it.contains("title=spoon") })
+        assertTrue(results.first().success)
+        assertTrue(results.first().items.any { it.title == "The Golden Spoon" })
+    }
+
+    @Test
+    fun `HeanCMS lightweight search skips endpoint returning unrelated comics and finds match on next endpoint`() = runTest {
+        val unrelatedPayload = """
+            {
+              "data": [
+                {"id": 1, "title": "Random Dungeon Hunter", "series_type": "Comic", "thumbnail": "https://media.luacomic.org/uploads/dungeon.jpg", "series_slug": "random-dungeon"}
+              ]
+            }
+        """.trimIndent()
+        val spoonPayload = """
+            {
+              "data": [
+                {"id": 2, "title": "Say Ah, The Golden Spoon Is Entering", "series_type": "Comic", "thumbnail": "https://media.luacomic.org/uploads/spoon.jpg", "series_slug": "golden-spoon"}
+              ]
+            }
+        """.trimIndent()
+        val fetcher = buildMockFetcher { url ->
+            when {
+                url.contains("api.luacomic.org/query") -> MockHttpReply.Ok(unrelatedPayload)
+                url.contains("luacomic.org/api/query") -> MockHttpReply.Ok(spoonPayload)
+                else -> MockHttpReply.Ok("404", code = 404, contentType = "text/html")
+            }
+        }
+        val src = ManhwaSource(
+            id = "src_luacomic",
+            name = "Luacomic",
+            baseUrl = "https://luacomic.org",
+            adapterType = AdapterType.HEAN_CMS.name,
+            enabled = true
+        )
+        val res = fetcher.fetchFromSource(src, query = "spoon", lightweightSearch = true, maxItemsPerSource = 10)
+        assertTrue(res.success)
+        assertEquals(1, res.items.size)
+        assertEquals("Say Ah, The Golden Spoon Is Entering", res.items.first().title)
+    }
+
+    @Test
+    fun `Asurascan rejects chapter rows and missing covers while accepting valid series on asurascans_com`() = runTest {
+        val html = """
+            <html><body>
+              <a href="/series/solo-leveling-123/chapter/101">Chapter 101 16 hours ago</a>
+              <a href="/series/solo-leveling-123/chapter/20"><img src="https://gg.asuracomic.net/storage/media/1/conversions/cover.webp" alt="Chapter 20 last week" /></a>
+              <a href="/series/no-cover-series">No Cover Series</a>
+              <a href="/series/omni-reader-456"><img src="https://gg.asuracomic.net/storage/media/2/conversions/orv.webp" alt="Omniscient Reader" /></a>
+            </body></html>
+        """.trimIndent()
+        val requestedUrls = mutableListOf<String>()
+        val fetcher = buildMockFetcher { url ->
+            synchronized(requestedUrls) { requestedUrls.add(url) }
+            if (url.startsWith("https://asurascans.com/series")) {
+                MockHttpReply.Ok(html, code = 200, contentType = "text/html")
+            } else {
+                MockHttpReply.Ok("404", code = 404, contentType = "text/html")
+            }
+        }
+        val src = ManhwaSource(
+            id = "src_asurascan",
+            name = "Asurascan",
+            baseUrl = "https://asurascans.com",
+            adapterType = AdapterType.ASURA_NEXT.name,
+            enabled = true
+        )
+        val res = fetcher.fetchFromSource(src, maxItemsPerSource = 20)
+        assertTrue("Expected Asurascan to hit primary asurascans.com", requestedUrls.any { it.startsWith("https://asurascans.com/series") })
+        assertTrue("Expected success: ${res.statusMessage}", res.success)
+        assertEquals(1, res.items.size)
+        assertEquals("Omniscient Reader", res.items.first().title)
+        assertEquals("https://gg.asuracomic.net/storage/media/2/conversions/orv.webp", res.items.first().coverUrl)
+    }
+
+    @Test
+    fun `quality gate counts rejected chapter titles and missing covers in SourceFetchResult`() = runTest {
+        val json = """
+            {
+              "data": [
+                {"id": 1, "title": "Chapter 101 16 hours ago", "series_type": "Comic", "thumbnail": "https://cdn.test/c1.jpg", "series_slug": "chapter-101"},
+                {"id": 2, "title": "Chapter 20 last week", "series_type": "Comic", "thumbnail": "", "series_slug": "bad-2"},
+                {"id": 3, "title": "Missing Cover Title", "series_type": "Comic", "thumbnail": "", "series_slug": "missing-cover"},
+                {"id": 4, "title": "Valid Fantasy Manhwa", "series_type": "Comic", "thumbnail": "https://cdn.test/valid.jpg", "series_slug": "valid-fantasy"}
+              ]
+            }
+        """.trimIndent()
+        val fetcher = buildMockFetcher { MockHttpReply.Ok(json) }
+        val src = ManhwaSource(
+            id = "src_nyxscan",
+            name = "Nyxscan",
+            baseUrl = "https://nyxscans.com",
+            adapterType = AdapterType.IKEN_CMS.name,
+            enabled = true
+        )
+        val res = fetcher.fetchFromSource(src, maxItemsPerSource = 20)
+        assertTrue(res.success)
+        assertEquals(1, res.items.size)
+        assertEquals("Valid Fantasy Manhwa", res.items.first().title)
+        assertEquals(3, res.rejectedJunkCount)
+        assertTrue(res.statusMessage.contains("3 item sampah", ignoreCase = true))
+    }
+
+    @Test
+    fun `IkenCMS does not fall back to generic HTML when API fails with 404`() = runTest {
+        val requestedUrls = mutableListOf<String>()
+        val fetcher = buildMockFetcher { url ->
+            synchronized(requestedUrls) { requestedUrls.add(url) }
+            MockHttpReply.Ok("404", code = 404, contentType = "text/html")
+        }
+        val src = ManhwaSource(
+            id = "src_vortexscan",
+            name = "Vortexscan",
+            baseUrl = "https://vortexscans.org",
+            adapterType = AdapterType.IKEN_CMS.name,
+            enabled = true
+        )
+        val res = fetcher.fetchFromSource(src, maxItemsPerSource = 20)
+        assertFalse(res.success)
+        assertEquals(404, res.httpCode)
+        assertTrue("Vortexscan must check api.vortexscans.org/api/posts first", requestedUrls.first().startsWith("https://api.vortexscans.org/api/posts"))
+        assertTrue("IkenCMS must not probe generic HTML /series or /comics", requestedUrls.none { it.endsWith("/series") || it.endsWith("/comics") })
     }
 }

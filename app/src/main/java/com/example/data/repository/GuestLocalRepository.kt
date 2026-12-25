@@ -237,6 +237,17 @@ class GuestLocalRepository(
         Result.failure(e)
     }
 
+    suspend fun clearAllReadings(): Result<Unit> = try {
+        guestDao.clearAllManhwa()
+        guestDao.clearAllBookmarks()
+        guestDao.clearRecommendations()
+        offlineDao.clearAllOfflineChapters()
+        offlineDao.clearAllResumePositions()
+        Result.success(Unit)
+    } catch (e: Exception) {
+        Result.failure(e)
+    }
+
     suspend fun toggleFavorite(item: ManhwaItem): Result<Unit> = try {
         val existing = guestDao.getManhwa(item.id)
         val newFav = !item.favorite
@@ -322,7 +333,8 @@ class GuestLocalRepository(
         selectedSourceIds: Set<String>? = null,
         targetGenre: String = "",
         maxItemsPerSource: Int = DEFAULT_WAVE_CAPACITY,
-        pageBySourceId: Map<String, Int> = emptyMap()
+        pageBySourceId: Map<String, Int> = emptyMap(),
+        validateReadableChapters: Boolean = true
     ): Pair<BulkGetSummary, List<DuplicateGroup>> {
         val normalizedAll = curatedBuiltInSources(sources.map(::normalizeLegacySourceInMemory))
         val targetSources = when {
@@ -334,12 +346,13 @@ class GuestLocalRepository(
                 }
             }
         }
+        val safeMax = maxItemsPerSource.coerceIn(1, DEFAULT_WAVE_CAPACITY)
         val fetchResults = fetcher.fetchSourcesConcurrently(
             sources = targetSources,
             query = query,
             preferredLang = preferredLang,
             targetGenre = targetGenre,
-            maxItemsPerSource = maxItemsPerSource,
+            maxItemsPerSource = safeMax,
             pageBySourceId = pageBySourceId
         )
         val resultBySourceId = fetchResults.associateBy { it.sourceId }
@@ -358,7 +371,17 @@ class GuestLocalRepository(
             )
         }
 
-        val allDrafts = fetchResults.filter { it.success }.flatMap { it.items }
+        val rawDrafts = fetchResults
+            .filter { it.success }
+            .flatMap { it.items }
+            .distinctBy { "${it.sourceName.lowercase()}::${it.normalizedKey.ifBlank { normalizeTitleKey(it.title) }}" }
+            .take(DEFAULT_WAVE_CAPACITY)
+        val totalRejectedJunk = fetchResults.sumOf { it.rejectedJunkCount }
+        val (allDrafts, skippedEmptyCount) = if (validateReadableChapters && rawDrafts.isNotEmpty()) {
+            fetcher.filterReadableDrafts(rawDrafts, preferredLang = preferredLang)
+        } else {
+            rawDrafts to 0
+        }
         val groupedByKey = allDrafts
             .filter { it.normalizedKey.isNotBlank() || normalizeTitleKey(it.title).isNotBlank() }
             .groupBy { it.normalizedKey.ifBlank { normalizeTitleKey(it.title) } }
@@ -492,16 +515,77 @@ class GuestLocalRepository(
                     message = it.statusMessage,
                     httpCode = it.httpCode,
                     endpointUrl = it.endpointUrl,
-                    errorDetail = it.errorDetail
+                    errorDetail = it.errorDetail,
+                    rejectedJunkCount = it.rejectedJunkCount
                 )
             },
             targetGenre = targetGenre,
             newlyAddedCount = newlyAddedCount,
             updatedCount = updatedCount,
+            skippedEmptyCount = skippedEmptyCount,
+            rejectedJunkCount = totalRejectedJunk,
             reachedEndSources = reachedEndSources,
             nextPageCursors = nextPageCursors
         )
         return summary to duplicateGroups
+    }
+
+    suspend fun reloadExistingReadings(
+        items: List<ManhwaItem>,
+        preferredLang: String = "id"
+    ): Pair<Int, Int> {
+        var updated = 0
+        var failed = 0
+        for (item in items.take(DEFAULT_WAVE_CAPACITY)) {
+            val primarySourceUrl = item.sourceUrls.firstOrNull().orEmpty()
+            val chapters = runCatching {
+                when {
+                    item.sourceNames.any { it.contains("MangaDex", ignoreCase = true) } && item.externalId.isNotBlank() ->
+                        fetcher.fetchMangaDexChapters(
+                            manhwaId = item.id,
+                            externalId = item.externalId,
+                            sourceName = item.sourceNames.firstOrNull() ?: "MangaDex API",
+                            preferredLanguage = preferredLang,
+                            seriesCoverUrl = item.coverUrl
+                        )
+                    primarySourceUrl.startsWith("http", ignoreCase = true) ->
+                        fetcher.fetchGenericWebsiteChapters(
+                            manhwaId = item.id,
+                            seriesUrl = primarySourceUrl,
+                            sourceName = item.sourceNames.firstOrNull() ?: "LuciHub",
+                            preferredLanguage = preferredLang,
+                            seriesCoverUrl = item.coverUrl,
+                            externalId = item.externalId,
+                            expectedTotalChapters = item.totalChapters
+                        )
+                    else -> emptyList()
+                }
+            }.getOrDefault(emptyList())
+
+            if (chapters.isEmpty()) {
+                failed++
+                continue
+            }
+            val current = guestDao.getManhwa(item.id) ?: run {
+                failed++
+                continue
+            }
+            val latest = chapters.firstOrNull()
+            val recentSummary = chapters.take(3).joinToString("||") { ch ->
+                "${ch.title}::${ch.publishedAtMillis.takeIf { it > 0L } ?: System.currentTimeMillis()}"
+            }
+            guestDao.upsertManhwa(
+                current.copy(
+                    totalChapters = maxOf(current.totalChapters, chapters.size.toLong()),
+                    latestChapterLabel = (latest?.title ?: current.latestChapterLabel).take(80),
+                    recentChaptersSummary = recentSummary.ifBlank { current.recentChaptersSummary }.take(400),
+                    lastUpdatedMillis = latest?.publishedAtMillis?.takeIf { it > 0L } ?: System.currentTimeMillis(),
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+            updated++
+        }
+        return updated to failed
     }
 
     suspend fun searchAcrossAllDefaultSources(
@@ -546,7 +630,7 @@ class GuestLocalRepository(
             query = query,
             expandedQueries = expandedForFetch,
             preferredLang = preferredLang,
-            limitPerSource = 15
+            limitPerSource = 20
         )
         val statuses = results.map {
             SourceStatusSummary(
@@ -556,7 +640,8 @@ class GuestLocalRepository(
                 message = it.statusMessage,
                 httpCode = it.httpCode,
                 endpointUrl = it.endpointUrl,
-                errorDetail = it.errorDetail
+                errorDetail = it.errorDetail,
+                rejectedJunkCount = it.rejectedJunkCount
             )
         }
         val allCandidates = results.filter { it.success }.flatMap { res ->

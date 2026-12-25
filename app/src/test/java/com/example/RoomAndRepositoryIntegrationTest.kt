@@ -196,6 +196,7 @@ class RoomAndRepositoryIntegrationTest {
                   "title": "Say Ah, The Golden Spoon Is Entering",
                   "series_type": "Comic",
                   "status": "Ongoing",
+                  "thumbnail": "https://cdn.valirscans.org/spoon.jpg",
                   "description": "Translated title test.",
                   "series_slug": "say-ah-golden-spoon",
                   "tags": [{"name": "Fantasy"}, {"name": "Comedy"}],
@@ -319,7 +320,7 @@ class RoomAndRepositoryIntegrationTest {
         fun pagePayload(startId: Int, count: Int): String {
             val items = (0 until count).joinToString(",") { offset ->
                 val id = startId + offset
-                """{"id": $id, "title": "Wave Series $id", "series_type": "Comic", "series_slug": "wave-series-$id", "tags": [{"name": "Action"}], "total_chapters": 15}"""
+                """{"id": $id, "title": "Wave Series $id", "series_type": "Comic", "thumbnail": "https://media.luacomic.org/uploads/wave-$id.jpg", "series_slug": "wave-series-$id", "tags": [{"name": "Action"}], "total_chapters": 15}"""
             }
             return """{"data": [$items]}"""
         }
@@ -327,12 +328,11 @@ class RoomAndRepositoryIntegrationTest {
         val client = OkHttpClient.Builder().addInterceptor(Interceptor { chain ->
             val url = chain.request().url.toString()
             val page = Regex("""page=(\d+)""").find(url)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 1
-            val body = if (url.contains("luacomic.org/api/posts")) {
+            val body = if (url.contains("api.luacomic.org/query")) {
                 when (page) {
-                    1 -> pagePayload(1, 50)
-                    2 -> pagePayload(51, 50)
-                    3 -> pagePayload(101, 50)
-                    4 -> pagePayload(151, 20)
+                    1 -> pagePayload(1, 30)
+                    2 -> pagePayload(31, 30)
+                    3 -> pagePayload(61, 10)
                     else -> pagePayload(999, 0)
                 }
             } else {
@@ -359,37 +359,50 @@ class RoomAndRepositoryIntegrationTest {
         val sources = repo.observeSources().first()
         val luaKey = ReaderPreferencesRepository.cursorKey("src_luacomic", "")
 
-        // Wave 1 (pages 1..3 => 150 new items)
+        // Wave 1 (pages 1..2 @ 30 => capped at 50 new items, cursor advances to 3)
         val (sum1, dup1) = repo.syncSourcesAndMerge(
             sources = sources,
             existingLibrary = emptyList(),
             query = "",
-            pageBySourceId = mapOf("src_luacomic" to 1)
+            pageBySourceId = mapOf("src_luacomic" to 1),
+            validateReadableChapters = false
         )
         assertTrue(dup1.isEmpty())
-        assertEquals(150, sum1.newlyAddedCount)
+        assertEquals(50, sum1.newlyAddedCount)
         assertEquals(0, sum1.updatedCount)
-        assertEquals(4, sum1.nextPageCursors[luaKey])
+        assertEquals(3, sum1.nextPageCursors[luaKey])
         assertTrue(sum1.reachedEndSources.isEmpty())
 
         prefsRepo.updateFetchPageCursors(sum1.nextPageCursors)
         val savedCursor = prefsRepo.preferencesFlow.first().fetchPageCursors[luaKey]
-        assertEquals(4, savedCursor)
+        assertEquals(3, savedCursor)
 
-        // Wave 2 (starts from page 4 => 20 new items, reaches end, resets cursor to 1)
+        // Wave 2 (starts from page 3 => 10 new items, reaches end, resets cursor to 1)
         val existingAfterWave1 = repo.observeLibrary().first()
-        assertEquals(150, existingAfterWave1.size)
+        assertEquals(50, existingAfterWave1.size)
         val (sum2, dup2) = repo.syncSourcesAndMerge(
             sources = sources,
             existingLibrary = existingAfterWave1,
             query = "",
-            pageBySourceId = mapOf("src_luacomic" to (savedCursor ?: 1))
+            pageBySourceId = mapOf("src_luacomic" to (savedCursor ?: 1)),
+            validateReadableChapters = false
         )
         assertTrue(dup2.isEmpty())
-        assertEquals(20, sum2.newlyAddedCount)
+        assertEquals(10, sum2.newlyAddedCount)
         assertEquals(0, sum2.updatedCount)
         assertEquals(1, sum2.nextPageCursors[luaKey])
         assertTrue(sum2.reachedEndSources.contains("Luacomic"))
-        assertEquals(170, repo.observeLibrary().first().size)
+        assertEquals(60, repo.observeLibrary().first().size)
+
+        // Validation enabled: titles without readable chapter panels are skipped automatically
+        val (sumValidated, _) = repo.syncSourcesAndMerge(
+            sources = sources,
+            existingLibrary = emptyList(),
+            query = "",
+            pageBySourceId = mapOf("src_luacomic" to 3),
+            validateReadableChapters = true
+        )
+        assertEquals(0, sumValidated.newlyAddedCount)
+        assertEquals(10, sumValidated.skippedEmptyCount)
     }
 }

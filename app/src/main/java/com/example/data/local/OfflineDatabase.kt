@@ -246,6 +246,9 @@ interface OfflineDao {
     @Query("DELETE FROM offline_chapters WHERE chapterKey = :key")
     suspend fun deleteChapterByKey(key: String)
 
+    @Query("DELETE FROM offline_chapters")
+    suspend fun clearAllOfflineChapters()
+
     @Query("SELECT COUNT(*) FROM offline_chapters")
     fun observeOfflineCount(): Flow<Int>
 
@@ -257,6 +260,9 @@ interface OfflineDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertResumePosition(pos: LocalResumeEntity)
+
+    @Query("DELETE FROM local_resume_positions")
+    suspend fun clearAllResumePositions()
 }
 
 @Dao
@@ -294,6 +300,9 @@ interface GuestDao {
     @Query("DELETE FROM guest_library WHERE id = :id")
     suspend fun deleteManhwa(id: String)
 
+    @Query("DELETE FROM guest_library")
+    suspend fun clearAllManhwa()
+
     @Query("SELECT * FROM guest_bookmarks ORDER BY updatedAt DESC")
     fun observeBookmarks(): Flow<List<GuestBookmarkEntity>>
 
@@ -302,6 +311,9 @@ interface GuestDao {
 
     @Query("DELETE FROM guest_bookmarks WHERE id = :id")
     suspend fun deleteBookmark(id: String)
+
+    @Query("DELETE FROM guest_bookmarks")
+    suspend fun clearAllBookmarks()
 
     @Query("SELECT * FROM guest_recommendations ORDER BY matchScore DESC")
     fun observeRecommendations(): Flow<List<GuestRecommendationEntity>>

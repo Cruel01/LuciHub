@@ -63,6 +63,7 @@ data class AppStrings(
     val close: String,
     val allLanguages: String,
     val fetchButton: String,
+    val reloadButton: String,
     val retryButton: String
 ) {
     companion object {
@@ -87,7 +88,7 @@ data class AppStrings(
             seeAll = "Lihat semua",
             explorerTitle = "Jelajah",
             explorerSearchPlaceholder = "Cari judul, penulis, atau sinopsis...",
-            sitesApiButton = "Situs & API",
+            sitesApiButton = "Tambah Bacaan & Situs",
             normalizeGenres = "Rapikan Genre",
             resetFilter = "Reset",
             resultsSuffix = "hasil",
@@ -123,7 +124,8 @@ data class AppStrings(
             reviewDuplicatesNow = "Tinjau Duplikat",
             close = "Tutup",
             allLanguages = "Semua",
-            fetchButton = "Fetch",
+            fetchButton = "Ambil Baru",
+            reloadButton = "Reload",
             retryButton = "Coba Lagi"
         )
 
@@ -148,7 +150,7 @@ data class AppStrings(
             seeAll = "See all",
             explorerTitle = "Explore",
             explorerSearchPlaceholder = "Search title, author, or synopsis...",
-            sitesApiButton = "Sites & API",
+            sitesApiButton = "Add Readings & Sites",
             normalizeGenres = "Normalize Genres",
             resetFilter = "Reset",
             resultsSuffix = "results",
@@ -184,7 +186,8 @@ data class AppStrings(
             reviewDuplicatesNow = "Review Duplicates",
             close = "Close",
             allLanguages = "All",
-            fetchButton = "Fetch",
+            fetchButton = "Fetch New",
+            reloadButton = "Reload",
             retryButton = "Retry"
         )
 

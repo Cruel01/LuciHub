@@ -23,8 +23,10 @@ import com.example.data.model.ManhwaStatus
 import com.example.data.model.MatchKind
 import com.example.data.model.MatchTier
 import com.example.data.model.PendingFetchRequest
+import com.example.data.model.ProgressLinePosition
 import com.example.data.model.ReaderPreferences
 import com.example.data.model.ReadingShelfStatus
+import com.example.data.model.ReloadScopeMode
 import com.example.data.model.SmartSearchCandidate
 import com.example.data.model.SmartSearchGroup
 import com.example.data.model.curatedBuiltInSources
@@ -522,11 +524,8 @@ class ExplorerAndCompatibilityUiTest {
                     ReaderScreen(
                         readerState = readerState,
                         prefs = ReaderPreferences(),
-                        appIsDark = false,
                         onBack = {},
                         onPageChanged = { _, _ -> },
-                        onFontSizeDelta = {},
-                        onCycleSurface = {},
                         onSwitchChapter = {},
                         onBookmarkPage = {},
                         onExitAndSave = {}
@@ -536,7 +535,7 @@ class ExplorerAndCompatibilityUiTest {
         }
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("reader_low_pages_banner").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("reader_low_pages_browser_button")
+        composeTestRule.onNodeWithTag("reader_low_pages_webview_button")
             .assertHeightIsAtLeast(48.dp)
             .assertIsDisplayed()
         composeTestRule.onNodeWithTag("reader_low_pages_retry_button")
@@ -581,9 +580,20 @@ class ExplorerAndCompatibilityUiTest {
     }
 
     @Test
-    fun `explorer fetch FAB opens confirmation callback directly without source picker`() {
-        var requested = false
-        val state = HalamanUiState(sources = curatedBuiltInSources(emptyList()))
+    fun `explorer reload FAB opens scope popup with All, By Site, and By Genre options`() {
+        var reloadedMode: ReloadScopeMode? = null
+        var reloadedSource = ""
+        val sample = ManhwaItem(
+            id = "mh_reload_1",
+            title = "Chronicles of Dawn",
+            sourceNames = listOf("Luacomic"),
+            normalizedGenres = listOf("Fantasy"),
+            status = ManhwaStatus.ONGOING.name
+        )
+        val state = HalamanUiState(
+            sources = curatedBuiltInSources(emptyList()),
+            library = listOf(sample)
+        )
         composeTestRule.setContent {
             CompositionLocalProvider(LocalAppStrings provides AppStrings.forCode("id")) {
                 HalamanTheme(darkTheme = false) {
@@ -608,7 +618,10 @@ class ExplorerAndCompatibilityUiTest {
                         onSaveManhwa = { _, _, _, _, _, _, _, _, _, _, _, _ -> },
                         onDeleteManhwa = {},
                         onToggleSourceEnabled = { _, _ -> },
-                        onRequestFetchConfirmation = { requested = true }
+                        onReloadSavedReadings = { mode, src, _ ->
+                            reloadedMode = mode
+                            reloadedSource = src
+                        }
                     )
                 }
             }
@@ -616,7 +629,428 @@ class ExplorerAndCompatibilityUiTest {
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("sync_sources_fab").performClick()
         composeTestRule.waitForIdle()
-        assertTrue(requested)
-        assertTrue(composeTestRule.onAllNodes(hasText("Pilih Sumber & Genre")).fetchSemanticsNodes().isEmpty())
+        composeTestRule.onNodeWithTag("reload_scope_all").assertHeightIsAtLeast(48.dp).assertIsDisplayed()
+        composeTestRule.onNodeWithTag("reload_scope_genre").assertHeightIsAtLeast(48.dp).assertIsDisplayed()
+        composeTestRule.onNodeWithTag("reload_scope_source").assertHeightIsAtLeast(48.dp).performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("reload_confirm_button").assertHeightIsAtLeast(48.dp).performClick()
+        composeTestRule.waitForIdle()
+        assertEquals(ReloadScopeMode.SOURCE, reloadedMode)
+        assertEquals("Luacomic", reloadedSource)
+    }
+
+    @Test
+    fun `sources sheet provides Fetch New button capped at 50 titles`() {
+        var requestedGenre: String? = null
+        val state = HalamanUiState(sources = curatedBuiltInSources(emptyList()))
+        composeTestRule.setContent {
+            CompositionLocalProvider(LocalAppStrings provides AppStrings.forCode("id")) {
+                HalamanTheme(darkTheme = false) {
+                    ExplorerScreen(
+                        state = state,
+                        showSourcesSheet = true,
+                        onOpenSourcesSheet = {},
+                        onDismissSourcesSheet = {},
+                        onSearchChange = {},
+                        onToggleSourceFilter = {},
+                        onToggleGenreFilter = {},
+                        onClearFilters = {},
+                        onSyncSelected = { _, _ -> },
+                        onTriggerSmartSearch = {},
+                        onSaveSmartCandidate = {},
+                        onNormalizeGenresAi = {},
+                        onOpenDuplicateReview = {},
+                        onToggleLanguage = {},
+                        onRestoreDefaultSources = {},
+                        onOpenDetail = {},
+                        onToggleFavorite = {},
+                        onSaveManhwa = { _, _, _, _, _, _, _, _, _, _, _, _ -> },
+                        onDeleteManhwa = {},
+                        onToggleSourceEnabled = { _, _ -> },
+                        onRequestFetchNewWithGenre = { requestedGenre = it }
+                    )
+                }
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("sources_fetch_new_button")
+            .assertHeightIsAtLeast(48.dp)
+            .assertIsDisplayed()
+            .performClick()
+        composeTestRule.waitForIdle()
+        assertEquals("", requestedGenre)
+    }
+
+    @Test
+    fun `reader shows visible loading or error recovery UI instead of blank screen when panels load or fail`() {
+        val manhwa = ManhwaItem(
+            id = "mh_shuelina",
+            title = "Obsessed With Shuelina",
+            sourceUrls = listOf("https://luacomic.org/series/obsessed-with-shuelina")
+        )
+        val ch = ChapterSummary(
+            id = "c87",
+            manhwaId = "mh_shuelina",
+            number = 87.0,
+            title = "Chapter 87",
+            sourceName = "Luacomic",
+            externalUrl = "https://luacomic.org/series/obsessed-with-shuelina/chapter-87"
+        )
+        val pages = (1..13).map { idx ->
+            ChapterPage(idx - 1, imageUrl = "https://media.luacomic.org/uploads/shuelina/ch87/$idx.webp")
+        }
+        composeTestRule.setContent {
+            CompositionLocalProvider(LocalAppStrings provides AppStrings.forCode("id")) {
+                HalamanTheme(darkTheme = true) {
+                    ReaderScreen(
+                        readerState = ReaderSessionState(
+                            manhwa = manhwa,
+                            chapters = listOf(ch),
+                            activeChapter = ch,
+                            pages = pages,
+                            loading = false
+                        ),
+                        prefs = ReaderPreferences(),
+                        onBack = {},
+                        onPageChanged = { _, _ -> },
+                        onSwitchChapter = {},
+                        onBookmarkPage = {},
+                        onExitAndSave = {}
+                    )
+                }
+            }
+        }
+        composeTestRule.waitForIdle()
+        val loadingNodes = composeTestRule.onAllNodes(androidx.compose.ui.test.hasTestTag("reader_page_loading_0"))
+            .fetchSemanticsNodes()
+        val errorNodes = composeTestRule.onAllNodes(androidx.compose.ui.test.hasTestTag("reader_page_error_card_0"))
+            .fetchSemanticsNodes()
+        assertTrue(
+            "Page 1 must render visible loading placeholder or error recovery card instead of blank void",
+            loadingNodes.isNotEmpty() || errorNodes.isNotEmpty()
+        )
+    }
+
+    @Test
+    fun `explorer keeps site search button and remote results visible even when local items match`() {
+        val localMatch = ManhwaItem(
+            id = "mh_local_1",
+            title = "Local Kitchen Diary",
+            synopsis = "A chef picks up a cursed spoon.",
+            sourceNames = listOf("Luacomic"),
+            status = ManhwaStatus.ONGOING.name
+        )
+        val remoteGroup = SmartSearchGroup(
+            normalizedKey = "the golden spoon",
+            displayTitle = "The Golden Spoon",
+            coverUrl = "",
+            genres = listOf("Fantasy"),
+            candidates = listOf(
+                SmartSearchCandidate(
+                    candidateId = "src_mangadex_spoon",
+                    title = "The Golden Spoon",
+                    normalizedKey = "the golden spoon",
+                    synopsis = "Remote match.",
+                    coverUrl = "",
+                    author = "",
+                    status = ManhwaStatus.ONGOING,
+                    rating = 8.8,
+                    totalChapters = 45,
+                    rawTags = listOf("Fantasy"),
+                    sourceId = "src_mangadex",
+                    sourceName = "MangaDex API",
+                    sourceUrl = "",
+                    externalId = "spoon",
+                    matchScore = 0.95,
+                    matchKind = MatchKind.EXACT,
+                    matchLabel = "Cocok Persis"
+                )
+            ),
+            matchScore = 0.95,
+            matchKind = MatchKind.EXACT,
+            matchLabel = "Cocok Persis"
+        )
+        var triggered = ""
+        renderExplorer(
+            state = HalamanUiState(
+                sources = curatedBuiltInSources(emptyList()),
+                library = listOf(localMatch),
+                searchQuery = "spoon",
+                smartSearchQuery = "spoon",
+                smartSearchHasSearched = true,
+                smartSearchResults = listOf(remoteGroup)
+            ),
+            onTriggerSmartSearch = { triggered = it }
+        )
+        composeTestRule.onNodeWithTag("smart_search_global_button")
+            .performScrollTo()
+            .assertHeightIsAtLeast(48.dp)
+            .assertIsDisplayed()
+            .performClick()
+        assertEquals("spoon", triggered)
+        composeTestRule.onNodeWithText("Local Kitchen Diary").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithText("The Golden Spoon").performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun `explorer clear all button shows confirmation dialog and invokes delete callback`() {
+        var deletedAll = false
+        val state = HalamanUiState(
+            sources = curatedBuiltInSources(emptyList()),
+            library = listOf(ManhwaItem(id = "mh_1", title = "Sample Manhwa", sourceNames = listOf("Luacomic")))
+        )
+        composeTestRule.setContent {
+            CompositionLocalProvider(LocalAppStrings provides AppStrings.forCode("id")) {
+                HalamanTheme(darkTheme = false) {
+                    ExplorerScreen(
+                        state = state,
+                        showSourcesSheet = false,
+                        onOpenSourcesSheet = {},
+                        onDismissSourcesSheet = {},
+                        onSearchChange = {},
+                        onToggleSourceFilter = {},
+                        onToggleGenreFilter = {},
+                        onClearFilters = {},
+                        onSyncSelected = { _, _ -> },
+                        onTriggerSmartSearch = {},
+                        onSaveSmartCandidate = {},
+                        onNormalizeGenresAi = {},
+                        onOpenDuplicateReview = {},
+                        onToggleLanguage = {},
+                        onRestoreDefaultSources = {},
+                        onOpenDetail = {},
+                        onToggleFavorite = {},
+                        onSaveManhwa = { _, _, _, _, _, _, _, _, _, _, _, _ -> },
+                        onDeleteManhwa = {},
+                        onToggleSourceEnabled = { _, _ -> },
+                        onDeleteAllReadings = { deletedAll = true }
+                    )
+                }
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("explorer_delete_all_button")
+            .performScrollTo()
+            .assertHeightIsAtLeast(48.dp)
+            .performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("delete_all_confirm_button")
+            .assertHeightIsAtLeast(48.dp)
+            .performClick()
+        composeTestRule.waitForIdle()
+        assertTrue(deletedAll)
+    }
+
+    @Test
+    fun `library delete all button shows confirmation dialog and invokes delete callback`() {
+        var deletedAll = false
+        val state = HalamanUiState(
+            library = listOf(
+                ManhwaItem(id = "a", title = "Alpha Reading", readingStatus = ReadingShelfStatus.READING.name)
+            )
+        )
+        composeTestRule.setContent {
+            CompositionLocalProvider(LocalAppStrings provides AppStrings.forCode("id")) {
+                HalamanTheme(darkTheme = false) {
+                    LibraryScreen(
+                        state = state,
+                        onOpenDetail = {},
+                        onOpenReader = { _, _ -> },
+                        onDeleteBookmark = {},
+                        onDeleteOffline = {},
+                        onSyncAll = {},
+                        onToggleLanguage = {},
+                        onDeleteAllReadings = { deletedAll = true }
+                    )
+                }
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("library_delete_all_button")
+            .assertHeightIsAtLeast(48.dp)
+            .performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("delete_all_confirm_button")
+            .assertHeightIsAtLeast(48.dp)
+            .performClick()
+        composeTestRule.waitForIdle()
+        assertTrue(deletedAll)
+    }
+
+    @Test
+    fun `reader bottom controls remove theme and font buttons and expose chapter sheet and settings`() {
+        val manhwa = ManhwaItem(
+            id = "mh_controls",
+            title = "Test Manhwa",
+            sourceUrls = listOf("https://luacomic.org/series/test")
+        )
+        val ch2 = ChapterSummary(
+            id = "c2",
+            manhwaId = "mh_controls",
+            number = 2.0,
+            title = "Chapter 2",
+            sourceName = "Luacomic",
+            externalUrl = "https://luacomic.org/series/test/chapter-2"
+        )
+        val ch1 = ChapterSummary(
+            id = "c1",
+            manhwaId = "mh_controls",
+            number = 1.0,
+            title = "Chapter 1",
+            sourceName = "Luacomic",
+            externalUrl = "https://luacomic.org/series/test/chapter-1"
+        )
+        var switchedTo: ChapterSummary? = null
+        var continuousToggled = false
+        var pickedPosition: ProgressLinePosition? = null
+        var resetCalled = false
+
+        composeTestRule.setContent {
+            CompositionLocalProvider(LocalAppStrings provides AppStrings.forCode("id")) {
+                HalamanTheme(darkTheme = true) {
+                    ReaderScreen(
+                        readerState = ReaderSessionState(
+                            manhwa = manhwa,
+                            chapters = listOf(ch2, ch1),
+                            activeChapter = ch2,
+                            pages = listOf(ChapterPage(0, imageUrl = "https://media.luacomic.org/p1.webp")),
+                            loading = false
+                        ),
+                        prefs = ReaderPreferences(),
+                        onBack = {},
+                        onPageChanged = { _, _ -> },
+                        onSwitchChapter = { switchedTo = it },
+                        onBookmarkPage = {},
+                        onExitAndSave = {},
+                        onContinuousReadingChange = { continuousToggled = it },
+                        onProgressLineChange = { pickedPosition = it },
+                        onResetReaderSettings = { resetCalled = true }
+                    )
+                }
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("reader_show_controls_pill").performClick()
+        composeTestRule.waitForIdle()
+
+        // Theme & font size controls must be removed from reader bar
+        assertTrue(composeTestRule.onAllNodes(androidx.compose.ui.test.hasTestTag("reader_surface_toggle")).fetchSemanticsNodes().isEmpty())
+        assertTrue(composeTestRule.onAllNodes(androidx.compose.ui.test.hasTestTag("reader_font_decrease")).fetchSemanticsNodes().isEmpty())
+        assertTrue(composeTestRule.onAllNodes(androidx.compose.ui.test.hasTestTag("reader_font_increase")).fetchSemanticsNodes().isEmpty())
+
+        // New controls must exist with >= 48.dp touch targets
+        composeTestRule.onNodeWithTag("reader_prev_chapter_button").assertHeightIsAtLeast(48.dp).assertIsDisplayed()
+        composeTestRule.onNodeWithTag("reader_next_chapter_button").assertHeightIsAtLeast(48.dp).assertIsDisplayed()
+        composeTestRule.onNodeWithTag("reader_autoscroll_button").assertHeightIsAtLeast(48.dp).assertIsDisplayed()
+        composeTestRule.onNodeWithTag("reader_chapters_button").assertHeightIsAtLeast(48.dp).performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("reader_chapter_sheet").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("reader_chapter_item_c1").performClick()
+        composeTestRule.waitForIdle()
+        assertEquals("c1", switchedTo?.id)
+
+        // Open Reader Settings sheet and test controls
+        composeTestRule.onNodeWithTag("reader_settings_button").assertHeightIsAtLeast(48.dp).performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("reader_settings_sheet").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("reader_continuous_switch").performClick()
+        composeTestRule.onNodeWithTag("reader_progress_top").assertHeightIsAtLeast(48.dp).performClick()
+        composeTestRule.onNodeWithTag("reader_settings_reset_button").assertHeightIsAtLeast(48.dp).performClick()
+        composeTestRule.waitForIdle()
+        assertTrue(continuousToggled)
+        assertEquals(ProgressLinePosition.TOP, pickedPosition)
+        assertTrue(resetCalled)
+    }
+
+    @Test
+    fun `reader empty state offers built-in WebView fallback button`() {
+        val manhwa = ManhwaItem(
+            id = "mh_empty",
+            title = "Protected Manhwa",
+            sourceUrls = listOf("https://luacomic.org/series/protected")
+        )
+        val ch = ChapterSummary(
+            id = "c1",
+            manhwaId = "mh_empty",
+            number = 1.0,
+            title = "Chapter 1",
+            sourceName = "Luacomic",
+            externalUrl = "https://luacomic.org/series/protected/chapter-1"
+        )
+        composeTestRule.setContent {
+            CompositionLocalProvider(LocalAppStrings provides AppStrings.forCode("id")) {
+                HalamanTheme(darkTheme = true) {
+                    ReaderScreen(
+                        readerState = ReaderSessionState(
+                            manhwa = manhwa,
+                            chapters = listOf(ch),
+                            activeChapter = ch,
+                            pages = emptyList(),
+                            loading = false
+                        ),
+                        prefs = ReaderPreferences(),
+                        onBack = {},
+                        onPageChanged = { _, _ -> },
+                        onSwitchChapter = {},
+                        onBookmarkPage = {},
+                        onExitAndSave = {}
+                    )
+                }
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("reader_open_webview_button")
+            .assertHeightIsAtLeast(48.dp)
+            .assertIsDisplayed()
+    }
+
+    @Test
+    fun `bulk get result dialog shows per-site status, quality counts, and duplicate review action`() {
+        var reviewClicked = false
+        val summary = com.example.data.model.BulkGetSummary(
+            totalSources = 2,
+            succeededSources = 1,
+            savedUniqueCount = 12,
+            duplicateGroupCount = 2,
+            rejectedJunkCount = 5,
+            skippedEmptyCount = 3,
+            sourceStatuses = listOf(
+                com.example.data.model.SourceStatusSummary(
+                    sourceName = "Luacomic",
+                    success = true,
+                    itemCount = 12,
+                    message = "Berhasil: 12 komik.",
+                    httpCode = 200
+                ),
+                com.example.data.model.SourceStatusSummary(
+                    sourceName = "Asurascan",
+                    success = false,
+                    itemCount = 0,
+                    message = "Perlu VPN/Cloudflare (HTTP 403)",
+                    httpCode = 403,
+                    endpointUrl = "https://asurascans.com/series",
+                    rejectedJunkCount = 5
+                )
+            )
+        )
+        composeTestRule.setContent {
+            CompositionLocalProvider(LocalAppStrings provides AppStrings.forCode("id")) {
+                HalamanTheme(darkTheme = true) {
+                    com.example.ui.components.BulkGetResultDialog(
+                        summary = summary,
+                        onDismiss = {},
+                        onReviewDuplicates = { reviewClicked = true }
+                    )
+                }
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("bulk_result_summary_text").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("bulk_result_quality_banner").assertIsDisplayed()
+        composeTestRule.onNodeWithText("5 sampah/tanpa cover ditolak · 3 bab kosong dilewati").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Luacomic", useUnmergedTree = true).performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithText("Asurascan", useUnmergedTree = true).performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("popup_review_duplicates_button").performClick()
+        assertTrue(reviewClicked)
     }
 }

@@ -54,6 +54,7 @@ import com.example.R
 import com.example.core.LocalAppStrings
 import com.example.data.model.BookmarkType
 import com.example.data.model.ReadingShelfStatus
+import com.example.ui.components.DeleteAllReadingsDialog
 import com.example.ui.components.EditorialTitleText
 import com.example.ui.components.FloatingTopBarSurface
 import com.example.ui.components.GlobeLanguageButton
@@ -77,12 +78,14 @@ fun LibraryScreen(
     onDeleteBookmark: (String) -> Unit,
     onDeleteOffline: (String) -> Unit,
     onSyncAll: () -> Unit,
-    onToggleLanguage: () -> Unit
+    onToggleLanguage: () -> Unit,
+    onDeleteAllReadings: () -> Unit = {}
 ) {
     val strings = LocalAppStrings.current
     val isEn = strings.langCode == "en"
     var activeTab by remember { mutableStateOf(LibraryTab.FAVORITES) }
     var selectedShelfFilter by remember { mutableStateOf<ReadingShelfStatus?>(null) }
+    var showDeleteAllDialog by remember { mutableStateOf(false) }
 
     val allShelvedBooks = remember(state.library) {
         state.library.filter { it.favorite || it.readingShelfStatus() != ReadingShelfStatus.NONE }
@@ -120,10 +123,28 @@ fun LibraryScreen(
                     secondary = "$totalCount item",
                     modifier = Modifier.weight(1f)
                 )
-                GlobeLanguageButton(
-                    langCode = strings.langCode,
-                    onClick = onToggleLanguage
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (state.library.isNotEmpty()) {
+                        IconButton(
+                            onClick = { showDeleteAllDialog = true },
+                            enabled = !state.isSyncingSources,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("library_delete_all_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteOutline,
+                                contentDescription = if (isEn) "Delete all readings" else "Hapus semua bacaan",
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                    }
+                    GlobeLanguageButton(
+                        langCode = strings.langCode,
+                        onClick = onToggleLanguage
+                    )
+                }
             }
         }
 
@@ -419,6 +440,18 @@ fun LibraryScreen(
                 }
             }
         }
+    }
+
+    if (showDeleteAllDialog) {
+        DeleteAllReadingsDialog(
+            totalCount = state.library.size,
+            isEn = isEn,
+            onConfirm = {
+                showDeleteAllDialog = false
+                onDeleteAllReadings()
+            },
+            onDismiss = { showDeleteAllDialog = false }
+        )
     }
 }
 

@@ -40,7 +40,9 @@ import java.util.Date
 import java.util.Locale
 import com.example.core.AppStrings
 import com.example.core.LocalAppStrings
+import com.example.core.NetworkImageLoader
 import com.example.core.configureAppCheck
+import com.example.data.model.ProgressLinePosition
 import com.example.data.model.ReaderSurfaceMode
 import com.example.data.model.ThemeScheduleMode
 import com.example.data.preferences.ReaderPreferencesRepository
@@ -75,6 +77,7 @@ class MainActivity : ComponentActivity() {
 
         // STEP 1: Configure App Check with launch intent before UI, ViewModels, or Firebase calls
         configureAppCheck(this, intent)
+        NetworkImageLoader.ensureInstalled(applicationContext)
 
         enableEdgeToEdge()
         setContent {
@@ -304,7 +307,10 @@ private fun HalamanAuthenticatedApp(
                                 onToggleSourceEnabled = vm::toggleSourceEnabled,
                                 onRemoveRecentSearch = vm::removeRecentSearch,
                                 onClearRecentSearches = vm::clearRecentSearches,
-                                onRequestFetchConfirmation = { vm.requestFetchConfirmation() }
+                                onRequestFetchConfirmation = { vm.requestFetchConfirmation() },
+                                onRequestFetchNewWithGenre = { genre -> vm.requestFetchConfirmation(targetGenre = genre) },
+                                onReloadSavedReadings = vm::reloadSavedReadings,
+                                onDeleteAllReadings = vm::deleteAllReadings
                             )
                         }
 
@@ -325,7 +331,8 @@ private fun HalamanAuthenticatedApp(
                                 onDeleteBookmark = vm::deleteBookmark,
                                 onDeleteOffline = vm::deleteOfflineChapter,
                                 onSyncAll = { vm.requestFetchConfirmation() },
-                                onToggleLanguage = vm::toggleAppLanguage
+                                onToggleLanguage = vm::toggleAppLanguage,
+                                onDeleteAllReadings = vm::deleteAllReadings
                             )
                         }
 
@@ -388,22 +395,15 @@ private fun HalamanAuthenticatedApp(
                             ReaderScreen(
                                 readerState = readerState,
                                 prefs = state.preferences,
-                                appIsDark = isDarkNow,
                                 onBack = { currentRoute = ScreenRoute.Detail(route.manhwaId) },
                                 onPageChanged = vm::updateReaderPage,
-                                onFontSizeDelta = vm::adjustFontSize,
-                                onCycleSurface = {
-                                    val next = when (state.preferences.readerSurfaceMode) {
-                                        ReaderSurfaceMode.FOLLOW_APP -> ReaderSurfaceMode.WARM_CREAM
-                                        ReaderSurfaceMode.WARM_CREAM -> ReaderSurfaceMode.SEPIA
-                                        ReaderSurfaceMode.SEPIA -> ReaderSurfaceMode.DARK
-                                        ReaderSurfaceMode.DARK -> ReaderSurfaceMode.FOLLOW_APP
-                                    }
-                                    vm.setReaderSurface(next)
-                                },
                                 onSwitchChapter = vm::switchReaderChapter,
                                 onBookmarkPage = vm::bookmarkCurrentPage,
-                                onExitAndSave = vm::stopReaderTimerAndSave
+                                onExitAndSave = vm::stopReaderTimerAndSave,
+                                onContinuousReadingChange = vm::setContinuousReading,
+                                onAutoScrollSpeedChange = vm::setAutoScrollSpeed,
+                                onProgressLineChange = vm::setProgressLinePosition,
+                                onResetReaderSettings = vm::resetReaderSettings
                             )
                         }
                     }
@@ -466,10 +466,14 @@ private fun HalamanAuthenticatedApp(
             state.bulkGetSummary?.let { summary ->
                 BulkGetResultDialog(
                     summary = summary,
-                    onDismiss = vm::dismissBulkGetPopup,
+                    onDismiss = { vm.dismissBulkGetPopup(openDuplicatesIfPending = true) },
                     onReviewDuplicates = vm::openDuplicateReview,
-                    onRetry = { vm.requestFetchConfirmation() },
+                    onRetry = {
+                        vm.dismissBulkGetPopup(openDuplicatesIfPending = false)
+                        vm.requestFetchConfirmation()
+                    },
                     onOpenSources = {
+                        vm.dismissBulkGetPopup(openDuplicatesIfPending = false)
                         currentRoute = ScreenRoute.Explorer
                         showSourcesSheet = true
                     }

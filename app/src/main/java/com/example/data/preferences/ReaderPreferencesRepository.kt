@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.BuildConfig
+import com.example.data.model.ProgressLinePosition
 import com.example.data.model.ReaderPreferences
 import com.example.data.model.ReaderSurfaceMode
 import com.example.data.model.ThemeScheduleMode
@@ -34,6 +35,9 @@ class ReaderPreferencesRepository(private val context: Context) {
         val GITHUB_RELEASES_REPO = stringPreferencesKey("github_releases_repo")
         val RECENT_SEARCHES = stringPreferencesKey("recent_searches")
         val FETCH_PAGE_CURSORS = stringPreferencesKey("fetch_page_cursors")
+        val CONTINUOUS_READING = booleanPreferencesKey("continuous_reading")
+        val AUTO_SCROLL_SPEED = intPreferencesKey("auto_scroll_speed_px_per_sec")
+        val PROGRESS_LINE_POSITION = stringPreferencesKey("progress_line_position")
     }
 
     private val searchHistorySep = "|||"
@@ -66,7 +70,10 @@ class ReaderPreferencesRepository(private val context: Context) {
             chapterPageSize = (prefs[Keys.CHAPTER_PAGE_SIZE] ?: 20).coerceIn(10, 100),
             githubReleasesRepo = BuildConfig.GITHUB_RELEASES_REPO,
             recentSearches = parsedHistory,
-            fetchPageCursors = parsedCursors
+            fetchPageCursors = parsedCursors,
+            continuousReading = prefs[Keys.CONTINUOUS_READING] ?: false,
+            autoScrollSpeedPxPerSec = (prefs[Keys.AUTO_SCROLL_SPEED] ?: 180).coerceIn(60, 420),
+            progressLinePosition = ProgressLinePosition.fromRaw(prefs[Keys.PROGRESS_LINE_POSITION])
         )
     }
 
@@ -93,6 +100,26 @@ class ReaderPreferencesRepository(private val context: Context) {
 
     suspend fun setHideControlsOnScroll(enabled: Boolean) {
         context.halamanDataStore.edit { it[Keys.HIDE_CONTROLS_ON_SCROLL] = enabled }
+    }
+
+    suspend fun setContinuousReading(enabled: Boolean) {
+        context.halamanDataStore.edit { it[Keys.CONTINUOUS_READING] = enabled }
+    }
+
+    suspend fun setAutoScrollSpeed(pxPerSec: Int) {
+        context.halamanDataStore.edit { it[Keys.AUTO_SCROLL_SPEED] = pxPerSec.coerceIn(60, 420) }
+    }
+
+    suspend fun setProgressLinePosition(position: ProgressLinePosition) {
+        context.halamanDataStore.edit { it[Keys.PROGRESS_LINE_POSITION] = position.name }
+    }
+
+    suspend fun resetReaderSettings() {
+        context.halamanDataStore.edit {
+            it[Keys.CONTINUOUS_READING] = false
+            it[Keys.AUTO_SCROLL_SPEED] = 180
+            it[Keys.PROGRESS_LINE_POSITION] = ProgressLinePosition.BOTTOM.name
+        }
     }
 
     suspend fun setAppLanguage(langCode: String) {
@@ -151,6 +178,12 @@ class ReaderPreferencesRepository(private val context: Context) {
             prefs[Keys.FETCH_PAGE_CURSORS] = current.entries
                 .take(40)
                 .joinToString(cursorEntrySep) { "${it.key}$cursorKvSep${it.value}" }
+        }
+    }
+
+    suspend fun clearFetchPageCursors() {
+        context.halamanDataStore.edit { prefs ->
+            prefs.remove(Keys.FETCH_PAGE_CURSORS)
         }
     }
 

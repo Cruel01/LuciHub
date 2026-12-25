@@ -7,6 +7,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -14,6 +15,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -40,17 +42,20 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.automirrored.rounded.NavigateBefore
-import androidx.compose.material.icons.automirrored.rounded.NavigateNext
+import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
 import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.BrokenImage
 import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.FormatSize
+import androidx.compose.material.icons.rounded.ChevronLeft
+import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.OpenInBrowser
-import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.ZoomOutMap
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -67,18 +72,22 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -92,52 +101,78 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
+import coil.compose.SubcomposeAsyncImage
+import coil.compose.SubcomposeAsyncImageContent
 import coil.imageLoader
-import coil.request.ImageRequest
+import coil.network.HttpException
+import coil.request.CachePolicy
+import com.example.core.NetworkImageLoader
 import com.example.data.model.ChapterSummary
+import com.example.data.model.ProgressLinePosition
 import com.example.data.model.ReaderPreferences
-import com.example.data.model.ReaderSurfaceMode
 import com.example.ui.components.formatDurationIndonesian
-import com.example.ui.theme.DarkBackground
-import com.example.ui.theme.DarkTextPrimary
-import com.example.ui.theme.LightSurfaceCream
-import com.example.ui.theme.LightTextPrimary
-import com.example.ui.theme.SepiaBackground
-import com.example.ui.theme.SepiaText
 import com.example.viewmodel.ReaderSessionState
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.net.SocketTimeoutException
+import java.net.URI
+import java.net.UnknownHostException
+import javax.net.ssl.SSLException
 
 /**
- * Clean, distraction-free reader with floating anti-misclick controls:
- * - Auto-hides floating capsules during active scrolling so buttons are never accidentally tapped.
- * - Subtle unobtrusive pill remains accessible so users always know where controls live.
- * - Auto-resumes directly to the last saved page & scroll offset.
- * - Live font size adjustment, surface tones (Cream/Sepia/Dark), page bookmarking, & session timer.
+ * Clean, distraction-free reader for scanned manhwa panels:
+ * - Visible loading placeholders & tiny/broken image detection to eliminate blank black screens.
+ * - Built-in WebView fallback when a scanlation host enforces Cloudflare/JS rendering.
+ * - Horizontal floating bottom bar with Prev/Next chapter, Chapter List sheet, Auto-scroll,
+ *   and Reader Settings (continuous reading, auto-scroll speed, 5-position progress line).
  */
 @Composable
 fun ReaderScreen(
     readerState: ReaderSessionState,
     prefs: ReaderPreferences,
-    appIsDark: Boolean,
     onBack: () -> Unit,
     onPageChanged: (Int, Int) -> Unit,
-    onFontSizeDelta: (Float) -> Unit,
-    onCycleSurface: () -> Unit,
     onSwitchChapter: (ChapterSummary) -> Unit,
     onBookmarkPage: (String) -> Unit,
-    onExitAndSave: (Boolean) -> Unit
+    onExitAndSave: (Boolean) -> Unit,
+    onContinuousReadingChange: (Boolean) -> Unit = {},
+    onAutoScrollSpeedChange: (Int) -> Unit = {},
+    onProgressLineChange: (ProgressLinePosition) -> Unit = {},
+    onResetReaderSettings: () -> Unit = {}
 ) {
-    val currentOnExitAndSave by androidx.compose.runtime.rememberUpdatedState(onExitAndSave)
+    val currentOnExitAndSave by rememberUpdatedState(onExitAndSave)
     var exitSaved by remember(readerState.manhwa?.id) { mutableStateOf(false) }
 
+    var useWebViewMode by remember(readerState.activeChapter?.id) { mutableStateOf(false) }
+    var controlsVisible by remember { mutableStateOf(false) }
+    var showBookmarkDialog by remember { mutableStateOf(false) }
+    var showChapterSheet by remember { mutableStateOf(false) }
+    var showSettingsSheet by remember { mutableStateOf(false) }
+    var isAutoScrolling by remember(readerState.activeChapter?.id) { mutableStateOf(false) }
+    var zoomScale by remember(readerState.activeChapter?.id) { mutableFloatStateOf(1f) }
+    var panX by remember(readerState.activeChapter?.id) { mutableFloatStateOf(0f) }
+    var autoAdvancedFromChapterId by remember(readerState.manhwa?.id) { mutableStateOf<String?>(null) }
+
+    val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val uriHandler = LocalUriHandler.current
+
     BackHandler {
-        if (!exitSaved) {
-            exitSaved = true
-            currentOnExitAndSave(false)
+        when {
+            showSettingsSheet -> showSettingsSheet = false
+            showChapterSheet -> showChapterSheet = false
+            useWebViewMode -> useWebViewMode = false
+            else -> {
+                if (!exitSaved) {
+                    exitSaved = true
+                    currentOnExitAndSave(false)
+                }
+                onBack()
+            }
         }
-        onBack()
     }
 
     DisposableEffect(readerState.manhwa?.id) {
@@ -149,29 +184,37 @@ fun ReaderScreen(
         }
     }
 
-    var controlsVisible by remember { mutableStateOf(false) }
-    var showBookmarkDialog by remember { mutableStateOf(false) }
-    var zoomScale by remember(readerState.activeChapter?.id) { mutableFloatStateOf(1f) }
-    var panX by remember(readerState.activeChapter?.id) { mutableFloatStateOf(0f) }
-    val listState = rememberLazyListState()
-    val scope = rememberCoroutineScope()
-    val context = LocalContext.current
-
-    val (bgColor, fgColor) = when (prefs.readerSurfaceMode) {
-        ReaderSurfaceMode.WARM_CREAM -> LightSurfaceCream to LightTextPrimary
-        ReaderSurfaceMode.SEPIA -> SepiaBackground to SepiaText
-        ReaderSurfaceMode.DARK -> DarkBackground to DarkTextPrimary
-        ReaderSurfaceMode.FOLLOW_APP -> if (appIsDark) DarkBackground to DarkTextPrimary else LightSurfaceCream to LightTextPrimary
+    LaunchedEffect(context) {
+        NetworkImageLoader.ensureInstalled(context)
     }
 
-    // Prefetch first few panels of the preloaded next chapter into Coil's cache
-    LaunchedEffect(readerState.preloadedNextImageUrls) {
+    val bgColor = MaterialTheme.colorScheme.background
+    val fgColor = MaterialTheme.colorScheme.onBackground
+
+    val externalLink = readerState.activeChapter?.externalUrl?.takeIf { it.startsWith("http") }
+        ?: readerState.manhwa?.sourceUrls?.firstOrNull()?.takeIf { it.startsWith("http") }
+        ?: ""
+
+    val totalPages = readerState.pages.size.coerceAtLeast(1)
+    val chapterIdx = readerState.chapters.indexOfFirst { it.id == readerState.activeChapter?.id }
+    val prevChapter = if (chapterIdx >= 0 && chapterIdx < readerState.chapters.lastIndex) readerState.chapters[chapterIdx + 1] else null
+    val nextChapter = if (chapterIdx > 0) readerState.chapters[chapterIdx - 1] else null
+
+    val latestAutoScrolling by rememberUpdatedState(isAutoScrolling)
+    val latestSpeed by rememberUpdatedState(prefs.autoScrollSpeedPxPerSec)
+    val latestContinuous by rememberUpdatedState(prefs.continuousReading)
+    val latestNextChapter by rememberUpdatedState(nextChapter)
+
+    // Prefetch first few panels of the preloaded next chapter
+    LaunchedEffect(readerState.preloadedNextImageUrls, externalLink) {
         if (readerState.preloadedNextImageUrls.isNotEmpty()) {
             val loader = context.imageLoader
             readerState.preloadedNextImageUrls.forEach { url ->
-                val req = ImageRequest.Builder(context)
-                    .data(url)
-                    .build()
+                val req = NetworkImageLoader.buildImageRequest(
+                    context = context,
+                    imageUrl = url,
+                    sourceOrChapterUrl = externalLink
+                )
                 loader.enqueue(req)
             }
         }
@@ -185,15 +228,16 @@ fun ReaderScreen(
         }
     }
 
-    // Track visible page index & auto-hide floating controls while scrolling
+    // Auto-hide floating controls while actively scrolling
     LaunchedEffect(listState, prefs.hideControlsOnScroll) {
         snapshotFlow { listState.isScrollInProgress }.distinctUntilChanged().collect { scrolling ->
-            if (scrolling && prefs.hideControlsOnScroll && controlsVisible) {
+            if (scrolling && prefs.hideControlsOnScroll && controlsVisible && !isAutoScrolling) {
                 controlsVisible = false
             }
         }
     }
 
+    // Track visible page index
     LaunchedEffect(listState) {
         snapshotFlow {
             listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
@@ -204,10 +248,79 @@ fun ReaderScreen(
         }
     }
 
-    val totalPages = readerState.pages.size.coerceAtLeast(1)
-    val chapterIdx = readerState.chapters.indexOfFirst { it.id == readerState.activeChapter?.id }
-    val prevChapter = if (chapterIdx >= 0 && chapterIdx < readerState.chapters.lastIndex) readerState.chapters[chapterIdx + 1] else null
-    val nextChapter = if (chapterIdx > 0) readerState.chapters[chapterIdx - 1] else null
+    // Auto-scroll loop driven by frame clock (touching/dragging pauses immediately)
+    LaunchedEffect(isAutoScrolling, readerState.activeChapter?.id, useWebViewMode) {
+        if (!isAutoScrolling || useWebViewMode) return@LaunchedEffect
+        controlsVisible = false
+        var lastNanos = 0L
+        while (isActive && latestAutoScrolling) {
+            val deltaPx = withFrameNanos { frameNanos ->
+                if (lastNanos == 0L) {
+                    lastNanos = frameNanos
+                    0f
+                } else {
+                    val dtSec = ((frameNanos - lastNanos) / 1_000_000_000f).coerceIn(0f, 0.08f)
+                    lastNanos = frameNanos
+                    latestSpeed.coerceIn(60, 420) * dtSec
+                }
+            }
+            if (!listState.canScrollForward) {
+                isAutoScrolling = false
+                val targetNext = latestNextChapter
+                val activeId = readerState.activeChapter?.id
+                if (latestContinuous && targetNext != null && activeId != null && autoAdvancedFromChapterId != activeId) {
+                    autoAdvancedFromChapterId = activeId
+                    onSwitchChapter(targetNext)
+                }
+                break
+            }
+            if (deltaPx > 0f) {
+                listState.scrollBy(deltaPx)
+            }
+        }
+    }
+
+    // Manual continuous reading: auto-advance when user settles at bottom of chapter
+    LaunchedEffect(listState, prefs.continuousReading, readerState.activeChapter?.id, nextChapter?.id, useWebViewMode) {
+        if (!prefs.continuousReading || nextChapter == null || useWebViewMode || readerState.pages.isEmpty()) {
+            return@LaunchedEffect
+        }
+        snapshotFlow { !listState.canScrollForward && listState.firstVisibleItemIndex >= (readerState.pages.lastIndex - 1).coerceAtLeast(0) }
+            .distinctUntilChanged()
+            .collect { atEnd ->
+                val activeId = readerState.activeChapter?.id
+                if (atEnd && activeId != null && autoAdvancedFromChapterId != activeId && !isAutoScrolling) {
+                    delay(500L)
+                    if (!listState.canScrollForward && autoAdvancedFromChapterId != activeId) {
+                        autoAdvancedFromChapterId = activeId
+                        onSwitchChapter(nextChapter)
+                    }
+                }
+            }
+    }
+
+    val readProgress by remember(readerState.currentPageIndex, totalPages) {
+        derivedStateOf {
+            if (totalPages <= 1) 1f
+            else (readerState.currentPageIndex.toFloat() / (totalPages - 1).toFloat()).coerceIn(0f, 1f)
+        }
+    }
+
+    if (useWebViewMode && externalLink.isNotBlank()) {
+        ReaderWebViewFallback(
+            chapterUrl = externalLink,
+            chapterTitle = readerState.activeChapter?.title ?: readerState.manhwa?.title.orEmpty(),
+            onExitWebView = { useWebViewMode = false },
+            onBack = {
+                if (!exitSaved) {
+                    exitSaved = true
+                    currentOnExitAndSave(false)
+                }
+                onBack()
+            }
+        )
+        return
+    }
 
     Box(
         modifier = Modifier
@@ -215,15 +328,19 @@ fun ReaderScreen(
             .background(bgColor)
             .testTag("reader_surface")
     ) {
-        val uriHandler = LocalUriHandler.current
-        val externalLink = readerState.activeChapter?.externalUrl?.takeIf { it.startsWith("http") }
-            ?: readerState.manhwa?.sourceUrls?.firstOrNull()?.takeIf { it.startsWith("http") }
-            ?: ""
         if (readerState.loading) {
-            CircularProgressIndicator(
+            Column(
                 modifier = Modifier.align(Alignment.Center),
-                color = MaterialTheme.colorScheme.primary
-            )
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                Text(
+                    text = "Memuat bab...",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
         } else if (readerState.pages.isEmpty()) {
             Surface(
                 shape = RoundedCornerShape(24.dp),
@@ -251,39 +368,59 @@ fun ReaderScreen(
                         textAlign = TextAlign.Center
                     )
                     Text(
-                        text = "Situs sumber kemungkinan melindungi halaman gambar dengan JavaScript/Cloudflare. Kamu tetap bisa membuka bab asli langsung di browser agar tampil sebagai manhwa penuh.",
+                        text = "Situs sumber mungkin memakai proteksi Cloudflare/JavaScript. Kamu bisa langsung membuka bab ini dengan Mode WebView di dalam aplikasi.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center
                     )
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         if (externalLink.isNotBlank()) {
                             Button(
-                                onClick = { runCatching { uriHandler.openUri(externalLink) } },
+                                onClick = { useWebViewMode = true },
                                 shape = RoundedCornerShape(50.dp),
                                 modifier = Modifier
+                                    .fillMaxWidth()
                                     .height(48.dp)
-                                    .testTag("reader_open_browser_button")
+                                    .testTag("reader_open_webview_button")
                             ) {
-                                Icon(Icons.Rounded.OpenInBrowser, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Buka di Browser")
+                                Icon(Icons.Rounded.Language, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Buka Mode WebView")
                             }
                         }
-                        readerState.activeChapter?.let { active ->
-                            OutlinedButton(
-                                onClick = { onSwitchChapter(active) },
-                                shape = RoundedCornerShape(50.dp),
-                                modifier = Modifier
-                                    .height(48.dp)
-                                    .testTag("reader_retry_chapter_button")
-                            ) {
-                                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Coba Lagi")
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            readerState.activeChapter?.let { active ->
+                                OutlinedButton(
+                                    onClick = { onSwitchChapter(active) },
+                                    shape = RoundedCornerShape(50.dp),
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("reader_retry_chapter_button")
+                                ) {
+                                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Coba Lagi")
+                                }
+                            }
+                            if (externalLink.isNotBlank()) {
+                                OutlinedButton(
+                                    onClick = { runCatching { uriHandler.openUri(externalLink) } },
+                                    shape = RoundedCornerShape(50.dp),
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("reader_open_browser_button")
+                                ) {
+                                    Icon(Icons.Rounded.OpenInBrowser, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Browser")
+                                }
                             }
                         }
                     }
@@ -291,6 +428,10 @@ fun ReaderScreen(
             }
         } else {
             val density = LocalDensity.current
+            var reloadAllNonce by remember(readerState.activeChapter?.id) { mutableIntStateOf(0) }
+            val pageReloadNonces = remember(readerState.activeChapter?.id) { mutableStateMapOf<Int, Int>() }
+            val failedPageReasons = remember(readerState.activeChapter?.id) { mutableStateMapOf<Int, String>() }
+
             BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxSize()
@@ -304,7 +445,9 @@ fun ReaderScreen(
                         .pointerInput(readerState.activeChapter?.id) {
                             detectTapGestures(
                                 onTap = {
-                                    if (!listState.isScrollInProgress) {
+                                    if (latestAutoScrolling) {
+                                        isAutoScrolling = false
+                                    } else if (!listState.isScrollInProgress) {
                                         controlsVisible = !controlsVisible
                                     }
                                 },
@@ -322,6 +465,9 @@ fun ReaderScreen(
                         .pointerInput(readerState.activeChapter?.id, maxWidthPx) {
                             awaitEachGesture {
                                 awaitFirstDown(requireUnconsumed = false)
+                                if (latestAutoScrolling) {
+                                    isAutoScrolling = false
+                                }
                                 do {
                                     val event = awaitPointerEvent()
                                     val pressedCount = event.changes.count { it.pressed }
@@ -351,7 +497,7 @@ fun ReaderScreen(
                             scaleY = zoomScale
                             translationX = panX
                         },
-                    contentPadding = PaddingValues(top = 72.dp, bottom = 120.dp),
+                    contentPadding = PaddingValues(top = 72.dp, bottom = 140.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     if (readerState.pages.size in 1..2) {
@@ -371,7 +517,7 @@ fun ReaderScreen(
                                     verticalArrangement = Arrangement.spacedBy(10.dp)
                                 ) {
                                     Text(
-                                        text = "Hanya ${readerState.pages.size} gambar terdeteksi. Situs sumber mungkin memuat panel lewat JavaScript atau butuh verifikasi browser.",
+                                        text = "Hanya ${readerState.pages.size} panel terdeteksi. Jika isi bab tidak lengkap, coba Mode WebView di dalam aplikasi.",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSecondaryContainer
                                     )
@@ -381,19 +527,15 @@ fun ReaderScreen(
                                     ) {
                                         if (externalLink.isNotBlank()) {
                                             Button(
-                                                onClick = { runCatching { uriHandler.openUri(externalLink) } },
+                                                onClick = { useWebViewMode = true },
                                                 shape = RoundedCornerShape(50.dp),
                                                 modifier = Modifier
                                                     .height(48.dp)
-                                                    .testTag("reader_low_pages_browser_button")
+                                                    .testTag("reader_low_pages_webview_button")
                                             ) {
-                                                Icon(
-                                                    Icons.Rounded.OpenInBrowser,
-                                                    contentDescription = null,
-                                                    modifier = Modifier.size(18.dp)
-                                                )
+                                                Icon(Icons.Rounded.Language, contentDescription = null, modifier = Modifier.size(18.dp))
                                                 Spacer(modifier = Modifier.width(6.dp))
-                                                Text("Buka di Browser")
+                                                Text("Mode WebView")
                                             }
                                         }
                                         readerState.activeChapter?.let { active ->
@@ -404,11 +546,7 @@ fun ReaderScreen(
                                                     .height(48.dp)
                                                     .testTag("reader_low_pages_retry_button")
                                             ) {
-                                                Icon(
-                                                    Icons.Rounded.Refresh,
-                                                    contentDescription = null,
-                                                    modifier = Modifier.size(18.dp)
-                                                )
+                                                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                                                 Spacer(modifier = Modifier.width(6.dp))
                                                 Text("Coba Lagi")
                                             }
@@ -419,17 +557,180 @@ fun ReaderScreen(
                         }
                     }
 
-                    itemsIndexed(readerState.pages, key = { idx, _ -> "${readerState.activeChapter?.id}_$idx" }) { idx, page ->
-                        if (!page.imageUrl.isNullOrBlank()) {
-                            AsyncImage(
-                                model = page.imageUrl,
-                                contentDescription = "Halaman ${idx + 1}",
-                                contentScale = ContentScale.FillWidth,
+                    if (failedPageReasons.isNotEmpty() && readerState.pages.size > 2) {
+                        item(key = "reader_image_error_banner") {
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = MaterialTheme.colorScheme.errorContainer,
+                                tonalElevation = 2.dp,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .widthIn(max = 760.dp)
-                                    .heightIn(min = 240.dp)
-                            )
+                                    .widthIn(max = 560.dp)
+                                    .padding(horizontal = 16.dp, vertical = 10.dp)
+                                    .testTag("reader_image_error_banner")
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(14.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Text(
+                                        text = "${failedPageReasons.size} dari ${readerState.pages.size} panel gagal dimuat. Server gambar mungkin memblokir hotlink atau perlu WebView.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer
+                                    )
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Button(
+                                            onClick = {
+                                                failedPageReasons.clear()
+                                                reloadAllNonce++
+                                            },
+                                            shape = RoundedCornerShape(50.dp),
+                                            modifier = Modifier
+                                                .height(48.dp)
+                                                .testTag("reader_reload_all_images_button")
+                                        ) {
+                                            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text("Muat Ulang")
+                                        }
+                                        if (externalLink.isNotBlank()) {
+                                            OutlinedButton(
+                                                onClick = { useWebViewMode = true },
+                                                shape = RoundedCornerShape(50.dp),
+                                                modifier = Modifier
+                                                    .height(48.dp)
+                                                    .testTag("reader_error_banner_webview_button")
+                                            ) {
+                                                Icon(Icons.Rounded.Language, contentDescription = null, modifier = Modifier.size(18.dp))
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                Text("WebView")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    itemsIndexed(readerState.pages, key = { idx, _ -> "${readerState.activeChapter?.id}_$idx" }) { idx, page ->
+                        val imageUrl = page.imageUrl
+                        if (!imageUrl.isNullOrBlank()) {
+                            val retryToken = reloadAllNonce + (pageReloadNonces[idx] ?: 0)
+                            val request = remember(imageUrl, externalLink, retryToken) {
+                                val baseReq = NetworkImageLoader.buildImageRequest(
+                                    context = context,
+                                    imageUrl = imageUrl,
+                                    sourceOrChapterUrl = externalLink
+                                )
+                                if (retryToken > 0) {
+                                    baseReq.newBuilder()
+                                        .memoryCachePolicy(CachePolicy.WRITE_ONLY)
+                                        .diskCachePolicy(CachePolicy.WRITE_ONLY)
+                                        .build()
+                                } else {
+                                    baseReq
+                                }
+                            }
+                            val flaggedTiny = failedPageReasons[idx] != null && failedPageReasons[idx]?.contains("kosong", true) == true
+                            if (flaggedTiny) {
+                                ReaderPageErrorCard(
+                                    pageNumber = idx + 1,
+                                    reason = failedPageReasons[idx].orEmpty(),
+                                    externalLink = externalLink,
+                                    testTagSuffix = "$idx",
+                                    onRetry = {
+                                        failedPageReasons.remove(idx)
+                                        pageReloadNonces[idx] = (pageReloadNonces[idx] ?: 0) + 1
+                                    },
+                                    onOpenWebView = { useWebViewMode = true }
+                                )
+                            } else {
+                                SubcomposeAsyncImage(
+                                    model = request,
+                                    contentDescription = "Halaman ${idx + 1}",
+                                    contentScale = ContentScale.FillWidth,
+                                    onLoading = {
+                                        failedPageReasons.remove(idx)
+                                    },
+                                    onSuccess = { state ->
+                                        val drawable = state.result.drawable
+                                        val w = drawable.intrinsicWidth
+                                        val h = drawable.intrinsicHeight
+                                        if (w in 1..20 && h in 1..20) {
+                                            failedPageReasons[idx] = "Server mengirim gambar kosong/placeholder (${w}×${h}px)."
+                                        } else {
+                                            failedPageReasons.remove(idx)
+                                        }
+                                    },
+                                    onError = { errorState ->
+                                        failedPageReasons[idx] = formatReaderImageError(
+                                            throwable = errorState.result.throwable,
+                                            imageUrl = imageUrl
+                                        )
+                                    },
+                                    loading = {
+                                        Surface(
+                                            shape = RoundedCornerShape(14.dp),
+                                            color = MaterialTheme.colorScheme.surfaceVariant,
+                                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .widthIn(max = 760.dp)
+                                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                                                .height(320.dp)
+                                                .testTag("reader_page_loading_$idx")
+                                        ) {
+                                            Column(
+                                                modifier = Modifier.fillMaxSize(),
+                                                horizontalAlignment = Alignment.CenterHorizontally,
+                                                verticalArrangement = Arrangement.Center
+                                            ) {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier.size(30.dp),
+                                                    color = MaterialTheme.colorScheme.primary,
+                                                    strokeWidth = 2.5.dp
+                                                )
+                                                Spacer(modifier = Modifier.height(10.dp))
+                                                Text(
+                                                    text = "Memuat halaman ${idx + 1}...",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                        }
+                                    },
+                                    error = { errorState ->
+                                        val reason = formatReaderImageError(
+                                            throwable = errorState.result.throwable,
+                                            imageUrl = imageUrl
+                                        )
+                                        ReaderPageErrorCard(
+                                            pageNumber = idx + 1,
+                                            reason = reason,
+                                            externalLink = externalLink,
+                                            testTagSuffix = "$idx",
+                                            onRetry = {
+                                                failedPageReasons.remove(idx)
+                                                pageReloadNonces[idx] = (pageReloadNonces[idx] ?: 0) + 1
+                                            },
+                                            onOpenWebView = { useWebViewMode = true }
+                                        )
+                                    },
+                                    success = {
+                                        SubcomposeAsyncImageContent(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .widthIn(max = 760.dp)
+                                        )
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .widthIn(max = 760.dp)
+                                )
+                            }
                         } else if (!page.textParagraph.isNullOrBlank()) {
                             Surface(
                                 color = Color.Transparent,
@@ -442,13 +743,13 @@ fun ReaderScreen(
                                     Text(
                                         text = "Halaman ${idx + 1}",
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = fgColor.copy(alpha = 0.45f)
+                                        color = fgColor.copy(alpha = 0.5f)
                                     )
                                     Text(
                                         text = page.textParagraph,
                                         style = MaterialTheme.typography.bodyLarge.copy(
-                                            fontSize = prefs.readerFontSizeSp.sp,
-                                            lineHeight = (prefs.readerFontSizeSp * 1.55f).sp
+                                            fontSize = 17.sp,
+                                            lineHeight = 26.sp
                                         ),
                                         color = fgColor
                                     )
@@ -499,9 +800,55 @@ fun ReaderScreen(
             }
         }
 
+        // Configurable 5-position Progress Line overlay
+        ReaderProgressIndicatorOverlay(
+            position = prefs.progressLinePosition,
+            progress = readProgress
+        )
+
+        // Floating auto-scroll active pill (tap to pause)
+        AnimatedVisibility(
+            visible = isAutoScrolling && !controlsVisible,
+            enter = fadeIn(spring()),
+            exit = fadeOut(spring()),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .windowInsetsPadding(WindowInsets.statusBars)
+                .padding(top = 14.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(50.dp),
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.94f),
+                shadowElevation = 6.dp,
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(50.dp))
+                    .clickable { isAutoScrolling = false }
+                    .testTag("reader_autoscroll_active_pill")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Pause,
+                        contentDescription = "Jeda auto-scroll",
+                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = "Auto-scroll ${prefs.autoScrollSpeedPxPerSec} px/s · Ketuk jeda",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                    )
+                }
+            }
+        }
+
         // Floating zoom indicator/reset pill while zoomed in
         AnimatedVisibility(
-            visible = zoomScale > 1.05f && !controlsVisible,
+            visible = zoomScale > 1.05f && !controlsVisible && !isAutoScrolling,
             enter = fadeIn(spring()),
             exit = fadeOut(spring()),
             modifier = Modifier
@@ -554,15 +901,19 @@ fun ReaderScreen(
         ) {
             Surface(
                 shape = RoundedCornerShape(50.dp),
-                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f),
+                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
                 shadowElevation = 4.dp,
                 modifier = Modifier
+                    .heightIn(min = 48.dp)
                     .clip(RoundedCornerShape(50.dp))
-                    .clickable { controlsVisible = true }
+                    .clickable {
+                        isAutoScrolling = false
+                        controlsVisible = true
+                    }
                     .testTag("reader_show_controls_pill")
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
@@ -607,7 +958,10 @@ fun ReaderScreen(
                 ) {
                     IconButton(
                         onClick = {
-                            onExitAndSave(false)
+                            if (!exitSaved) {
+                                exitSaved = true
+                                currentOnExitAndSave(false)
+                            }
                             onBack()
                         },
                         modifier = Modifier.testTag("reader_back_button")
@@ -629,7 +983,9 @@ fun ReaderScreen(
                                 text = readerState.activeChapter?.title.orEmpty(),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
                             )
                             Icon(
                                 Icons.Rounded.Schedule,
@@ -658,7 +1014,7 @@ fun ReaderScreen(
             }
         }
 
-        // Floating Bottom Anti-Misclick Control Capsule
+        // Redesigned Horizontal Floating Bottom Capsule (no theme/font controls)
         AnimatedVisibility(
             visible = controlsVisible,
             enter = slideInVertically(spring()) { it } + fadeIn(),
@@ -707,65 +1063,152 @@ fun ReaderScreen(
                         )
                     }
 
-                    // Generously spaced >=48dp actions
+                    // Theme-matched >=48dp actions: Prev, Next, Chapter List, Auto-scroll, Settings
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
                             IconButton(
                                 onClick = { if (prevChapter != null) onSwitchChapter(prevChapter) },
-                                enabled = prevChapter != null
+                                enabled = prevChapter != null,
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (prevChapter != null) MaterialTheme.colorScheme.surfaceVariant
+                                        else Color.Transparent
+                                    )
+                                    .testTag("reader_prev_chapter_button")
                             ) {
-                                Icon(Icons.AutoMirrored.Rounded.NavigateBefore, contentDescription = "Bab sebelumnya")
+                                Icon(
+                                    Icons.Rounded.ChevronLeft,
+                                    contentDescription = "Bab sebelumnya",
+                                    tint = if (prevChapter != null) {
+                                        MaterialTheme.colorScheme.onSurface
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)
+                                    }
+                                )
                             }
                             IconButton(
                                 onClick = { if (nextChapter != null) onSwitchChapter(nextChapter) },
-                                enabled = nextChapter != null
+                                enabled = nextChapter != null,
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (nextChapter != null) MaterialTheme.colorScheme.surfaceVariant
+                                        else Color.Transparent
+                                    )
+                                    .testTag("reader_next_chapter_button")
                             ) {
-                                Icon(Icons.AutoMirrored.Rounded.NavigateNext, contentDescription = "Bab berikutnya")
+                                Icon(
+                                    Icons.Rounded.ChevronRight,
+                                    contentDescription = "Bab berikutnya",
+                                    tint = if (nextChapter != null) {
+                                        MaterialTheme.colorScheme.onSurface
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)
+                                    }
+                                )
                             }
                         }
 
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            IconButton(
-                                onClick = { onFontSizeDelta(-1f) },
-                                modifier = Modifier.testTag("reader_font_decrease")
-                            ) {
-                                Text("A-", style = MaterialTheme.typography.titleSmall)
-                            }
-                            Icon(
-                                Icons.Rounded.FormatSize,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            IconButton(
-                                onClick = { onFontSizeDelta(1f) },
-                                modifier = Modifier.testTag("reader_font_increase")
-                            ) {
-                                Text("A+", style = MaterialTheme.typography.titleSmall)
-                            }
-                        }
-
-                        IconButton(
-                            onClick = onCycleSurface,
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.primaryContainer)
-                                .testTag("reader_surface_toggle")
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Icon(
-                                Icons.Rounded.Palette,
-                                contentDescription = "Ganti tema layar baca",
-                                tint = MaterialTheme.colorScheme.onPrimaryContainer
-                            )
+                            IconButton(
+                                onClick = { showChapterSheet = true },
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.surfaceVariant)
+                                    .testTag("reader_chapters_button")
+                            ) {
+                                Icon(
+                                    Icons.AutoMirrored.Rounded.FormatListBulleted,
+                                    contentDescription = "Daftar bab",
+                                    tint = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+
+                            IconButton(
+                                onClick = { isAutoScrolling = !isAutoScrolling },
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (isAutoScrolling) MaterialTheme.colorScheme.primary
+                                        else MaterialTheme.colorScheme.surfaceVariant
+                                    )
+                                    .testTag("reader_autoscroll_button")
+                            ) {
+                                Icon(
+                                    imageVector = if (isAutoScrolling) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                    contentDescription = if (isAutoScrolling) "Jeda auto-scroll" else "Mulai auto-scroll",
+                                    tint = if (isAutoScrolling) {
+                                        MaterialTheme.colorScheme.onPrimary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface
+                                    }
+                                )
+                            }
+
+                            IconButton(
+                                onClick = { showSettingsSheet = true },
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.primaryContainer)
+                                    .testTag("reader_settings_button")
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Tune,
+                                    contentDescription = "Pengaturan baca",
+                                    tint = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                            }
                         }
                     }
                 }
             }
         }
+    }
+
+    if (showChapterSheet) {
+        ReaderChapterPickerSheet(
+            chapters = readerState.chapters,
+            activeChapterId = readerState.activeChapter?.id,
+            onSelectChapter = { ch ->
+                showChapterSheet = false
+                if (ch.id != readerState.activeChapter?.id) {
+                    onSwitchChapter(ch)
+                }
+            },
+            onDismiss = { showChapterSheet = false }
+        )
+    }
+
+    if (showSettingsSheet) {
+        ReaderSettingsSheet(
+            prefs = prefs,
+            isAutoScrolling = isAutoScrolling,
+            hasExternalUrl = externalLink.isNotBlank(),
+            useWebViewMode = useWebViewMode,
+            onToggleContinuousReading = onContinuousReadingChange,
+            onToggleAutoScroll = { isAutoScrolling = !isAutoScrolling },
+            onAutoScrollSpeedChange = onAutoScrollSpeedChange,
+            onProgressLineChange = onProgressLineChange,
+            onToggleWebViewMode = { useWebViewMode = !useWebViewMode },
+            onReset = onResetReaderSettings,
+            onDismiss = { showSettingsSheet = false }
+        )
     }
 
     if (showBookmarkDialog) {
@@ -794,5 +1237,100 @@ fun ReaderScreen(
                 TextButton(onClick = { showBookmarkDialog = false }) { Text("Batal") }
             }
         )
+    }
+}
+
+@Composable
+private fun ReaderPageErrorCard(
+    pageNumber: Int,
+    reason: String,
+    externalLink: String,
+    testTagSuffix: String,
+    onRetry: () -> Unit,
+    onOpenWebView: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        modifier = Modifier
+            .fillMaxWidth()
+            .widthIn(max = 720.dp)
+            .padding(horizontal = 16.dp, vertical = 8.dp)
+            .testTag("reader_page_error_card_$testTagSuffix")
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.BrokenImage,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.error,
+                modifier = Modifier.size(30.dp)
+            )
+            Text(
+                text = "Halaman $pageNumber gagal dimuat",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+                textAlign = TextAlign.Center
+            )
+            Text(
+                text = reason,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center
+            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedButton(
+                    onClick = onRetry,
+                    shape = RoundedCornerShape(50.dp),
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("reader_page_retry_$testTagSuffix")
+                ) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Muat Ulang")
+                }
+                if (externalLink.isNotBlank()) {
+                    Button(
+                        onClick = onOpenWebView,
+                        shape = RoundedCornerShape(50.dp),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("reader_page_webview_$testTagSuffix")
+                    ) {
+                        Icon(Icons.Rounded.Language, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("WebView")
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun formatReaderImageError(throwable: Throwable?, imageUrl: String): String {
+    val host = runCatching { URI(imageUrl).host.orEmpty() }.getOrDefault("")
+    val hostSuffix = if (host.isNotBlank()) " ($host)" else ""
+    return when (throwable) {
+        is HttpException -> when (val code = throwable.response.code) {
+            403 -> "Ditolak server / proteksi hotlink (HTTP 403)$hostSuffix"
+            404 -> "Gambar tidak ditemukan (HTTP 404)$hostSuffix"
+            429 -> "Terlalu banyak permintaan ke CDN (HTTP 429)$hostSuffix"
+            503 -> "Proteksi Cloudflare / server sibuk (HTTP 503)$hostSuffix"
+            else -> "Gagal unduh gambar (HTTP $code)$hostSuffix"
+        }
+        is SocketTimeoutException -> "Koneksi ke server gambar timeout$hostSuffix"
+        is UnknownHostException -> "Domain gambar tidak dapat dijangkau$hostSuffix"
+        is SSLException -> "Koneksi SSL ke server gambar diblokir/gagal$hostSuffix"
+        else -> {
+            val raw = throwable?.localizedMessage?.take(90).orEmpty()
+            if (raw.isNotBlank()) "$raw$hostSuffix" else "Gagal memuat gambar$hostSuffix"
+        }
     }
 }
