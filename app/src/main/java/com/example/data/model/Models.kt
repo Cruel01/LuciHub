@@ -323,7 +323,8 @@ data class ReaderPreferences(
     val appLanguage: String = "id",
     val chapterPageSize: Int = 20,
     val githubReleasesRepo: String = "",
-    val recentSearches: List<String> = emptyList()
+    val recentSearches: List<String> = emptyList(),
+    val fetchPageCursors: Map<String, Int> = emptyMap()
 )
 
 data class BatchDownloadState(
@@ -525,7 +526,20 @@ data class BulkGetSummary(
     val savedUniqueCount: Int,
     val duplicateGroupCount: Int,
     val sourceStatuses: List<SourceStatusSummary>,
-    val targetGenre: String = ""
+    val targetGenre: String = "",
+    val newlyAddedCount: Int = savedUniqueCount,
+    val updatedCount: Int = 0,
+    val reachedEndSources: List<String> = emptyList(),
+    val nextPageCursors: Map<String, Int> = emptyMap()
+)
+
+data class PendingFetchRequest(
+    val sourcesSummary: String,
+    val sourceCount: Int,
+    val estimatedMaxItems: Int,
+    val wavePageLabel: String,
+    val targetGenre: String = "",
+    val selectedSourceIds: Set<String>? = null
 )
 
 data class DuplicateCandidate(

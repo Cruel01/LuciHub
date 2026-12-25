@@ -988,7 +988,6 @@ private fun LuaComicChapterRow(
     val relTime = remember(chapter.publishedAtMillis, isEn) {
         formatRelativeTime(chapter.publishedAtMillis, if (isEn) "en" else "id")
     }
-    val langCode = chapter.languageCode.uppercase().ifBlank { "ID" }.take(2)
 
     Surface(
         shape = RoundedCornerShape(18.dp),
@@ -1017,29 +1016,13 @@ private fun LuaComicChapterRow(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(
-                        text = mainLabel,
-                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Surface(
-                        shape = RoundedCornerShape(50.dp),
-                        color = if (langCode == "ID") MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface
-                    ) {
-                        Text(
-                            text = langCode,
-                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, fontWeight = FontWeight.Bold),
-                            color = if (langCode == "ID") MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
-                        )
-                    }
-                }
+                Text(
+                    text = mainLabel,
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
 
                 if (cleanSubtitle != null) {
                     Text(

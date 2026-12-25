@@ -61,8 +61,13 @@ data class SourceFetchResult(
     val success: Boolean,
     val httpCode: Int = 0,
     val endpointUrl: String = "",
-    val errorDetail: String = ""
+    val errorDetail: String = "",
+    val startPage: Int = 1,
+    val nextPageSuggestion: Int = startPage + 1,
+    val reachedEnd: Boolean = false
 )
+
+const val DEFAULT_WAVE_CAPACITY = 150
 
 class MultiSourceFetcher(
     private val client: OkHttpClient = OkHttpClient.Builder()
@@ -261,14 +266,15 @@ class MultiSourceFetcher(
 
     /**
      * Fetches selected sources concurrently (capped at 3 in-flight requests)
-     * with optional genre targeting and smooth item limits to avoid lag.
+     * using adaptive wave batching with per-source pagination cursors.
      */
     suspend fun fetchSourcesConcurrently(
         sources: List<ManhwaSource>,
         query: String = "",
         preferredLang: String = "id",
         targetGenre: String = "",
-        maxItemsPerSource: Int = 45
+        maxItemsPerSource: Int = DEFAULT_WAVE_CAPACITY,
+        pageBySourceId: Map<String, Int> = emptyMap()
     ): List<SourceFetchResult> = coroutineScope {
         val semaphore = Semaphore(3)
         sources.map { src ->
@@ -279,7 +285,8 @@ class MultiSourceFetcher(
                         query = query,
                         preferredLang = preferredLang,
                         targetGenre = targetGenre,
-                        maxItemsPerSource = maxItemsPerSource
+                        maxItemsPerSource = maxItemsPerSource,
+                        startPage = (pageBySourceId[src.id] ?: 1).coerceAtLeast(1)
                     )
                 }
             }
@@ -404,18 +411,20 @@ class MultiSourceFetcher(
         query: String = "",
         preferredLang: String = "id",
         targetGenre: String = "",
-        maxItemsPerSource: Int = 45,
-        lightweightSearch: Boolean = false
+        maxItemsPerSource: Int = DEFAULT_WAVE_CAPACITY,
+        lightweightSearch: Boolean = false,
+        startPage: Int = 1
     ): SourceFetchResult = withContext(Dispatchers.IO) {
         val isMangaDex = source.adapter() == AdapterType.MANGADEX ||
             source.baseUrl.contains("mangadex.org", ignoreCase = true)
+        val safePage = startPage.coerceAtLeast(1)
         when {
-            isMangaDex -> fetchMangaDex(source, query, preferredLang, targetGenre, maxItemsPerSource, lightweightSearch)
-            source.adapter() == AdapterType.HEAN_CMS -> fetchHeanCms(source, query, targetGenre, maxItemsPerSource, lightweightSearch)
-            source.adapter() == AdapterType.IKEN_CMS -> fetchIkenCms(source, query, targetGenre, maxItemsPerSource, lightweightSearch)
-            source.adapter() == AdapterType.ASURA_NEXT -> fetchAsuraNext(source, query, targetGenre, maxItemsPerSource, lightweightSearch)
-            source.adapter() == AdapterType.AUTO_GENERAL -> fetchGeneralWebsite(source, query, targetGenre, maxItemsPerSource, lightweightSearch)
-            source.adapter() == AdapterType.MADARA -> fetchMadara(source, query, targetGenre, maxItemsPerSource)
+            isMangaDex -> fetchMangaDex(source, query, preferredLang, targetGenre, maxItemsPerSource, lightweightSearch, safePage)
+            source.adapter() == AdapterType.HEAN_CMS -> fetchHeanCms(source, query, targetGenre, maxItemsPerSource, lightweightSearch, safePage)
+            source.adapter() == AdapterType.IKEN_CMS -> fetchIkenCms(source, query, targetGenre, maxItemsPerSource, lightweightSearch, safePage)
+            source.adapter() == AdapterType.ASURA_NEXT -> fetchAsuraNext(source, query, targetGenre, maxItemsPerSource, lightweightSearch, safePage)
+            source.adapter() == AdapterType.AUTO_GENERAL -> fetchGeneralWebsite(source, query, targetGenre, maxItemsPerSource, lightweightSearch, safePage)
+            source.adapter() == AdapterType.MADARA -> fetchMadara(source, query, targetGenre, maxItemsPerSource, safePage)
             source.adapter() == AdapterType.CUSTOM_JSON -> fetchCustomJson(source, query, targetGenre, maxItemsPerSource)
             else -> SourceFetchResult(
                 sourceId = source.id,
@@ -423,7 +432,10 @@ class MultiSourceFetcher(
                 items = emptyList(),
                 statusMessage = "Sumber manual.",
                 success = true,
-                endpointUrl = source.baseUrl
+                endpointUrl = source.baseUrl,
+                startPage = safePage,
+                nextPageSuggestion = 1,
+                reachedEnd = true
             )
         }
     }
@@ -433,11 +445,13 @@ class MultiSourceFetcher(
         query: String,
         preferredLang: String,
         targetGenre: String = "",
-        maxItemsPerSource: Int = 45,
-        lightweightSearch: Boolean = false
+        maxItemsPerSource: Int = DEFAULT_WAVE_CAPACITY,
+        lightweightSearch: Boolean = false,
+        startPage: Int = 1
     ): SourceFetchResult {
         var attemptedUrl = ""
         return try {
+            val safeStartPage = startPage.coerceAtLeast(1)
             val rawBase = normalizeBaseUrl(source.baseUrl).ifBlank { "https://api.mangadex.org" }
             val base = if (rawBase.contains("mangadex.org", ignoreCase = true) &&
                 !rawBase.contains("api.mangadex.org", ignoreCase = true)
@@ -448,15 +462,18 @@ class MultiSourceFetcher(
             }
             val encodedQuery = URLEncoder.encode(query.trim(), "UTF-8")
             val tagUuid = mangaDexGenreUuids[targetGenre.trim().lowercase()]
-            var offset = 0
-            val pageLimit = if (lightweightSearch) maxItemsPerSource.coerceIn(5, 15) else minOf(maxItemsPerSource.coerceIn(20, 60), 50)
-            val maxPages = if (lightweightSearch) 1 else 2
+            val pageLimit = if (lightweightSearch) maxItemsPerSource.coerceIn(5, 15) else minOf(maxItemsPerSource.coerceIn(25, 100), 50)
+            var offset = (safeStartPage - 1) * pageLimit
+            if (offset >= 9950) offset = 0
+            val maxPages = if (lightweightSearch) 1 else ((maxItemsPerSource + pageLimit - 1) / pageLimit).coerceIn(2, 4)
             val drafts = mutableListOf<FetchedManhwaDraft>()
             var lastCode = 0
             var lastUrl = source.baseUrl
             var pagesFetched = 0
+            var reachedEnd = false
 
             while (pagesFetched < maxPages && drafts.size < maxItemsPerSource) {
+                if (pagesFetched > 0) Thread.sleep(250L)
                 attemptedUrl = buildString {
                     append("$base/manga?limit=$pageLimit&offset=$offset&includes[]=cover_art&includes[]=author")
                     append("&contentRating[]=safe&contentRating[]=suggestive")
@@ -615,13 +632,17 @@ class MultiSourceFetcher(
             }
                 offset += pageLimit
                 pagesFetched++
-                if (data.length() < pageLimit) break
+                if (data.length() < pageLimit || offset >= 9950) {
+                    reachedEnd = true
+                    break
+                }
             }
             val uniqueDrafts = drafts
                 .distinctBy { it.externalId.ifBlank { it.normalizedKey } }
                 .filter { matchesTargetGenre(it, targetGenre) }
                 .take(maxItemsPerSource)
             val genreLabel = targetGenre.takeIf { it.isNotBlank() && !it.equals("semua", true) }?.let { " ($it)" }.orEmpty()
+            val nextPage = if (reachedEnd || (uniqueDrafts.isEmpty() && safeStartPage > 1)) 1 else safeStartPage + pagesFetched.coerceAtLeast(1)
             SourceFetchResult(
                 sourceId = source.id,
                 sourceName = source.name,
@@ -629,7 +650,10 @@ class MultiSourceFetcher(
                 statusMessage = "Ditemukan ${uniqueDrafts.size} manhwa$genreLabel dari MangaDex API.",
                 success = true,
                 httpCode = lastCode,
-                endpointUrl = lastUrl
+                endpointUrl = lastUrl,
+                startPage = safeStartPage,
+                nextPageSuggestion = nextPage,
+                reachedEnd = reachedEnd
             )
         } catch (e: Exception) {
             SourceFetchResult(
@@ -654,9 +678,11 @@ class MultiSourceFetcher(
         source: ManhwaSource,
         query: String,
         targetGenre: String = "",
-        maxItemsPerSource: Int = 45,
-        lightweightSearch: Boolean = false
+        maxItemsPerSource: Int = DEFAULT_WAVE_CAPACITY,
+        lightweightSearch: Boolean = false,
+        startPage: Int = 1
     ): SourceFetchResult {
+        val safeStartPage = startPage.coerceAtLeast(1)
         val cleanBase = normalizeBaseUrl(source.baseUrl)
         val hasGenreFilter = targetGenre.isNotBlank() && !targetGenre.equals("semua", true) && !targetGenre.equals("all", true)
         val genreSlug = targetGenre.trim().lowercase().replace(" ", "-")
@@ -693,12 +719,12 @@ class MultiSourceFetcher(
                     }
             }
 
-            // 1. HeanCMS / Comic REST API endpoints (paginated cleanly, early stop when cap reached)
-            val perPage = if (lightweightSearch) maxItemsPerSource.coerceIn(10, 18) else 60
+            // 1. HeanCMS / Comic REST API endpoints (adaptive wave pagination with polite pacing)
+            val perPage = if (lightweightSearch) maxItemsPerSource.coerceIn(10, 18) else 30
             val maxApiPages = when {
                 lightweightSearch -> 1
-                hasGenreFilter -> 4
-                else -> 2
+                hasGenreFilter -> 6
+                else -> ((maxItemsPerSource + perPage - 1) / perPage).coerceIn(3, 6)
             }
             val apiBaseCandidates = listOf(
                 if (!host.startsWith("api.")) "https://api.$host/query" else "",
@@ -707,14 +733,22 @@ class MultiSourceFetcher(
 
             var lastApiCode = 0
             var apiSucceeded = false
+            var apiPagesFetched = 0
+            var apiReachedEnd = false
             for (apiBase in apiBaseCandidates) {
                 var gotFromBase = false
-                for (page in 1..maxApiPages) {
+                for (offsetIdx in 0 until maxApiPages) {
+                    val page = safeStartPage + offsetIdx
                     if (collected.size >= maxItemsPerSource) break
+                    if (offsetIdx > 0) Thread.sleep(250L)
                     val url = "$apiBase?series_type=Comic&perPage=$perPage&page=$page${if (query.isNotBlank()) "&query_string=$enc" else ""}"
                     try {
                         val resp = executeGet(url, preferJson = true)
                         lastApiCode = resp.code
+                        if (resp.code == 429) {
+                            diagnostics.add("$apiBase: HTTP 429 (Rate limit)")
+                            break
+                        }
                         if (resp.code !in 200..299 || resp.body.isBlank()) {
                             val pathLabel = url.substringAfter(host).ifBlank { url }.take(34)
                             diagnostics.add("$pathLabel: HTTP ${resp.code}")
@@ -723,12 +757,19 @@ class MultiSourceFetcher(
                         val trimmed = resp.body.trimStart()
                         if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
                             val drafts = extractJsonCatalog(trimmed, source, cleanBase)
-                            if (drafts.isEmpty()) break
+                            if (drafts.isEmpty()) {
+                                if (apiPagesFetched > 0 || safeStartPage > 1) apiReachedEnd = true
+                                break
+                            }
                             gotFromBase = true
                             apiSucceeded = true
+                            apiPagesFetched++
                             homeUrl = resp.finalUrl
                             collectAll(drafts)
-                            if (drafts.size < 15) break
+                            if (drafts.size < minOf(perPage, 15)) {
+                                apiReachedEnd = true
+                                break
+                            }
                         } else {
                             break
                         }
@@ -742,10 +783,12 @@ class MultiSourceFetcher(
             }
 
             if (collected.isNotEmpty()) {
+                val nextPage = if (apiReachedEnd) 1 else safeStartPage + apiPagesFetched.coerceAtLeast(1)
                 return SourceFetchResult(
                     source.id, source.name, collected.values.take(maxItemsPerSource),
                     "Ditemukan ${collected.size} manhwa$genreLabel dari ${source.name}.",
-                    success = true, httpCode = if (lastApiCode > 0) lastApiCode else 200, endpointUrl = homeUrl
+                    success = true, httpCode = if (lastApiCode > 0) lastApiCode else 200, endpointUrl = homeUrl,
+                    startPage = safeStartPage, nextPageSuggestion = nextPage, reachedEnd = apiReachedEnd
                 )
             }
 
@@ -760,9 +803,9 @@ class MultiSourceFetcher(
 
             // 1b. Secondary JSON API endpoints
             val secondaryApiEndpoints = listOf(
-                "$cleanBase/wp-json/wp/v2/wp-manga?per_page=$perPage${if (query.isNotBlank()) "&search=$enc" else ""}",
-                "$cleanBase/api/comics${if (query.isNotBlank()) "?q=$enc" else ""}",
-                "$cleanBase/api/series${if (query.isNotBlank()) "?q=$enc" else ""}"
+                "$cleanBase/wp-json/wp/v2/wp-manga?per_page=${perPage.coerceAtMost(100)}&page=$safeStartPage${if (query.isNotBlank()) "&search=$enc" else ""}",
+                "$cleanBase/api/comics?page=$safeStartPage${if (query.isNotBlank()) "&q=$enc" else ""}",
+                "$cleanBase/api/series?page=$safeStartPage${if (query.isNotBlank()) "&q=$enc" else ""}"
             )
             for (url in secondaryApiEndpoints) {
                 if (collected.size >= maxItemsPerSource) break
@@ -786,7 +829,8 @@ class MultiSourceFetcher(
                 return SourceFetchResult(
                     source.id, source.name, collected.values.take(maxItemsPerSource),
                     "Ditemukan ${collected.size} manhwa$genreLabel dari ${source.name}.",
-                    success = true, httpCode = if (lastApiCode > 0) lastApiCode else 200, endpointUrl = homeUrl
+                    success = true, httpCode = if (lastApiCode > 0) lastApiCode else 200, endpointUrl = homeUrl,
+                    startPage = safeStartPage, nextPageSuggestion = safeStartPage + 1
                 )
             }
 
@@ -797,14 +841,18 @@ class MultiSourceFetcher(
                     "$cleanBase/?s=$enc",
                     "$cleanBase/series?search=$enc"
                 )
-                hasGenreFilter -> listOf(
+                hasGenreFilter -> listOfNotNull(
+                    if (safeStartPage > 1) "$cleanBase/comics?genre=$genreSlug&page=$safeStartPage" else null,
+                    if (safeStartPage > 1) "$cleanBase/series?genre=$genreSlug&page=$safeStartPage" else null,
                     "$cleanBase/comics?genre=$genreSlug",
                     "$cleanBase/series?genre=$genreSlug",
                     "$cleanBase/manga-genre/$genreSlug/",
                     "$cleanBase/series",
                     "$cleanBase/comics"
                 )
-                else -> listOf(
+                else -> listOfNotNull(
+                    if (safeStartPage > 1) "$cleanBase/series?page=$safeStartPage" else null,
+                    if (safeStartPage > 1) "$cleanBase/comics?page=$safeStartPage" else null,
                     cleanBase,
                     "$cleanBase/series",
                     "$cleanBase/comics"
@@ -926,8 +974,10 @@ class MultiSourceFetcher(
         query: String,
         targetGenre: String,
         maxItemsPerSource: Int,
-        lightweightSearch: Boolean
+        lightweightSearch: Boolean,
+        startPage: Int = 1
     ): HtmlFallbackOutcome {
+        val safePage = startPage.coerceAtLeast(1)
         val enc = URLEncoder.encode(query.trim(), "UTF-8")
         val hasGenreFilter = targetGenre.isNotBlank() && !targetGenre.equals("semua", true) && !targetGenre.equals("all", true)
         val genreSlug = targetGenre.trim().lowercase().replace(" ", "-")
@@ -937,14 +987,18 @@ class MultiSourceFetcher(
                 "$cleanBase/comics?q=$enc",
                 "$cleanBase/search?q=$enc"
             )
-            hasGenreFilter -> listOf(
+            hasGenreFilter -> listOfNotNull(
+                if (safePage > 1) "$cleanBase/comics?genre=$genreSlug&page=$safePage" else null,
+                if (safePage > 1) "$cleanBase/series?genre=$genreSlug&page=$safePage" else null,
                 "$cleanBase/comics?genre=$genreSlug",
                 "$cleanBase/series?genre=$genreSlug",
                 "$cleanBase/comics",
                 "$cleanBase/series",
                 cleanBase
             )
-            else -> listOf(
+            else -> listOfNotNull(
+                if (safePage > 1) "$cleanBase/comics?page=$safePage" else null,
+                if (safePage > 1) "$cleanBase/series?page=$safePage" else null,
                 "$cleanBase/comics",
                 "$cleanBase/series",
                 cleanBase
@@ -1021,9 +1075,11 @@ class MultiSourceFetcher(
         source: ManhwaSource,
         query: String,
         targetGenre: String = "",
-        maxItemsPerSource: Int = 45,
-        lightweightSearch: Boolean = false
+        maxItemsPerSource: Int = DEFAULT_WAVE_CAPACITY,
+        lightweightSearch: Boolean = false,
+        startPage: Int = 1
     ): SourceFetchResult {
+        val safeStartPage = startPage.coerceAtLeast(1)
         val cleanBase = normalizeBaseUrl(source.baseUrl)
         val hasGenreFilter = targetGenre.isNotBlank() && !targetGenre.equals("semua", true) && !targetGenre.equals("all", true)
         val genreLabel = if (hasGenreFilter) " ($targetGenre)" else ""
@@ -1039,11 +1095,11 @@ class MultiSourceFetcher(
             var lastUrl = cleanBase
             var cfCode = 0
             var cfUrl = ""
-            val perPage = if (lightweightSearch) maxItemsPerSource.coerceIn(10, 18) else 24
+            val perPage = if (lightweightSearch) maxItemsPerSource.coerceIn(10, 18) else 30
             val maxPages = when {
                 lightweightSearch -> 1
-                hasGenreFilter -> 5
-                else -> 3
+                hasGenreFilter -> 6
+                else -> ((maxItemsPerSource + perPage - 1) / perPage).coerceIn(3, 6)
             }
 
             // HeanCMS API endpoints (Luacomic, Valirscan): strict series_type=Comic + Iken /api/posts fallback
@@ -1055,11 +1111,15 @@ class MultiSourceFetcher(
             ).filter { it.isNotBlank() }
 
             var apiRespondedCleanly = false
+            var pagesFetched = 0
+            var reachedEnd = false
             for (apiBase in baseApiCandidates) {
                 var gotAnyFromThisApi = false
                 val shortLabel = apiBase.removePrefix("https://").removePrefix("http://").take(38)
-                for (page in 1..maxPages) {
+                for (offsetIdx in 0 until maxPages) {
+                    val page = safeStartPage + offsetIdx
                     if (collected.size >= maxItemsPerSource) break
+                    if (offsetIdx > 0) Thread.sleep(250L)
                     val url = if (apiBase.endsWith("/posts")) {
                         val searchParam = if (query.isNotBlank()) "&searchTerm=$enc" else ""
                         "$apiBase?page=$page&perPage=$perPage&isNovel=false$searchParam"
@@ -1078,16 +1138,25 @@ class MultiSourceFetcher(
                             diagnostics.add("$shortLabel: HTTP ${resp.code} (CF)")
                             break
                         }
+                        if (resp.code == 429) {
+                            diagnostics.add("$shortLabel: HTTP 429 (Rate limit)")
+                            break
+                        }
                         val trimmed = resp.body.trimStart()
                         if (resp.code in 200..299 && (trimmed.startsWith("{") || trimmed.startsWith("["))) {
                             val drafts = extractJsonCatalog(trimmed, source, cleanBase)
                                 .filter { !isNovelEntry(it.title, it.sourceUrl, it.rawTags) }
                             if (drafts.isEmpty()) {
-                                if (page == 1) diagnostics.add("$shortLabel: 0 item")
+                                if (page == safeStartPage && safeStartPage == 1) {
+                                    diagnostics.add("$shortLabel: 0 item")
+                                } else {
+                                    reachedEnd = true
+                                }
                                 break
                             }
                             apiRespondedCleanly = true
                             gotAnyFromThisApi = true
+                            pagesFetched++
                             drafts
                                 .filter { lightweightSearch || query.isBlank() || it.title.contains(query, ignoreCase = true) }
                                 .filter { matchesTargetGenre(it, targetGenre) }
@@ -1096,7 +1165,10 @@ class MultiSourceFetcher(
                                         collected.putIfAbsent(d.normalizedKey, d)
                                     }
                                 }
-                            if (drafts.size < 12) break
+                            if (drafts.size < minOf(perPage, 15)) {
+                                reachedEnd = true
+                                break
+                            }
                         } else {
                             diagnostics.add("$shortLabel: HTTP ${resp.code}")
                             break
@@ -1110,17 +1182,20 @@ class MultiSourceFetcher(
                 if (gotAnyFromThisApi || collected.isNotEmpty()) break
             }
             if (collected.isNotEmpty()) {
+                val nextPage = if (reachedEnd) 1 else safeStartPage + pagesFetched.coerceAtLeast(1)
                 return SourceFetchResult(
                     source.id, source.name, collected.values.take(maxItemsPerSource),
                     "Berhasil: ${collected.size} komik$genreLabel.",
-                    success = true, httpCode = if (lastCode > 0) lastCode else 200, endpointUrl = lastUrl
+                    success = true, httpCode = if (lastCode > 0) lastCode else 200, endpointUrl = lastUrl,
+                    startPage = safeStartPage, nextPageSuggestion = nextPage, reachedEnd = reachedEnd
                 )
             }
             if (apiRespondedCleanly) {
                 return SourceFetchResult(
                     source.id, source.name, emptyList(),
                     if (hasGenreFilter) "Tidak ada komik genre $targetGenre." else "Tidak ada hasil cocok.",
-                    success = true, httpCode = if (lastCode > 0) lastCode else 200, endpointUrl = lastUrl
+                    success = true, httpCode = if (lastCode > 0) lastCode else 200, endpointUrl = lastUrl,
+                    startPage = safeStartPage, nextPageSuggestion = 1, reachedEnd = true
                 )
             }
 
@@ -1132,7 +1207,8 @@ class MultiSourceFetcher(
                 query = query,
                 targetGenre = targetGenre,
                 maxItemsPerSource = maxItemsPerSource,
-                lightweightSearch = lightweightSearch
+                lightweightSearch = lightweightSearch,
+                startPage = safeStartPage
             )
             diagnostics.addAll(htmlFallback.diagnostics)
             if (htmlFallback.items.isNotEmpty()) {
@@ -1141,7 +1217,9 @@ class MultiSourceFetcher(
                     "Berhasil: ${htmlFallback.items.size} komik$genreLabel.",
                     success = true,
                     httpCode = if (htmlFallback.lastCode > 0) htmlFallback.lastCode else 200,
-                    endpointUrl = htmlFallback.lastUrl
+                    endpointUrl = htmlFallback.lastUrl,
+                    startPage = safeStartPage,
+                    nextPageSuggestion = safeStartPage + 1
                 )
             }
             if (cfCode == 0 && htmlFallback.cfCode > 0) {
@@ -1189,9 +1267,11 @@ class MultiSourceFetcher(
         source: ManhwaSource,
         query: String,
         targetGenre: String = "",
-        maxItemsPerSource: Int = 45,
-        lightweightSearch: Boolean = false
+        maxItemsPerSource: Int = DEFAULT_WAVE_CAPACITY,
+        lightweightSearch: Boolean = false,
+        startPage: Int = 1
     ): SourceFetchResult {
+        val safeStartPage = startPage.coerceAtLeast(1)
         val cleanBase = normalizeBaseUrl(source.baseUrl)
         val hasGenreFilter = targetGenre.isNotBlank() && !targetGenre.equals("semua", true) && !targetGenre.equals("all", true)
         val genreLabel = if (hasGenreFilter) " ($targetGenre)" else ""
@@ -1200,11 +1280,11 @@ class MultiSourceFetcher(
                 source.id, source.name, emptyList(), "URL tidak valid.", false, endpointUrl = source.baseUrl
             )
             val enc = URLEncoder.encode(query.trim(), "UTF-8")
-            val perPage = if (lightweightSearch) maxItemsPerSource.coerceIn(10, 18) else 24
+            val perPage = if (lightweightSearch) maxItemsPerSource.coerceIn(10, 18) else 30
             val maxPages = when {
                 lightweightSearch -> 1
-                hasGenreFilter -> 5
-                else -> 3
+                hasGenreFilter -> 6
+                else -> ((maxItemsPerSource + perPage - 1) / perPage).coerceIn(3, 6)
             }
             val collected = linkedMapOf<String, FetchedManhwaDraft>()
             val diagnostics = mutableListOf<String>()
@@ -1213,6 +1293,8 @@ class MultiSourceFetcher(
             var cfCode = 0
             var cfUrl = ""
             var apiRespondedCleanly = false
+            var pagesFetched = 0
+            var reachedEnd = false
 
             val endpoints = listOf(
                 "$cleanBase/api/posts",
@@ -1224,8 +1306,10 @@ class MultiSourceFetcher(
             for (ep in endpoints) {
                 var gotFromEp = false
                 val shortLabel = ep.removePrefix("https://").removePrefix("http://").take(38)
-                for (page in 1..maxPages) {
+                for (offsetIdx in 0 until maxPages) {
+                    val page = safeStartPage + offsetIdx
                     if (collected.size >= maxItemsPerSource) break
+                    if (offsetIdx > 0) Thread.sleep(250L)
                     val url = when {
                         ep.endsWith("/posts") -> {
                             val qParam = if (query.isNotBlank()) "&searchTerm=$enc" else ""
@@ -1248,16 +1332,25 @@ class MultiSourceFetcher(
                             diagnostics.add("$shortLabel: HTTP ${resp.code} (CF)")
                             break
                         }
+                        if (resp.code == 429) {
+                            diagnostics.add("$shortLabel: HTTP 429 (Rate limit)")
+                            break
+                        }
                         val trimmed = resp.body.trimStart()
                         if (resp.code in 200..299 && (trimmed.startsWith("{") || trimmed.startsWith("["))) {
                             val drafts = extractJsonCatalog(trimmed, source, cleanBase)
                                 .filter { !isNovelEntry(it.title, it.sourceUrl, it.rawTags) }
                             if (drafts.isEmpty()) {
-                                if (page == 1) diagnostics.add("$shortLabel: 0 item")
+                                if (page == safeStartPage && safeStartPage == 1) {
+                                    diagnostics.add("$shortLabel: 0 item")
+                                } else {
+                                    reachedEnd = true
+                                }
                                 break
                             }
                             apiRespondedCleanly = true
                             gotFromEp = true
+                            pagesFetched++
                             drafts
                                 .filter { lightweightSearch || query.isBlank() || it.title.contains(query, ignoreCase = true) }
                                 .filter { matchesTargetGenre(it, targetGenre) }
@@ -1266,7 +1359,10 @@ class MultiSourceFetcher(
                                         collected.putIfAbsent(d.normalizedKey, d)
                                     }
                                 }
-                            if (drafts.size < 12) break
+                            if (drafts.size < minOf(perPage, 15)) {
+                                reachedEnd = true
+                                break
+                            }
                         } else {
                             diagnostics.add("$shortLabel: HTTP ${resp.code}")
                             break
@@ -1280,17 +1376,20 @@ class MultiSourceFetcher(
             }
 
             if (collected.isNotEmpty()) {
+                val nextPage = if (reachedEnd) 1 else safeStartPage + pagesFetched.coerceAtLeast(1)
                 return SourceFetchResult(
                     source.id, source.name, collected.values.take(maxItemsPerSource),
                     "Berhasil: ${collected.size} komik$genreLabel.",
-                    success = true, httpCode = if (lastCode > 0) lastCode else 200, endpointUrl = lastUrl
+                    success = true, httpCode = if (lastCode > 0) lastCode else 200, endpointUrl = lastUrl,
+                    startPage = safeStartPage, nextPageSuggestion = nextPage, reachedEnd = reachedEnd
                 )
             }
             if (apiRespondedCleanly) {
                 return SourceFetchResult(
                     source.id, source.name, emptyList(),
                     if (hasGenreFilter) "Tidak ada komik genre $targetGenre." else "Tidak ada hasil cocok.",
-                    success = true, httpCode = if (lastCode > 0) lastCode else 200, endpointUrl = lastUrl
+                    success = true, httpCode = if (lastCode > 0) lastCode else 200, endpointUrl = lastUrl,
+                    startPage = safeStartPage, nextPageSuggestion = 1, reachedEnd = true
                 )
             }
 
@@ -1302,7 +1401,8 @@ class MultiSourceFetcher(
                 query = query,
                 targetGenre = targetGenre,
                 maxItemsPerSource = maxItemsPerSource,
-                lightweightSearch = lightweightSearch
+                lightweightSearch = lightweightSearch,
+                startPage = safeStartPage
             )
             diagnostics.addAll(htmlFallback.diagnostics)
             if (htmlFallback.items.isNotEmpty()) {
@@ -1311,7 +1411,9 @@ class MultiSourceFetcher(
                     "Berhasil: ${htmlFallback.items.size} komik$genreLabel.",
                     success = true,
                     httpCode = if (htmlFallback.lastCode > 0) htmlFallback.lastCode else 200,
-                    endpointUrl = htmlFallback.lastUrl
+                    endpointUrl = htmlFallback.lastUrl,
+                    startPage = safeStartPage,
+                    nextPageSuggestion = safeStartPage + 1
                 )
             }
             if (cfCode == 0 && htmlFallback.cfCode > 0) {
@@ -1359,21 +1461,27 @@ class MultiSourceFetcher(
         source: ManhwaSource,
         query: String,
         targetGenre: String = "",
-        maxItemsPerSource: Int = 45,
-        lightweightSearch: Boolean = false
+        maxItemsPerSource: Int = DEFAULT_WAVE_CAPACITY,
+        lightweightSearch: Boolean = false,
+        startPage: Int = 1
     ): SourceFetchResult {
+        val safeStartPage = startPage.coerceAtLeast(1)
         val cleanBase = normalizeBaseUrl(source.baseUrl)
         val hasGenreFilter = targetGenre.isNotBlank() && !targetGenre.equals("semua", true) && !targetGenre.equals("all", true)
         val genreLabel = if (hasGenreFilter) " ($targetGenre)" else ""
         return try {
             val enc = URLEncoder.encode(query.trim(), "UTF-8")
-            val maxPages = if (lightweightSearch) 1 else if (hasGenreFilter) 3 else 2
+            val maxPages = if (lightweightSearch) 1 else if (hasGenreFilter) 6 else ((maxItemsPerSource + 24) / 25).coerceIn(3, 6)
             val collected = linkedMapOf<String, FetchedManhwaDraft>()
             var lastCode = 0
             var lastUrl = cleanBase
+            var pagesFetched = 0
+            var reachedEnd = false
 
-            for (page in 1..maxPages) {
+            for (offsetIdx in 0 until maxPages) {
+                val page = safeStartPage + offsetIdx
                 if (collected.size >= maxItemsPerSource) break
+                if (offsetIdx > 0) Thread.sleep(250L)
                 val pageUrl = when {
                     query.isNotBlank() -> "$cleanBase/series?page=$page&name=$enc"
                     else -> "$cleanBase/series?page=$page&order=update"
@@ -1382,18 +1490,24 @@ class MultiSourceFetcher(
                 lastCode = resp.code
                 lastUrl = resp.finalUrl
                 if (isCloudflareChallenge(resp.code, resp.body)) {
-                    return SourceFetchResult(
-                        source.id, source.name, emptyList(),
-                        "Cloudflare / Anti-bot (HTTP ${resp.code})",
-                        success = false, httpCode = resp.code, endpointUrl = resp.finalUrl
-                    )
-                }
-                if (resp.code !in 200..299 || resp.body.isBlank()) {
                     if (collected.isNotEmpty()) break
                     return SourceFetchResult(
                         source.id, source.name, emptyList(),
+                        "Cloudflare / Anti-bot (HTTP ${resp.code})",
+                        success = false, httpCode = resp.code, endpointUrl = resp.finalUrl,
+                        startPage = safeStartPage, nextPageSuggestion = safeStartPage
+                    )
+                }
+                if (resp.code !in 200..299 || resp.body.isBlank()) {
+                    if (collected.isNotEmpty()) {
+                        reachedEnd = resp.code == 404
+                        break
+                    }
+                    return SourceFetchResult(
+                        source.id, source.name, emptyList(),
                         "HTTP ${resp.code} dari Asurascan",
-                        success = false, httpCode = resp.code, endpointUrl = resp.finalUrl
+                        success = false, httpCode = resp.code, endpointUrl = resp.finalUrl,
+                        startPage = safeStartPage, nextPageSuggestion = safeStartPage
                     )
                 }
                 val parsed = buildList {
@@ -1406,25 +1520,33 @@ class MultiSourceFetcher(
                     .filter { lightweightSearch || query.isBlank() || it.title.contains(query, ignoreCase = true) }
                     .filter { matchesTargetGenre(it, targetGenre) }
 
+                val before = collected.size
                 parsed.forEach { d ->
                     if (collected.size < maxItemsPerSource) {
                         collected.putIfAbsent(d.normalizedKey, d)
                     }
                 }
-                if (parsed.isEmpty()) break
+                if (parsed.isEmpty() || collected.size == before) {
+                    reachedEnd = true
+                    break
+                }
+                pagesFetched++
             }
 
             if (collected.isNotEmpty()) {
+                val nextPage = if (reachedEnd) 1 else safeStartPage + pagesFetched.coerceAtLeast(1)
                 return SourceFetchResult(
                     source.id, source.name, collected.values.take(maxItemsPerSource),
                     "Berhasil: ${collected.size} komik$genreLabel.",
-                    success = true, httpCode = if (lastCode > 0) lastCode else 200, endpointUrl = lastUrl
+                    success = true, httpCode = if (lastCode > 0) lastCode else 200, endpointUrl = lastUrl,
+                    startPage = safeStartPage, nextPageSuggestion = nextPage, reachedEnd = reachedEnd
                 )
             }
             SourceFetchResult(
                 source.id, source.name, emptyList(),
                 if (hasGenreFilter) "Tidak ada komik genre $targetGenre di Asurascan." else "Tidak ada komik ditemukan.",
-                success = true, httpCode = if (lastCode > 0) lastCode else 200, endpointUrl = lastUrl
+                success = true, httpCode = if (lastCode > 0) lastCode else 200, endpointUrl = lastUrl,
+                startPage = safeStartPage, nextPageSuggestion = 1, reachedEnd = true
             )
         } catch (e: Exception) {
             SourceFetchResult(
@@ -1990,12 +2112,14 @@ class MultiSourceFetcher(
         source: ManhwaSource,
         query: String,
         targetGenre: String = "",
-        maxItemsPerSource: Int = 45
+        maxItemsPerSource: Int = DEFAULT_WAVE_CAPACITY,
+        startPage: Int = 1
     ): SourceFetchResult {
+        val safeStartPage = startPage.coerceAtLeast(1)
         val base = normalizeBaseUrl(source.baseUrl)
         val encoded = URLEncoder.encode(query.trim(), "UTF-8")
-        val perPage = maxItemsPerSource.coerceIn(10, 50)
-        val url = "$base/wp-json/wp/v2/wp-manga?per_page=$perPage${if (query.isNotBlank()) "&search=$encoded" else ""}"
+        val perPage = maxItemsPerSource.coerceIn(10, 100)
+        val url = "$base/wp-json/wp/v2/wp-manga?per_page=$perPage&page=$safeStartPage${if (query.isNotBlank()) "&search=$encoded" else ""}"
         return try {
             val resp = executeGet(url, preferJson = true)
             if (resp.code !in 200..299 || !resp.body.trimStart().startsWith("[")) {
@@ -2007,17 +2131,24 @@ class MultiSourceFetcher(
                     success = false,
                     httpCode = resp.code,
                     endpointUrl = resp.finalUrl,
-                    errorDetail = "Content-Type: ${resp.contentType.ifBlank { "-" }} · ${compactSnippet(resp.body)}"
+                    errorDetail = "Content-Type: ${resp.contentType.ifBlank { "-" }} · ${compactSnippet(resp.body)}",
+                    startPage = safeStartPage,
+                    nextPageSuggestion = safeStartPage
                 )
             }
-            val drafts = parseMadaraJsonArray(JSONArray(resp.body), source, base)
+            val rawArray = JSONArray(resp.body)
+            val drafts = parseMadaraJsonArray(rawArray, source, base)
                 .filter { !isNovelEntry(it.title, it.sourceUrl, it.rawTags) }
                 .filter { matchesTargetGenre(it, targetGenre) }
                 .take(maxItemsPerSource)
+            val reachedEnd = rawArray.length() < perPage
             SourceFetchResult(
                 source.id, source.name, drafts,
                 "Ditemukan ${drafts.size} manhwa dari ${source.name}.",
-                success = true, httpCode = resp.code, endpointUrl = resp.finalUrl
+                success = true, httpCode = resp.code, endpointUrl = resp.finalUrl,
+                startPage = safeStartPage,
+                nextPageSuggestion = if (reachedEnd) 1 else safeStartPage + 1,
+                reachedEnd = reachedEnd
             )
         } catch (e: Exception) {
             SourceFetchResult(

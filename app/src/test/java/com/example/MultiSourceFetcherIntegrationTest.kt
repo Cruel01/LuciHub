@@ -459,4 +459,53 @@ class MultiSourceFetcherIntegrationTest {
             )
         )
     }
+
+    @Test
+    fun `HeanCMS adaptive wave fetch paginates without repeating and advances nextPageSuggestion`() = runTest {
+        fun pagePayload(page: Int, count: Int): String {
+            val startId = (page - 1) * 50 + 1
+            val items = (0 until count).joinToString(",") { offset ->
+                val id = startId + offset
+                """{"id": $id, "title": "Wave Comic $id", "series_type": "Comic", "series_slug": "wave-comic-$id", "tags": [{"name": "Action"}], "total_chapters": 20}"""
+            }
+            return """{"data": [$items]}"""
+        }
+
+        val fetcher = buildMockFetcher { url ->
+            val page = Regex("""page=(\d+)""").find(url)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 1
+            if (url.contains("luacomic.org/api/posts")) {
+                when (page) {
+                    in 1..4 -> MockHttpReply.Ok(pagePayload(page, 50))
+                    else -> MockHttpReply.Ok(pagePayload(page, 12))
+                }
+            } else {
+                MockHttpReply.Ok("404", code = 404, contentType = "text/html")
+            }
+        }
+        val src = ManhwaSource(
+            id = "src_luacomic",
+            name = "Luacomic",
+            baseUrl = "https://luacomic.org",
+            adapterType = AdapterType.HEAN_CMS.name,
+            enabled = true
+        )
+
+        // Wave 1 (capacity 150, pages 1..3 @ 50 per page)
+        val wave1 = fetcher.fetchFromSource(src, maxItemsPerSource = 150, startPage = 1)
+        assertTrue(wave1.success)
+        assertEquals(150, wave1.items.size)
+        assertEquals("Wave Comic 1", wave1.items.first().title)
+        assertEquals("Wave Comic 150", wave1.items.last().title)
+        assertFalse(wave1.reachedEnd)
+        assertEquals(4, wave1.nextPageSuggestion)
+
+        // Wave 2 starts automatically at page 4 -> hits site end (50 on p4 + 12 on p5 = 62 items)
+        val wave2 = fetcher.fetchFromSource(src, maxItemsPerSource = 150, startPage = wave1.nextPageSuggestion)
+        assertTrue(wave2.success)
+        assertEquals(62, wave2.items.size)
+        assertEquals("Wave Comic 151", wave2.items.first().title)
+        assertEquals("Wave Comic 212", wave2.items.last().title)
+        assertTrue(wave2.reachedEnd)
+        assertEquals(1, wave2.nextPageSuggestion)
+    }
 }

@@ -39,7 +39,9 @@ import com.example.data.model.UserProfile
 import com.example.data.model.cleanSynopsisText
 import com.example.data.model.curatedBuiltInSources
 import com.example.data.model.normalizeTitleKey
+import com.example.data.network.DEFAULT_WAVE_CAPACITY
 import com.example.data.network.MultiSourceFetcher
+import com.example.data.preferences.ReaderPreferencesRepository
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.DocumentSnapshot
@@ -605,7 +607,8 @@ class HalamanRepository(
         preferredLang: String = "id",
         selectedSourceIds: Set<String>? = null,
         targetGenre: String = "",
-        maxItemsPerSource: Int = 45
+        maxItemsPerSource: Int = DEFAULT_WAVE_CAPACITY,
+        pageBySourceId: Map<String, Int> = emptyMap()
     ): Pair<BulkGetSummary, List<DuplicateGroup>> {
         if (isGuest) return guestLocal.syncSourcesAndMerge(
             sources = sources,
@@ -614,7 +617,8 @@ class HalamanRepository(
             preferredLang = preferredLang,
             selectedSourceIds = selectedSourceIds,
             targetGenre = targetGenre,
-            maxItemsPerSource = maxItemsPerSource
+            maxItemsPerSource = maxItemsPerSource,
+            pageBySourceId = pageBySourceId
         )
         val uid = requireUserId()
         val normalizedAll = curatedBuiltInSources(sources.map(::normalizeLegacySourceInMemory))
@@ -632,7 +636,8 @@ class HalamanRepository(
             query = query,
             preferredLang = preferredLang,
             targetGenre = targetGenre,
-            maxItemsPerSource = maxItemsPerSource
+            maxItemsPerSource = maxItemsPerSource,
+            pageBySourceId = pageBySourceId
         )
         val resultBySourceId = fetchResults.associateBy { it.sourceId }
 
@@ -648,7 +653,8 @@ class HalamanRepository(
 
         val existingByKey = existingLibrary.associateBy { it.normalizedKey }
         val duplicateGroups = mutableListOf<DuplicateGroup>()
-        var savedUniqueCount = 0
+        var newlyAddedCount = 0
+        var updatedCount = 0
 
         for ((key, drafts) in groupedByKey) {
             val distinctSources = drafts.distinctBy { it.sourceName.lowercase() }
@@ -759,7 +765,7 @@ class HalamanRepository(
                         )
                         ref.set(payload).await()
                     }
-                    savedUniqueCount++
+                    if (existing != null) updatedCount++ else newlyAddedCount++
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -768,10 +774,17 @@ class HalamanRepository(
             }
         }
 
+        val nextPageCursors = fetchResults
+            .filter { it.success }
+            .associate { ReaderPreferencesRepository.cursorKey(it.sourceId, targetGenre) to it.nextPageSuggestion }
+        val reachedEndSources = fetchResults
+            .filter { it.success && it.reachedEnd && it.items.isNotEmpty() }
+            .map { it.sourceName }
+
         val summary = BulkGetSummary(
             totalSources = targetSources.size,
             succeededSources = fetchResults.count { it.success },
-            savedUniqueCount = savedUniqueCount,
+            savedUniqueCount = newlyAddedCount + updatedCount,
             duplicateGroupCount = duplicateGroups.size,
             sourceStatuses = fetchResults.map {
                 SourceStatusSummary(
@@ -784,7 +797,11 @@ class HalamanRepository(
                     errorDetail = it.errorDetail
                 )
             },
-            targetGenre = targetGenre
+            targetGenre = targetGenre,
+            newlyAddedCount = newlyAddedCount,
+            updatedCount = updatedCount,
+            reachedEndSources = reachedEndSources,
+            nextPageCursors = nextPageCursors
         )
         return summary to duplicateGroups
     }

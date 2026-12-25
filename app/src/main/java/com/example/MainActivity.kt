@@ -46,6 +46,7 @@ import com.example.data.model.ThemeScheduleMode
 import com.example.data.preferences.ReaderPreferencesRepository
 import com.example.ui.components.BulkGetResultDialog
 import com.example.ui.components.DuplicateReviewSheet
+import com.example.ui.components.FetchConfirmationDialog
 import com.example.ui.components.FloatingBottomNavBar
 import com.example.ui.components.SettingsBottomSheet
 import com.example.ui.components.UpdateAvailableDialog
@@ -248,7 +249,7 @@ private fun HalamanAuthenticatedApp(
                                     currentRoute = ScreenRoute.Reader(item.id)
                                 },
                                 onToggleFavorite = { vm.toggleFavorite(it) },
-                                onSyncSources = { vm.syncAllSources() },
+                                onSyncSources = { vm.requestFetchConfirmation() },
                                 onGenerateAiRecommendations = { vm.generateRecommendationsWithAi() },
                                 onOpenSettings = { showSettingsSheet = true },
                                 onQuickThemeTap = {
@@ -302,7 +303,8 @@ private fun HalamanAuthenticatedApp(
                                 onDeleteManhwa = vm::deleteManhwa,
                                 onToggleSourceEnabled = vm::toggleSourceEnabled,
                                 onRemoveRecentSearch = vm::removeRecentSearch,
-                                onClearRecentSearches = vm::clearRecentSearches
+                                onClearRecentSearches = vm::clearRecentSearches,
+                                onRequestFetchConfirmation = { vm.requestFetchConfirmation() }
                             )
                         }
 
@@ -322,7 +324,7 @@ private fun HalamanAuthenticatedApp(
                                 },
                                 onDeleteBookmark = vm::deleteBookmark,
                                 onDeleteOffline = vm::deleteOfflineChapter,
-                                onSyncAll = { vm.syncAllSources() },
+                                onSyncAll = { vm.requestFetchConfirmation() },
                                 onToggleLanguage = vm::toggleAppLanguage
                             )
                         }
@@ -453,12 +455,20 @@ private fun HalamanAuthenticatedApp(
                 )
             }
 
+            state.pendingFetch?.let { req ->
+                FetchConfirmationDialog(
+                    request = req,
+                    onConfirm = vm::confirmPendingFetch,
+                    onDismiss = vm::dismissFetchConfirmation
+                )
+            }
+
             state.bulkGetSummary?.let { summary ->
                 BulkGetResultDialog(
                     summary = summary,
                     onDismiss = vm::dismissBulkGetPopup,
                     onReviewDuplicates = vm::openDuplicateReview,
-                    onRetry = { vm.syncAllSources(state.searchQuery) },
+                    onRetry = { vm.requestFetchConfirmation() },
                     onOpenSources = {
                         currentRoute = ScreenRoute.Explorer
                         showSourcesSheet = true

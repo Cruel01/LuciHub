@@ -131,13 +131,13 @@ fun ExplorerScreen(
     onToggleSourceEnabled: (ManhwaSource, Boolean) -> Unit,
     onSaveSmartCandidateAndOpen: (SmartSearchCandidate) -> Unit = onSaveSmartCandidate,
     onRemoveRecentSearch: (String) -> Unit = {},
-    onClearRecentSearches: () -> Unit = {}
+    onClearRecentSearches: () -> Unit = {},
+    onRequestFetchConfirmation: () -> Unit = { onSyncSelected(emptySet(), "") }
 ) {
     val strings = LocalAppStrings.current
     var editingManhwa by remember { mutableStateOf<ManhwaItem?>(null) }
     var showAddManhwaDialog by remember { mutableStateOf(false) }
     var showFilterSheet by remember { mutableStateOf(false) }
-    var showFetchPickerSheet by remember { mutableStateOf(false) }
     var previewGroup by remember { mutableStateOf<SmartSearchGroup?>(null) }
     var previewInitialCandidateId by remember { mutableStateOf<String?>(null) }
     val sortedSources = remember(state.sources) { curatedBuiltInSources(state.sources) }
@@ -837,9 +837,9 @@ fun ExplorerScreen(
             }
         }
 
-        // Floating Fetch pill opens the Source & Genre Picker popup first
+        // Floating Fetch pill opens direct Ya/Tidak confirmation popup
         FloatingActionButton(
-            onClick = { if (!state.isSyncingSources) showFetchPickerSheet = true },
+            onClick = { if (!state.isSyncingSources) onRequestFetchConfirmation() },
             containerColor = MaterialTheme.colorScheme.primary,
             contentColor = MaterialTheme.colorScheme.onPrimary,
             shape = RoundedCornerShape(50.dp),
@@ -869,21 +869,6 @@ fun ExplorerScreen(
                 )
             }
         }
-    }
-
-    if (showFetchPickerSheet) {
-        FetchSourceGenreSheet(
-            sources = sortedSources,
-            onDismiss = { showFetchPickerSheet = false },
-            onOpenManageSources = {
-                showFetchPickerSheet = false
-                onOpenSourcesSheet()
-            },
-            onStartFetch = { selectedIds, targetGenre ->
-                showFetchPickerSheet = false
-                onSyncSelected(selectedIds, targetGenre)
-            }
-        )
     }
 
     if (showFilterSheet) {
@@ -1578,164 +1563,6 @@ private fun SmartSearchPreviewSheet(
                 }
             }
             Spacer(modifier = Modifier.height(12.dp))
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
-@Composable
-private fun FetchSourceGenreSheet(
-    sources: List<ManhwaSource>,
-    onDismiss: () -> Unit,
-    onOpenManageSources: () -> Unit,
-    onStartFetch: (selectedSourceIds: Set<String>, targetGenre: String) -> Unit
-) {
-    val selectableSources = remember(sources) {
-        sources.filter { it.adapter() != AdapterType.MANUAL }
-    }
-    var selectedIds by remember(selectableSources) {
-        val enabled = selectableSources.filter { it.enabled }.map { it.id }.toSet()
-        mutableStateOf(
-            enabled.ifEmpty {
-                selectableSources
-                    .filter { it.id == "src_luacomic" || it.name.contains("lua", true) }
-                    .map { it.id }
-                    .toSet()
-                    .ifEmpty { selectableSources.take(1).map { it.id }.toSet() }
-            }
-        )
-    }
-    var selectedGenre by remember { mutableStateOf("") }
-
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        containerColor = MaterialTheme.colorScheme.surface,
-        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .windowInsetsPadding(WindowInsets.navigationBars)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "Pilih Sumber & Genre",
-                    style = MaterialTheme.typography.headlineSmall
-                )
-                TextButton(
-                    onClick = onOpenManageSources,
-                    shape = RoundedCornerShape(50.dp),
-                    modifier = Modifier.height(48.dp)
-                ) {
-                    Text("Situs & API")
-                }
-            }
-
-            Text(
-                text = "Pilih situs tujuan • semua komik bergambar (tanpa novel)",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                selectableSources.forEach { src ->
-                    val checked = src.id in selectedIds
-                    val isMangaDex = src.adapter() == AdapterType.MANGADEX ||
-                        src.name.contains("mangadex", true)
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = if (checked) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
-                        else MaterialTheme.colorScheme.surfaceVariant,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(16.dp))
-                            .clickable {
-                                selectedIds = if (checked) selectedIds - src.id else selectedIds + src.id
-                            }
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Checkbox(
-                                checked = checked,
-                                onCheckedChange = { isChecked ->
-                                    selectedIds = if (isChecked) selectedIds + src.id else selectedIds - src.id
-                                }
-                            )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(src.name, style = MaterialTheme.typography.titleSmall)
-                                if (isMangaDex) {
-                                    Text(
-                                        text = "Perlu VPN/WARP di beberapa jaringan",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
-
-            Text(
-                text = "Fokus Genre (lebih ringan & akurat)",
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.onSurface
-            )
-
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                FilterChip(
-                    selected = selectedGenre.isBlank(),
-                    onClick = { selectedGenre = "" },
-                    shape = RoundedCornerShape(50.dp),
-                    label = { Text("Semua") },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = MaterialTheme.colorScheme.primary,
-                        selectedLabelColor = MaterialTheme.colorScheme.onPrimary
-                    )
-                )
-                CanonicalGenres.ALL.forEach { genre ->
-                    val active = selectedGenre == genre
-                    FilterChip(
-                        selected = active,
-                        onClick = { selectedGenre = if (active) "" else genre },
-                        shape = RoundedCornerShape(50.dp),
-                        label = { Text(genre) },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = MaterialTheme.colorScheme.primary,
-                            selectedLabelColor = MaterialTheme.colorScheme.onPrimary
-                        )
-                    )
-                }
-            }
-
-            Button(
-                onClick = { onStartFetch(selectedIds, selectedGenre) },
-                enabled = selectedIds.isNotEmpty(),
-                shape = RoundedCornerShape(50.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(52.dp)
-                    .testTag("fetch_picker_start_button")
-            ) {
-                val genreText = selectedGenre.ifBlank { "Semua" }
-                Text("Fetch $genreText • ${selectedIds.size} situs")
-            }
-            Spacer(modifier = Modifier.height(10.dp))
         }
     }
 }

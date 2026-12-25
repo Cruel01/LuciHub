@@ -22,11 +22,13 @@ import com.example.data.model.ManhwaItem
 import com.example.data.model.ManhwaStatus
 import com.example.data.model.MatchKind
 import com.example.data.model.MatchTier
+import com.example.data.model.PendingFetchRequest
 import com.example.data.model.ReaderPreferences
 import com.example.data.model.ReadingShelfStatus
 import com.example.data.model.SmartSearchCandidate
 import com.example.data.model.SmartSearchGroup
 import com.example.data.model.curatedBuiltInSources
+import com.example.ui.components.FetchConfirmationDialog
 import com.example.ui.components.SettingsBottomSheet
 import com.example.ui.screens.DetailScreen
 import com.example.ui.screens.ExplorerScreen
@@ -361,6 +363,8 @@ class ExplorerAndCompatibilityUiTest {
         assertTrue(composeTestRule.onAllNodes(hasText("ID (1)")).fetchSemanticsNodes().isEmpty())
         assertTrue(composeTestRule.onAllNodes(hasText("EN (1)")).fetchSemanticsNodes().isEmpty())
         assertTrue(composeTestRule.onAllNodes(hasText("Semua (2)")).fetchSemanticsNodes().isEmpty())
+        assertTrue(composeTestRule.onAllNodes(hasText("ID")).fetchSemanticsNodes().isEmpty())
+        assertTrue(composeTestRule.onAllNodes(hasText("EN")).fetchSemanticsNodes().isEmpty())
     }
 
     @Test
@@ -538,5 +542,81 @@ class ExplorerAndCompatibilityUiTest {
         composeTestRule.onNodeWithTag("reader_low_pages_retry_button")
             .assertHeightIsAtLeast(48.dp)
             .assertIsDisplayed()
+    }
+
+    @Test
+    fun `fetch confirmation dialog shows target, capacity, and Ya Tidak buttons with 48dp touch targets`() {
+        var confirmed = false
+        var dismissed = false
+        val request = PendingFetchRequest(
+            sourcesSummary = "Luacomic",
+            sourceCount = 1,
+            estimatedMaxItems = 150,
+            wavePageLabel = "Hal. 2"
+        )
+        composeTestRule.setContent {
+            CompositionLocalProvider(LocalAppStrings provides AppStrings.forCode("id")) {
+                HalamanTheme(darkTheme = false) {
+                    FetchConfirmationDialog(
+                        request = request,
+                        onConfirm = { confirmed = true },
+                        onDismiss = { dismissed = true }
+                    )
+                }
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("Konfirmasi Fetch").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("fetch_confirm_yes_button")
+            .assertHeightIsAtLeast(48.dp)
+            .assertIsDisplayed()
+            .performClick()
+        assertTrue(confirmed)
+
+        composeTestRule.onNodeWithTag("fetch_confirm_no_button")
+            .assertHeightIsAtLeast(48.dp)
+            .assertIsDisplayed()
+            .performClick()
+        assertTrue(dismissed)
+    }
+
+    @Test
+    fun `explorer fetch FAB opens confirmation callback directly without source picker`() {
+        var requested = false
+        val state = HalamanUiState(sources = curatedBuiltInSources(emptyList()))
+        composeTestRule.setContent {
+            CompositionLocalProvider(LocalAppStrings provides AppStrings.forCode("id")) {
+                HalamanTheme(darkTheme = false) {
+                    ExplorerScreen(
+                        state = state,
+                        showSourcesSheet = false,
+                        onOpenSourcesSheet = {},
+                        onDismissSourcesSheet = {},
+                        onSearchChange = {},
+                        onToggleSourceFilter = {},
+                        onToggleGenreFilter = {},
+                        onClearFilters = {},
+                        onSyncSelected = { _, _ -> },
+                        onTriggerSmartSearch = {},
+                        onSaveSmartCandidate = {},
+                        onNormalizeGenresAi = {},
+                        onOpenDuplicateReview = {},
+                        onToggleLanguage = {},
+                        onRestoreDefaultSources = {},
+                        onOpenDetail = {},
+                        onToggleFavorite = {},
+                        onSaveManhwa = { _, _, _, _, _, _, _, _, _, _, _, _ -> },
+                        onDeleteManhwa = {},
+                        onToggleSourceEnabled = { _, _ -> },
+                        onRequestFetchConfirmation = { requested = true }
+                    )
+                }
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("sync_sources_fab").performClick()
+        composeTestRule.waitForIdle()
+        assertTrue(requested)
+        assertTrue(composeTestRule.onAllNodes(hasText("Pilih Sumber & Genre")).fetchSemanticsNodes().isEmpty())
     }
 }

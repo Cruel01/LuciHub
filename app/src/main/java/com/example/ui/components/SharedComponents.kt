@@ -51,6 +51,7 @@ import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.SystemUpdateAlt
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -103,6 +104,7 @@ import com.example.core.formatRelativeTime
 import com.example.data.model.BulkGetSummary
 import com.example.data.model.DuplicateCandidate
 import com.example.data.model.DuplicateGroup
+import com.example.data.model.PendingFetchRequest
 import com.example.data.model.ReaderPreferences
 import com.example.data.model.ReaderSurfaceMode
 import com.example.data.model.ThemeScheduleMode
@@ -426,6 +428,89 @@ fun ThemeQuickToggleIcon(
             modifier = Modifier.size(22.dp)
         )
     }
+}
+
+@Composable
+fun FetchConfirmationDialog(
+    request: PendingFetchRequest,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(28.dp),
+        title = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Sync,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+                Text("Konfirmasi Fetch", style = MaterialTheme.typography.titleLarge)
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = buildAnnotatedString {
+                        append("Anda akan melakukan fetch untuk ")
+                        withStyle(
+                            SpanStyle(
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        ) {
+                            append(request.sourcesSummary)
+                        }
+                        append(", sebanyak hingga ")
+                        withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) {
+                            append("±${request.estimatedMaxItems} judul")
+                        }
+                        append(" (${request.wavePageLabel}).")
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                if (request.targetGenre.isNotBlank()) {
+                    Text(
+                        text = "Filter genre: ${request.targetGenre}",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                Text(
+                    text = "Katalog diambil per gelombang otomatis agar aman dari batas API dan otomatis lanjut ke halaman berikutnya pada fetch selanjutnya. Apakah Anda yakin?",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onConfirm,
+                shape = RoundedCornerShape(50.dp),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("fetch_confirm_yes_button")
+            ) {
+                Text("Ya, Fetch")
+            }
+        },
+        dismissButton = {
+            OutlinedButton(
+                onClick = onDismiss,
+                shape = RoundedCornerShape(50.dp),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("fetch_confirm_no_button")
+            ) {
+                Text("Tidak")
+            }
+        }
+    )
 }
 
 @Composable

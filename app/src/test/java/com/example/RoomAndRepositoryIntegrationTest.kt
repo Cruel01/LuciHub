@@ -15,6 +15,7 @@ import com.example.data.model.MatchKind
 import com.example.data.model.ReadingShelfStatus
 import com.example.data.model.TitleMatchHelper
 import com.example.data.network.MultiSourceFetcher
+import com.example.data.preferences.ReaderPreferencesRepository
 import com.example.data.repository.GuestLocalRepository
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
@@ -311,5 +312,84 @@ class RoomAndRepositoryIntegrationTest {
         assertTrue(profile.unlockedBadges.contains("first_chapter"))
         assertTrue(profile.unlockedBadges.contains("multi_source"))
         assertTrue(profile.unlockedBadges.contains("offline_ready"))
+    }
+
+    @Test
+    fun `E2E Wave Sync - advances DataStore page cursor and distinguishes newlyAdded vs updated`() = runTest {
+        fun pagePayload(startId: Int, count: Int): String {
+            val items = (0 until count).joinToString(",") { offset ->
+                val id = startId + offset
+                """{"id": $id, "title": "Wave Series $id", "series_type": "Comic", "series_slug": "wave-series-$id", "tags": [{"name": "Action"}], "total_chapters": 15}"""
+            }
+            return """{"data": [$items]}"""
+        }
+
+        val client = OkHttpClient.Builder().addInterceptor(Interceptor { chain ->
+            val url = chain.request().url.toString()
+            val page = Regex("""page=(\d+)""").find(url)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 1
+            val body = if (url.contains("luacomic.org/api/posts")) {
+                when (page) {
+                    1 -> pagePayload(1, 50)
+                    2 -> pagePayload(51, 50)
+                    3 -> pagePayload(101, 50)
+                    4 -> pagePayload(151, 20)
+                    else -> pagePayload(999, 0)
+                }
+            } else {
+                """{"data": []}"""
+            }
+            Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .header("Content-Type", "application/json")
+                .body(body.toResponseBody("application/json".toMediaType()))
+                .build()
+        }).build()
+
+        val repo = GuestLocalRepository(
+            guestDao = db.guestDao(),
+            offlineDao = db.offlineDao(),
+            fetcher = MultiSourceFetcher(client),
+            aiService = GeminiAiService()
+        )
+        val prefsRepo = ReaderPreferencesRepository(context)
+        assertTrue(repo.ensureInitialized().isSuccess)
+        val sources = repo.observeSources().first()
+        val luaKey = ReaderPreferencesRepository.cursorKey("src_luacomic", "")
+
+        // Wave 1 (pages 1..3 => 150 new items)
+        val (sum1, dup1) = repo.syncSourcesAndMerge(
+            sources = sources,
+            existingLibrary = emptyList(),
+            query = "",
+            pageBySourceId = mapOf("src_luacomic" to 1)
+        )
+        assertTrue(dup1.isEmpty())
+        assertEquals(150, sum1.newlyAddedCount)
+        assertEquals(0, sum1.updatedCount)
+        assertEquals(4, sum1.nextPageCursors[luaKey])
+        assertTrue(sum1.reachedEndSources.isEmpty())
+
+        prefsRepo.updateFetchPageCursors(sum1.nextPageCursors)
+        val savedCursor = prefsRepo.preferencesFlow.first().fetchPageCursors[luaKey]
+        assertEquals(4, savedCursor)
+
+        // Wave 2 (starts from page 4 => 20 new items, reaches end, resets cursor to 1)
+        val existingAfterWave1 = repo.observeLibrary().first()
+        assertEquals(150, existingAfterWave1.size)
+        val (sum2, dup2) = repo.syncSourcesAndMerge(
+            sources = sources,
+            existingLibrary = existingAfterWave1,
+            query = "",
+            pageBySourceId = mapOf("src_luacomic" to (savedCursor ?: 1))
+        )
+        assertTrue(dup2.isEmpty())
+        assertEquals(20, sum2.newlyAddedCount)
+        assertEquals(0, sum2.updatedCount)
+        assertEquals(1, sum2.nextPageCursors[luaKey])
+        assertTrue(sum2.reachedEndSources.contains("Luacomic"))
+        assertEquals(170, repo.observeLibrary().first().size)
     }
 }

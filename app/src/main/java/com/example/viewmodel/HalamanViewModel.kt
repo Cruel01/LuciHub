@@ -20,6 +20,7 @@ import com.example.data.model.LeaderboardEntry
 import com.example.data.model.ManhwaItem
 import com.example.data.model.ManhwaSource
 import com.example.data.model.ManhwaStatus
+import com.example.data.model.PendingFetchRequest
 import com.example.data.model.ReaderPreferences
 import com.example.data.model.ReaderSurfaceMode
 import com.example.data.model.ReadingProgress
@@ -33,6 +34,7 @@ import com.example.data.model.UserProfile
 import com.example.data.model.curatedBuiltInSources
 import com.example.BuildConfig
 import com.example.data.network.AppUpdateInfo
+import com.example.data.network.DEFAULT_WAVE_CAPACITY
 import com.example.data.network.GitHubUpdateChecker
 import com.example.data.preferences.ReaderPreferencesRepository
 import com.example.data.repository.HalamanRepository
@@ -115,7 +117,8 @@ data class HalamanUiState(
     val smartSearchStatuses: List<SourceStatusSummary> = emptyList(),
     val smartSearchVariants: List<String> = emptyList(),
     val savingSmartCandidateId: String? = null,
-    val batchDownload: BatchDownloadState = BatchDownloadState()
+    val batchDownload: BatchDownloadState = BatchDownloadState(),
+    val pendingFetch: PendingFetchRequest? = null
 )
 
 class HalamanViewModel(
@@ -155,6 +158,7 @@ class HalamanViewModel(
     private val _smartSearchVariants = MutableStateFlow<List<String>>(emptyList())
     private val _savingSmartCandidateId = MutableStateFlow<String?>(null)
     private val _batchDownload = MutableStateFlow(BatchDownloadState())
+    private val _pendingFetch = MutableStateFlow<PendingFetchRequest?>(null)
     private var batchDownloadJob: Job? = null
 
     private val _detailChapters = MutableStateFlow<List<ChapterSummary>>(emptyList())
@@ -309,8 +313,9 @@ class HalamanViewModel(
         baseUiState,
         updateFlagsFlow,
         smartSearchFlow,
-        _batchDownload
-    ) { base, upd, smart, batch ->
+        _batchDownload,
+        _pendingFetch
+    ) { base, upd, smart, batch, pendingFetch ->
         base.copy(
             availableUpdate = upd.availableUpdate,
             isCheckingUpdate = upd.isChecking,
@@ -323,7 +328,8 @@ class HalamanViewModel(
             smartSearchStatuses = smart.statuses,
             smartSearchVariants = smart.variants,
             savingSmartCandidateId = smart.savingCandidateId,
-            batchDownload = batch
+            batchDownload = batch,
+            pendingFetch = pendingFetch
         )
     }.stateIn(
         scope = viewModelScope,
@@ -602,7 +608,59 @@ class HalamanViewModel(
         }
     }
 
-    // --- Live Multi-Source Genre-Targeted Sync + Popup Summary + Duplicate Review ---
+    // --- Direct Confirmation Popup + Adaptive Wave Sync + Concise Toast ---
+    fun requestFetchConfirmation(
+        selectedSourceIds: Set<String>? = null,
+        targetGenre: String = ""
+    ) {
+        if (_isSyncing.value) return
+        val normalizedAll = curatedBuiltInSources(uiState.value.sources)
+        val targets = when {
+            !selectedSourceIds.isNullOrEmpty() -> normalizedAll.filter { it.id in selectedSourceIds }
+            else -> {
+                val enabledOnes = normalizedAll.filter { it.enabled }
+                enabledOnes.ifEmpty {
+                    normalizedAll.filter { it.id == "src_luacomic" || it.name.contains("lua", true) }.take(1)
+                }
+            }
+        }
+        val summaryName = when (targets.size) {
+            0 -> "Luacomic"
+            1 -> targets.first().name
+            2 -> "${targets[0].name} & ${targets[1].name}"
+            else -> "${targets.size} situs (${targets.take(2).joinToString(", ") { it.name }}, dll.)"
+        }
+        val cursors = uiState.value.preferences.fetchPageCursors
+        val startPages = targets.map { src ->
+            cursors[ReaderPreferencesRepository.cursorKey(src.id, targetGenre)] ?: 1
+        }
+        val minPage = startPages.minOrNull() ?: 1
+        val maxPage = startPages.maxOrNull() ?: 1
+        val wavePageLabel = if (minPage == maxPage) "Hal. $minPage" else "Hal. $minPage–$maxPage"
+        _pendingFetch.value = PendingFetchRequest(
+            sourcesSummary = summaryName,
+            sourceCount = targets.size.coerceAtLeast(1),
+            estimatedMaxItems = targets.size.coerceAtLeast(1) * DEFAULT_WAVE_CAPACITY,
+            wavePageLabel = wavePageLabel,
+            targetGenre = targetGenre,
+            selectedSourceIds = selectedSourceIds
+        )
+    }
+
+    fun dismissFetchConfirmation() {
+        _pendingFetch.value = null
+    }
+
+    fun confirmPendingFetch() {
+        val req = _pendingFetch.value ?: return
+        _pendingFetch.value = null
+        syncAllSources(
+            query = "",
+            selectedSourceIds = req.selectedSourceIds,
+            targetGenre = req.targetGenre
+        )
+    }
+
     fun syncAllSources(
         query: String = "",
         selectedSourceIds: Set<String>? = null,
@@ -614,6 +672,10 @@ class HalamanViewModel(
             _syncReport.value = null
             try {
                 repository.ensureDefaultSourcesPresent(uiState.value.sources)
+                val cursors = uiState.value.preferences.fetchPageCursors
+                val pageBySourceId = uiState.value.sources.associate { src ->
+                    src.id to (cursors[ReaderPreferencesRepository.cursorKey(src.id, targetGenre)] ?: 1)
+                }
                 val (summary, duplicates) = repository.syncSourcesAndMerge(
                     sources = uiState.value.sources,
                     existingLibrary = uiState.value.library,
@@ -621,16 +683,28 @@ class HalamanViewModel(
                     preferredLang = uiState.value.preferences.appLanguage,
                     selectedSourceIds = selectedSourceIds,
                     targetGenre = targetGenre,
-                    maxItemsPerSource = if (targetGenre.isNotBlank()) 40 else 45
+                    maxItemsPerSource = DEFAULT_WAVE_CAPACITY,
+                    pageBySourceId = pageBySourceId
                 )
-                _bulkGetSummary.value = summary
+                if (summary.nextPageCursors.isNotEmpty()) {
+                    prefsRepository.updateFetchPageCursors(summary.nextPageCursors)
+                }
                 _pendingDuplicates.value = duplicates
                 _syncReport.value = null
-                val genreSuffix = targetGenre.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
-                val msg = if (duplicates.isNotEmpty()) {
-                    "${summary.savedUniqueCount} judul$genreSuffix tersimpan · ${duplicates.size} duplikat siap ditinjau."
+                val msg = if (summary.succeededSources == 0) {
+                    val reason = summary.sourceStatuses.firstOrNull()?.message
+                        ?: "cek koneksi atau aktifkan sumber di Situs & API"
+                    "Fetch gagal: $reason"
                 } else {
-                    "Fetch selesai$genreSuffix: ${summary.savedUniqueCount} judul tersimpan."
+                    val parts = mutableListOf<String>()
+                    parts += "+${summary.newlyAddedCount} judul baru"
+                    if (summary.updatedCount > 0) parts += "${summary.updatedCount} diperbarui"
+                    if (duplicates.isNotEmpty()) parts += "${duplicates.size} duplikat siap ditinjau"
+                    val endSuffix = if (summary.reachedEndSources.isNotEmpty()) {
+                        " · Akhir katalog ${summary.reachedEndSources.joinToString(", ")} (berikutnya mulai hal. 1)"
+                    } else ""
+                    val genrePrefix = targetGenre.takeIf { it.isNotBlank() }?.let { "($it) " }.orEmpty()
+                    "Fetch $genrePrefix: ${parts.joinToString(" · ")}$endSuffix"
                 }
                 _messages.tryEmit(msg)
             } catch (e: CancellationException) {

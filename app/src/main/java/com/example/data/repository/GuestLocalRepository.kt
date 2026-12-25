@@ -35,7 +35,9 @@ import com.example.data.model.UserProfile
 import com.example.data.model.cleanSynopsisText
 import com.example.data.model.curatedBuiltInSources
 import com.example.data.model.normalizeTitleKey
+import com.example.data.network.DEFAULT_WAVE_CAPACITY
 import com.example.data.network.MultiSourceFetcher
+import com.example.data.preferences.ReaderPreferencesRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -319,7 +321,8 @@ class GuestLocalRepository(
         preferredLang: String = "id",
         selectedSourceIds: Set<String>? = null,
         targetGenre: String = "",
-        maxItemsPerSource: Int = 45
+        maxItemsPerSource: Int = DEFAULT_WAVE_CAPACITY,
+        pageBySourceId: Map<String, Int> = emptyMap()
     ): Pair<BulkGetSummary, List<DuplicateGroup>> {
         val normalizedAll = curatedBuiltInSources(sources.map(::normalizeLegacySourceInMemory))
         val targetSources = when {
@@ -336,7 +339,8 @@ class GuestLocalRepository(
             query = query,
             preferredLang = preferredLang,
             targetGenre = targetGenre,
-            maxItemsPerSource = maxItemsPerSource
+            maxItemsPerSource = maxItemsPerSource,
+            pageBySourceId = pageBySourceId
         )
         val resultBySourceId = fetchResults.associateBy { it.sourceId }
 
@@ -361,7 +365,8 @@ class GuestLocalRepository(
 
         val existingByKey = existingLibrary.associateBy { it.normalizedKey }
         val duplicateGroups = mutableListOf<DuplicateGroup>()
-        var savedUniqueCount = 0
+        var newlyAddedCount = 0
+        var updatedCount = 0
 
         for ((key, drafts) in groupedByKey) {
             val distinctSources = drafts.distinctBy { it.sourceName.lowercase() }
@@ -463,14 +468,21 @@ class GuestLocalRepository(
                         readingStatus = current?.readingStatus ?: ReadingShelfStatus.NONE.name
                     )
                 )
-                savedUniqueCount++
+                if (existing != null) updatedCount++ else newlyAddedCount++
             }
         }
+
+        val nextPageCursors = fetchResults
+            .filter { it.success }
+            .associate { ReaderPreferencesRepository.cursorKey(it.sourceId, targetGenre) to it.nextPageSuggestion }
+        val reachedEndSources = fetchResults
+            .filter { it.success && it.reachedEnd && it.items.isNotEmpty() }
+            .map { it.sourceName }
 
         val summary = BulkGetSummary(
             totalSources = targetSources.size,
             succeededSources = fetchResults.count { it.success },
-            savedUniqueCount = savedUniqueCount,
+            savedUniqueCount = newlyAddedCount + updatedCount,
             duplicateGroupCount = duplicateGroups.size,
             sourceStatuses = fetchResults.map {
                 SourceStatusSummary(
@@ -483,7 +495,11 @@ class GuestLocalRepository(
                     errorDetail = it.errorDetail
                 )
             },
-            targetGenre = targetGenre
+            targetGenre = targetGenre,
+            newlyAddedCount = newlyAddedCount,
+            updatedCount = updatedCount,
+            reachedEndSources = reachedEndSources,
+            nextPageCursors = nextPageCursors
         )
         return summary to duplicateGroups
     }

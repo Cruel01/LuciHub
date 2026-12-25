@@ -33,9 +33,12 @@ class ReaderPreferencesRepository(private val context: Context) {
         val CHAPTER_PAGE_SIZE = intPreferencesKey("chapter_page_size")
         val GITHUB_RELEASES_REPO = stringPreferencesKey("github_releases_repo")
         val RECENT_SEARCHES = stringPreferencesKey("recent_searches")
+        val FETCH_PAGE_CURSORS = stringPreferencesKey("fetch_page_cursors")
     }
 
     private val searchHistorySep = "|||"
+    private val cursorEntrySep = "|||"
+    private val cursorKvSep = "::"
 
     val guestModeFlow: Flow<Boolean> = context.halamanDataStore.data.map { prefs ->
         prefs[Keys.GUEST_MODE] ?: false
@@ -51,6 +54,7 @@ class ReaderPreferencesRepository(private val context: Context) {
             .map { it.trim() }
             .filter { it.isNotBlank() }
             .take(10)
+        val parsedCursors = parseCursors(prefs[Keys.FETCH_PAGE_CURSORS].orEmpty())
         ReaderPreferences(
             themeMode = ThemeScheduleMode.fromRaw(prefs[Keys.THEME_MODE]),
             dayStartHour = prefs[Keys.DAY_START_HOUR] ?: 6,
@@ -61,7 +65,8 @@ class ReaderPreferencesRepository(private val context: Context) {
             appLanguage = prefs[Keys.APP_LANGUAGE] ?: "id",
             chapterPageSize = (prefs[Keys.CHAPTER_PAGE_SIZE] ?: 20).coerceIn(10, 100),
             githubReleasesRepo = BuildConfig.GITHUB_RELEASES_REPO,
-            recentSearches = parsedHistory
+            recentSearches = parsedHistory,
+            fetchPageCursors = parsedCursors
         )
     }
 
@@ -130,6 +135,41 @@ class ReaderPreferencesRepository(private val context: Context) {
     suspend fun clearRecentSearches() {
         context.halamanDataStore.edit { prefs ->
             prefs.remove(Keys.RECENT_SEARCHES)
+        }
+    }
+
+    suspend fun updateFetchPageCursors(updates: Map<String, Int>) {
+        if (updates.isEmpty()) return
+        context.halamanDataStore.edit { prefs ->
+            val current = parseCursors(prefs[Keys.FETCH_PAGE_CURSORS].orEmpty()).toMutableMap()
+            updates.forEach { (k, page) ->
+                val cleanKey = k.trim()
+                if (cleanKey.isNotBlank()) {
+                    current[cleanKey] = page.coerceAtLeast(1)
+                }
+            }
+            prefs[Keys.FETCH_PAGE_CURSORS] = current.entries
+                .take(40)
+                .joinToString(cursorEntrySep) { "${it.key}$cursorKvSep${it.value}" }
+        }
+    }
+
+    private fun parseCursors(raw: String): Map<String, Int> {
+        if (raw.isBlank()) return emptyMap()
+        return raw.split(cursorEntrySep)
+            .mapNotNull { entry ->
+                val parts = entry.split(cursorKvSep)
+                val key = parts.getOrNull(0)?.trim().orEmpty()
+                val page = parts.getOrNull(1)?.toIntOrNull()?.coerceAtLeast(1) ?: return@mapNotNull null
+                if (key.isBlank()) null else key to page
+            }
+            .toMap()
+    }
+
+    companion object {
+        fun cursorKey(sourceId: String, targetGenre: String): String {
+            val g = targetGenre.trim().lowercase().ifBlank { "all" }
+            return "${sourceId.trim()}|$g"
         }
     }
 }
