@@ -16,13 +16,29 @@ private const val DEBUG_SECRET_KEY = "com.google.firebase.appcheck.debug.DEBUG_S
 private const val RECAPTCHA_SITE_KEY_RES = "recaptcha_site_key"
 
 /**
+ * Returns true when a default FirebaseApp has been initialized (i.e. google-services.json
+ * resources are present in this build). Safe to call on CI APKs built without Firebase secrets.
+ */
+fun isFirebaseInitialized(context: Context): Boolean {
+    return try {
+        if (FirebaseApp.getApps(context).isEmpty()) {
+            FirebaseApp.initializeApp(context)
+        }
+        FirebaseApp.getApps(context).isNotEmpty()
+    } catch (_: Exception) {
+        false
+    }
+}
+
+/**
  * Configures Firebase App Check before any UI rendering, ViewModel creation,
  * or Firebase AI Logic / Firestore calls.
  */
 fun configureAppCheck(context: Context, intent: Intent?) {
     try {
-        if (FirebaseApp.getApps(context).isEmpty()) {
-            FirebaseApp.initializeApp(context)
+        if (!isFirebaseInitialized(context)) {
+            Log.w(TAG, "FirebaseApp is not initialized (missing google-services.json?); skipping App Check setup.")
+            return
         }
 
         if (BuildConfig.DEBUG) {

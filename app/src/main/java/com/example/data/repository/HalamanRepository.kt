@@ -4,6 +4,7 @@ import android.content.Context
 import com.example.R
 import com.example.core.OperationType
 import com.example.core.handleFirestoreError
+import com.example.core.isFirebaseInitialized
 import com.example.data.ai.AiRecommendationDraft
 import com.example.data.ai.GeminiAiService
 import com.example.data.ai.GenreNormalizationInput
@@ -66,19 +67,34 @@ import java.util.UUID
 private const val PAGE_DELIMITER = "\n<<<HALAMAN_PAGE>>>\n"
 
 class HalamanRepository(
-    private val db: FirebaseFirestore,
+    private val firestoreInstance: FirebaseFirestore? = null,
     private val offlineDb: HalamanDatabase,
     private val isGuest: Boolean = false,
     val fetcher: MultiSourceFetcher = MultiSourceFetcher(),
-    val aiService: GeminiAiService = GeminiAiService()
+    val aiService: GeminiAiService = GeminiAiService(),
+    private val dbProvider: (() -> FirebaseFirestore)? = null
 ) {
     constructor(context: Context, isGuest: Boolean = false) : this(
-        db = FirebaseFirestore.getInstance(
-            context.applicationContext.getString(R.string.firestore_database_id)
-        ),
+        firestoreInstance = if (isGuest || !isFirebaseInitialized(context.applicationContext)) {
+            null
+        } else {
+            FirebaseFirestore.getInstance(
+                context.applicationContext.getString(R.string.firestore_database_id)
+            )
+        },
         offlineDb = HalamanDatabase.getInstance(context.applicationContext),
-        isGuest = isGuest
+        isGuest = isGuest,
+        dbProvider = {
+            FirebaseFirestore.getInstance(
+                context.applicationContext.getString(R.string.firestore_database_id)
+            )
+        }
     )
+
+    private val db: FirebaseFirestore by lazy {
+        firestoreInstance ?: dbProvider?.invoke()
+            ?: throw IllegalStateException("Firestore belum dikonfigurasi pada build ini.")
+    }
 
     private val auth get() = Firebase.auth
     private val offlineDao get() = offlineDb.offlineDao()

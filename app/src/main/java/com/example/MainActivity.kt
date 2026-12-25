@@ -42,6 +42,7 @@ import com.example.core.AppStrings
 import com.example.core.LocalAppStrings
 import com.example.core.NetworkImageLoader
 import com.example.core.configureAppCheck
+import com.example.core.isFirebaseInitialized
 import com.example.data.model.ProgressLinePosition
 import com.example.data.model.ReaderSurfaceMode
 import com.example.data.model.ThemeScheduleMode
@@ -91,10 +92,16 @@ private fun HalamanRoot(application: Application) {
     val prefsRepo = remember(application) { ReaderPreferencesRepository(application.applicationContext) }
     val isGuestMode by prefsRepo.guestModeFlow.collectAsStateWithLifecycle(initialValue = false)
     val scope = rememberCoroutineScope()
-    var currentUser by remember { mutableStateOf(Firebase.auth.currentUser) }
+    val firebaseReady = remember(application) { isFirebaseInitialized(application) }
+    var currentUser by remember(firebaseReady) {
+        mutableStateOf(if (firebaseReady) Firebase.auth.currentUser else null)
+    }
     val systemDark = isSystemInDarkTheme()
 
-    DisposableEffect(Unit) {
+    DisposableEffect(firebaseReady) {
+        if (!firebaseReady) {
+            return@DisposableEffect onDispose {}
+        }
         val listener = FirebaseAuth.AuthStateListener { auth ->
             currentUser = auth.currentUser
         }
@@ -114,7 +121,7 @@ private fun HalamanRoot(application: Application) {
                     application = application,
                     systemDark = systemDark,
                     onGoogleUpgradeSuccess = {
-                        currentUser = Firebase.auth.currentUser
+                        currentUser = if (firebaseReady) Firebase.auth.currentUser else null
                         scope.launch { prefsRepo.setGuestMode(false) }
                     },
                     onGuestSignOut = {
@@ -132,7 +139,7 @@ private fun HalamanRoot(application: Application) {
                     application = application,
                     systemDark = systemDark,
                     onGoogleUpgradeSuccess = {
-                        currentUser = Firebase.auth.currentUser
+                        currentUser = if (firebaseReady) Firebase.auth.currentUser else null
                         scope.launch { prefsRepo.setGuestMode(false) }
                     },
                     onGuestSignOut = {
@@ -146,12 +153,13 @@ private fun HalamanRoot(application: Application) {
             HalamanTheme(darkTheme = systemDark) {
                 AuthScreen(
                     onAuthSuccess = {
-                        currentUser = Firebase.auth.currentUser
+                        currentUser = if (firebaseReady) Firebase.auth.currentUser else null
                         scope.launch { prefsRepo.setGuestMode(false) }
                     },
                     onContinueAsGuest = {
                         scope.launch { prefsRepo.setGuestMode(true) }
-                    }
+                    },
+                    firebaseAvailable = firebaseReady
                 )
             }
         }
