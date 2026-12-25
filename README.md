@@ -3,12 +3,12 @@
 Aplikasi Android untuk membaca manhwa dan komik lintas situs scanlation dengan pencarian pintar, unduhan offline massal, dan rak status baca.
 
 ## Fitur Utama
-- **Pencarian Pintar & Preview**: Pencarian 2 tingkat (*Cocok dengan Kata Kunci* lalu *Terkait Tema*) dengan dukungan alias terjemahan Inggris/Korea dan AI Gemini, lengkap dengan lembar preview sebelum menyimpan.
-- **Chip Tema Populer & Riwayat Pencarian**: Temukan judul dengan cepat lewat chip tema seperti *Reincarnation*, *Regression*, *Murim*, dan *Villainess*, serta riwayat pencarian lokal yang bisa dihapus kapan saja.
+- **Pencarian Cerdas & Preview**: Pencarian 2 tingkat (*Cocok dengan Kata Kunci* lalu *Terkait Tema*) dengan dukungan AI Gemini, lengkap dengan lembar preview sebelum menyimpan.
+- **Chip Tema Populer & Riwayat Pencarian**: Temukan judul dengan cepat lewat team cerita serta riwayat pencarian lokal yang bisa dihapus kapan saja.
 - **Reader Nyaman**: Mendukung *pinch-to-zoom* (hingga 3×), ketuk ganda untuk zoom cepat, preload bab berikutnya secara otomatis, mode tampilan Krem/Sepia/Gelap, dan ukuran font yang dapat digeser atau diketik langsung.
 - **Unduh Offline Massal**: Pilih beberapa bab sekaligus dari halaman detail dan unduh berurutan dengan indikator progres dan tombol batal.
 - **Rak Status Baca**: Kelompokkan koleksi ke dalam rak *Sedang Dibaca*, *Rencana Baca*, *Selesai*, dan *Ditunda*.
-- **Sinkronisasi Cloud & Mode Tamu**: Masuk dengan Google (Firebase Firestore) atau gunakan mode tamu lokal (Room Database).
+- **Sinkronisasi Cloud & Mode Tamu**: Masuk dengan Google atau gunakan mode tamu.
 - **Cek Update Otomatis**: Memeriksa rilis APK terbaru di GitHub secara otomatis saat aplikasi dibuka, kembali aktif, dan setiap 30 menit.
 
 ## Cara Download & Install (APK)
