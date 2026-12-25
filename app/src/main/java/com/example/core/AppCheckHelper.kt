@@ -8,6 +8,7 @@ import com.google.firebase.FirebaseApp
 import com.google.firebase.appcheck.FirebaseAppCheck
 import com.google.firebase.appcheck.debug.DebugAppCheckProviderFactory
 import com.google.firebase.appcheck.recaptcha.RecaptchaAppCheckProviderFactory
+import com.google.firebase.auth.FirebaseAuth
 
 private const val TAG = "AppCheckInit"
 private const val DEBUG_TOKEN_EXTRA = "FIREBASE_APPCHECK_DEBUG_TOKEN"
@@ -15,18 +16,107 @@ private const val DEBUG_STORE_PREFIX = "com.google.firebase.appcheck.debug.store
 private const val DEBUG_SECRET_KEY = "com.google.firebase.appcheck.debug.DEBUG_SECRET"
 private const val RECAPTCHA_SITE_KEY_RES = "recaptcha_site_key"
 
+enum class FirebaseInitStatus {
+    READY,
+    MISSING_CONFIG,
+    INIT_FAILED
+}
+
+data class FirebaseState(
+    val status: FirebaseInitStatus,
+    val detail: String = ""
+) {
+    val isReady: Boolean get() = status == FirebaseInitStatus.READY
+}
+
+internal fun hasGoogleServicesResources(context: Context): Boolean {
+    val res = context.resources
+    val pkg = context.packageName
+    fun nonBlankString(name: String): Boolean {
+        val id = res.getIdentifier(name, "string", pkg)
+        return id != 0 && runCatching { res.getString(id).isNotBlank() }.getOrDefault(false)
+    }
+    return nonBlankString("google_app_id") &&
+        nonBlankString("google_api_key") &&
+        nonBlankString("project_id")
+}
+
 /**
- * Returns true when a default FirebaseApp has been initialized (i.e. google-services.json
- * resources are present in this build). Safe to call on CI APKs built without Firebase secrets.
+ * Pure evaluator to keep Firebase availability logic easy to unit-test without mocking static APIs.
  */
-fun isFirebaseInitialized(context: Context): Boolean {
-    return try {
-        if (FirebaseApp.getApps(context).isEmpty()) {
-            FirebaseApp.initializeApp(context)
+internal fun evaluateFirebaseState(
+    configFlag: Boolean,
+    hasResources: Boolean,
+    ensureDefaultApp: () -> Result<Unit>
+): FirebaseState {
+    if (!configFlag && !hasResources) {
+        return FirebaseState(
+            status = FirebaseInitStatus.MISSING_CONFIG,
+            detail = "Konfigurasi google-services.json tidak ditemukan di build ini."
+        )
+    }
+    val initResult = ensureDefaultApp()
+    return if (initResult.isSuccess) {
+        FirebaseState(status = FirebaseInitStatus.READY)
+    } else {
+        val reason = initResult.exceptionOrNull()?.message?.take(120).orEmpty()
+        FirebaseState(
+            status = FirebaseInitStatus.INIT_FAILED,
+            detail = if (reason.isNotBlank()) reason else "FirebaseApp gagal diinisialisasi."
+        )
+    }
+}
+
+/**
+ * Verifies that the DEFAULT FirebaseApp instance is initialized and usable.
+ * Never relies solely on FirebaseApp.getApps(context).isNotEmpty(), because a non-default
+ * app can leave FirebaseApp.getInstance() throwing IllegalStateException.
+ */
+fun resolveFirebaseState(context: Context): FirebaseState {
+    val appContext = context.applicationContext ?: context
+    return evaluateFirebaseState(
+        configFlag = BuildConfig.FIREBASE_CONFIGURED,
+        hasResources = hasGoogleServicesResources(appContext),
+        ensureDefaultApp = {
+            runCatching {
+                val defaultReady = runCatching { FirebaseApp.getInstance() }.isSuccess
+                if (!defaultReady) {
+                    val initialized = FirebaseApp.initializeApp(appContext)
+                        ?: throw IllegalStateException("FirebaseApp.initializeApp mengembalikan null (cek resource google-services.json).")
+                    // Explicitly confirm the default instance exists before reporting READY.
+                    FirebaseApp.getInstance().let {
+                        if (it.name != initialized.name && initialized.name == FirebaseApp.DEFAULT_APP_NAME) {
+                            throw IllegalStateException("Instance default FirebaseApp tidak cocok.")
+                        }
+                    }
+                }
+                Unit
+            }
         }
-        FirebaseApp.getApps(context).isNotEmpty()
-    } catch (_: Exception) {
-        false
+    )
+}
+
+/**
+ * Returns true when the default FirebaseApp instance is initialized and ready.
+ * Safe to call on CI APKs built without Firebase secrets.
+ */
+fun isFirebaseInitialized(context: Context): Boolean = resolveFirebaseState(context).isReady
+
+/**
+ * Safe single-entry accessor for FirebaseAuth. Returns null instead of crashing
+ * when the default FirebaseApp is missing or failed to initialize.
+ */
+fun getFirebaseAuthOrNull(context: Context): FirebaseAuth? {
+    val state = resolveFirebaseState(context)
+    if (!state.isReady) {
+        Log.w(TAG, "FirebaseAuth skipped (${state.status}): ${state.detail}")
+        return null
+    }
+    return try {
+        FirebaseAuth.getInstance()
+    } catch (e: Exception) {
+        Log.w(TAG, "FirebaseAuth.getInstance failed: ${e.message}", e)
+        null
     }
 }
 
@@ -36,8 +126,9 @@ fun isFirebaseInitialized(context: Context): Boolean {
  */
 fun configureAppCheck(context: Context, intent: Intent?) {
     try {
-        if (!isFirebaseInitialized(context)) {
-            Log.w(TAG, "FirebaseApp is not initialized (missing google-services.json?); skipping App Check setup.")
+        val state = resolveFirebaseState(context)
+        if (!state.isReady) {
+            Log.w(TAG, "Skipping App Check setup (${state.status}): ${state.detail}")
             return
         }
 

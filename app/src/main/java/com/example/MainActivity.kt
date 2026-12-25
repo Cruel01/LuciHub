@@ -42,7 +42,8 @@ import com.example.core.AppStrings
 import com.example.core.LocalAppStrings
 import com.example.core.NetworkImageLoader
 import com.example.core.configureAppCheck
-import com.example.core.isFirebaseInitialized
+import com.example.core.getFirebaseAuthOrNull
+import com.example.core.resolveFirebaseState
 import com.example.data.model.ProgressLinePosition
 import com.example.data.model.ReaderSurfaceMode
 import com.example.data.model.ThemeScheduleMode
@@ -66,9 +67,7 @@ import com.example.ui.theme.HalamanTheme
 import com.example.ui.theme.shouldUseDarkTheme
 import com.example.viewmodel.HalamanViewModel
 import com.example.viewmodel.ScreenRoute
-import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.auth.auth
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -92,22 +91,26 @@ private fun HalamanRoot(application: Application) {
     val prefsRepo = remember(application) { ReaderPreferencesRepository(application.applicationContext) }
     val isGuestMode by prefsRepo.guestModeFlow.collectAsStateWithLifecycle(initialValue = false)
     val scope = rememberCoroutineScope()
-    val firebaseReady = remember(application) { isFirebaseInitialized(application) }
-    var currentUser by remember(firebaseReady) {
-        mutableStateOf(if (firebaseReady) Firebase.auth.currentUser else null)
+    val firebaseState = remember(application) { resolveFirebaseState(application) }
+    val firebaseAuth = remember(firebaseState.isReady) {
+        if (firebaseState.isReady) getFirebaseAuthOrNull(application) else null
+    }
+    var currentUser by remember(firebaseAuth) {
+        mutableStateOf(runCatching { firebaseAuth?.currentUser }.getOrNull())
     }
     val systemDark = isSystemInDarkTheme()
+    val appVersionLabel = remember { "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})" }
 
-    DisposableEffect(firebaseReady) {
-        if (!firebaseReady) {
+    DisposableEffect(firebaseAuth) {
+        if (firebaseAuth == null) {
             return@DisposableEffect onDispose {}
         }
         val listener = FirebaseAuth.AuthStateListener { auth ->
             currentUser = auth.currentUser
         }
-        Firebase.auth.addAuthStateListener(listener)
+        runCatching { firebaseAuth.addAuthStateListener(listener) }
         onDispose {
-            Firebase.auth.removeAuthStateListener(listener)
+            runCatching { firebaseAuth.removeAuthStateListener(listener) }
         }
     }
 
@@ -121,7 +124,7 @@ private fun HalamanRoot(application: Application) {
                     application = application,
                     systemDark = systemDark,
                     onGoogleUpgradeSuccess = {
-                        currentUser = if (firebaseReady) Firebase.auth.currentUser else null
+                        currentUser = runCatching { firebaseAuth?.currentUser }.getOrNull()
                         scope.launch { prefsRepo.setGuestMode(false) }
                     },
                     onGuestSignOut = {
@@ -139,7 +142,7 @@ private fun HalamanRoot(application: Application) {
                     application = application,
                     systemDark = systemDark,
                     onGoogleUpgradeSuccess = {
-                        currentUser = if (firebaseReady) Firebase.auth.currentUser else null
+                        currentUser = runCatching { firebaseAuth?.currentUser }.getOrNull()
                         scope.launch { prefsRepo.setGuestMode(false) }
                     },
                     onGuestSignOut = {
@@ -153,13 +156,14 @@ private fun HalamanRoot(application: Application) {
             HalamanTheme(darkTheme = systemDark) {
                 AuthScreen(
                     onAuthSuccess = {
-                        currentUser = if (firebaseReady) Firebase.auth.currentUser else null
+                        currentUser = runCatching { firebaseAuth?.currentUser }.getOrNull()
                         scope.launch { prefsRepo.setGuestMode(false) }
                     },
                     onContinueAsGuest = {
                         scope.launch { prefsRepo.setGuestMode(true) }
                     },
-                    firebaseAvailable = firebaseReady
+                    firebaseState = firebaseState,
+                    appVersionLabel = appVersionLabel
                 )
             }
         }

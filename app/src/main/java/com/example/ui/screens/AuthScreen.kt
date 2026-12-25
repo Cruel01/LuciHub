@@ -20,8 +20,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.PersonOutline
@@ -55,14 +57,14 @@ import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
 import androidx.credentials.exceptions.NoCredentialException
 import com.example.R
-import com.example.core.isFirebaseInitialized
+import com.example.core.FirebaseInitStatus
+import com.example.core.FirebaseState
+import com.example.core.getFirebaseAuthOrNull
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential.Companion.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
-import com.google.firebase.Firebase
 import com.google.firebase.auth.GoogleAuthProvider
-import com.google.firebase.auth.auth
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
@@ -83,11 +85,12 @@ fun attemptAutoSignIn(
     onUnauthenticated: () -> Unit,
     scope: CoroutineScope
 ) {
-    if (!isFirebaseInitialized(context)) {
+    val firebaseAuth = getFirebaseAuthOrNull(context)
+    if (firebaseAuth == null) {
         onUnauthenticated()
         return
     }
-    if (Firebase.auth.currentUser != null) {
+    if (runCatching { firebaseAuth.currentUser }.getOrNull() != null) {
         onAuthSuccess()
         return
     }
@@ -114,7 +117,7 @@ fun attemptAutoSignIn(
             val cred = credentialManager.getCredential(activity, request).credential
             if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
                 val token = GoogleIdTokenCredential.createFrom(cred.data).idToken
-                Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
+                firebaseAuth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
                 onAuthSuccess()
             } else {
                 onUnauthenticated()
@@ -137,8 +140,9 @@ fun onGoogleSignInClicked(
     scope: CoroutineScope,
     onAuthCancelled: () -> Unit = {}
 ) {
-    if (!isFirebaseInitialized(context)) {
-        onAuthError("Login Google belum aktif di build ini (konfigurasi google-services.json tidak ditemukan). Silakan lanjut lewat Mode Tamu.")
+    val firebaseAuth = getFirebaseAuthOrNull(context)
+    if (firebaseAuth == null) {
+        onAuthError("Login Google belum aktif di build ini (konfigurasi google-services.json tidak ditemukan atau gagal inisialisasi). Silakan lanjut lewat Mode Tamu.")
         return
     }
     val activity = context.findActivity() ?: run {
@@ -160,7 +164,7 @@ fun onGoogleSignInClicked(
             val cred = credentialManager.getCredential(activity, request).credential
             if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
                 val token = GoogleIdTokenCredential.createFrom(cred.data).idToken
-                Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
+                firebaseAuth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
                 onAuthSuccess()
             } else {
                 onAuthError("Tipe kredensial tidak dikenali.")
@@ -192,7 +196,7 @@ fun signOutUser(
             } catch (e: Exception) {
                 Log.w("Auth", "Failed to clear credential state: ${e.message}")
             } finally {
-                runCatching { Firebase.auth.signOut() }
+                runCatching { com.google.firebase.auth.FirebaseAuth.getInstance().signOut() }
                 onSignOutComplete()
             }
         }
@@ -203,7 +207,8 @@ fun signOutUser(
 fun AuthScreen(
     onAuthSuccess: () -> Unit,
     onContinueAsGuest: () -> Unit,
-    firebaseAvailable: Boolean = true
+    firebaseState: FirebaseState = FirebaseState(FirebaseInitStatus.READY),
+    appVersionLabel: String = ""
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -222,6 +227,7 @@ fun AuthScreen(
             modifier = Modifier
                 .widthIn(max = 460.dp)
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 28.dp, vertical = 24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
@@ -282,7 +288,7 @@ fun AuthScreen(
                         textAlign = TextAlign.Center
                     )
                 }
-            } else if (!firebaseAvailable) {
+            } else if (!firebaseState.isReady) {
                 Surface(
                     shape = RoundedCornerShape(14.dp),
                     color = MaterialTheme.colorScheme.secondaryContainer,
@@ -291,13 +297,39 @@ fun AuthScreen(
                         .padding(bottom = 16.dp)
                         .testTag("firebase_unavailable_notice")
                 ) {
-                    Text(
-                        text = "Build APK ini dibuat tanpa konfigurasi Firebase (google-services.json). Kamu tetap bisa langsung memakai aplikasi lewat Mode Tamu.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    Column(
                         modifier = Modifier.padding(12.dp),
-                        textAlign = TextAlign.Center
-                    )
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        val headline = when (firebaseState.status) {
+                            FirebaseInitStatus.MISSING_CONFIG -> "Mode Tamu aktif (Firebase belum dikonfigurasi pada APK ini)."
+                            FirebaseInitStatus.INIT_FAILED -> "Mode Tamu aktif (inisialisasi Firebase gagal pada APK ini)."
+                            FirebaseInitStatus.READY -> ""
+                        }
+                        Text(
+                            text = headline,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            textAlign = TextAlign.Center
+                        )
+                        if (firebaseState.detail.isNotBlank()) {
+                            Text(
+                                text = firebaseState.detail,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f),
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                        if (appVersionLabel.isNotBlank()) {
+                            Text(
+                                text = "Build: $appVersionLabel",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.7f),
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    }
                 }
             }
 

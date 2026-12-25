@@ -24,8 +24,25 @@ android {
     val defaultGithubRepo = (project.findProperty("githubRepo") as String?) ?: ""
     buildConfigField("String", "GITHUB_RELEASES_REPO", "\"$defaultGithubRepo\"")
 
+    val googleServicesFile = file("google-services.json")
+    val hasValidGoogleServices = runCatching {
+      if (!googleServicesFile.exists()) return@runCatching false
+      val parsed = groovy.json.JsonSlurper().parse(googleServicesFile) as? Map<*, *> ?: return@runCatching false
+      val projectInfo = parsed["project_info"] as? Map<*, *> ?: return@runCatching false
+      val projectId = projectInfo["project_id"]?.toString()?.trim().orEmpty()
+      if (projectId.isBlank() || projectId == "remixed-project-id") return@runCatching false
+      val clients = parsed["client"] as? List<*> ?: return@runCatching false
+      clients.any { entry ->
+        val clientMap = entry as? Map<*, *> ?: return@any false
+        val info = clientMap["client_info"] as? Map<*, *> ?: return@any false
+        val androidInfo = info["android_client_info"] as? Map<*, *> ?: return@any false
+        androidInfo["package_name"]?.toString()?.trim() == "com.aistudio.halaman.mnhwqr"
+      }
+    }.getOrDefault(false)
+    buildConfigField("boolean", "FIREBASE_CONFIGURED", hasValidGoogleServices.toString())
+
     // Provide fallback default_web_client_id only when google-services.json is absent (e.g. GitHub Actions CI)
-    if (!file("google-services.json").exists()) {
+    if (!googleServicesFile.exists()) {
       resValue("string", "default_web_client_id", "placeholder-configure-in-firebase")
     }
 

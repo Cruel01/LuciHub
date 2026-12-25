@@ -103,16 +103,101 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
-      - name: Restore google-services.json from secret (optional)
+      - name: Restore & validate google-services.json from secret (optional)
+        id: firebase_cfg
         env:
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
         run: |
-          if [ -n "$GOOGLE_SERVICES_JSON" ]; then
-            echo "$GOOGLE_SERVICES_JSON" > app/google-services.json
-            echo "google-services.json restored from GitHub Secret."
-          else
-            echo "No GOOGLE_SERVICES_JSON secret found — building with fallback default_web_client_id."
-          fi
+          python3 - <<'PY'
+          import base64, json, os, pathlib, sys
+
+          target = pathlib.Path("app/google-services.json")
+          expected_pkg = "com.aistudio.halaman.mnhwqr"
+          secret = os.environ.get("GOOGLE_SERVICES_JSON", "").strip()
+
+          def validate(raw_text: str):
+              cleaned = raw_text.lstrip("\ufeff").strip()
+              data = json.loads(cleaned)
+              if not isinstance(data, dict):
+                  return None, "JSON bukan object"
+              project_id = str((data.get("project_info") or {}).get("project_id", "")).strip()
+              if not project_id or project_id == "remixed-project-id":
+                  return None, "project_id kosong atau masih placeholder"
+              clients = data.get("client") or []
+              matched = any(
+                  str(((c or {}).get("client_info") or {}).get("android_client_info", {}).get("package_name", "")).strip() == expected_pkg
+                  for c in clients if isinstance(c, dict)
+              )
+              if not matched:
+                  return None, f"package_name {expected_pkg} tidak ditemukan"
+              return cleaned, project_id
+
+          def write_output(key: str, val: str):
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+                  fh.write(f"{key}={val}\n")
+
+          def write_summary(msg: str):
+              summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summary_path:
+                  with open(summary_path, "a", encoding="utf-8") as fh:
+                      fh.write(msg + "\n")
+
+          if secret:
+              candidates = [("raw JSON", secret)]
+              try:
+                  decoded = base64.b64decode(secret, validate=False).decode("utf-8")
+                  candidates.append(("base64 JSON", decoded))
+              except Exception:
+                  pass
+              chosen = None
+              last_err = "format tidak valid"
+              for label, content in candidates:
+                  try:
+                      cleaned, info = validate(content)
+                      if cleaned is not None:
+                          chosen = (label, cleaned, info)
+                          break
+                      last_err = f"{label}: {info}"
+                  except Exception as exc:
+                      last_err = f"{label}: {exc}"
+              if chosen:
+                  label, cleaned, project_id = chosen
+                  target.write_text(cleaned + "\n", encoding="utf-8")
+                  print(f"google-services.json valid ({label}, project={project_id}).")
+                  write_output("ready", "true")
+                  write_output("status_label", f"Firebase Aktif (project: {project_id})")
+                  write_summary(f"### Firebase Config\n- Status: **Firebase Aktif** (secret `{label}`, project `{project_id}`)")
+                  sys.exit(0)
+              else:
+                  print(f"::warning::GOOGLE_SERVICES_JSON secret tidak valid ({last_err}). Build lanjut dengan fallback Mode Tamu.")
+                  if target.exists():
+                      target.unlink()
+                  write_output("ready", "false")
+                  write_output("status_label", f"Mode Tamu Saja (secret tidak valid: {last_err})")
+                  write_summary(f"### Firebase Config\n- Status: **Mode Tamu Saja**\n- Alasan: `{last_err}`")
+                  sys.exit(0)
+
+          if target.exists():
+              try:
+                  cleaned, info = validate(target.read_text(encoding="utf-8"))
+                  if cleaned is not None:
+                      print(f"Using valid repo google-services.json (project={info}).")
+                      write_output("ready", "true")
+                      write_output("status_label", f"Firebase Aktif (project: {info})")
+                      write_summary(f"### Firebase Config\n- Status: **Firebase Aktif** (file repo, project `{info}`)")
+                      sys.exit(0)
+                  else:
+                      print(f"::warning::app/google-services.json di repo tidak valid ({info}). Build lanjut dengan fallback Mode Tamu.")
+                      target.unlink()
+              except Exception as exc:
+                  print(f"::warning::app/google-services.json di repo gagal dibaca ({exc}). Build lanjut dengan fallback Mode Tamu.")
+                  target.unlink()
+
+          print("::warning::GOOGLE_SERVICES_JSON secret belum diatur dan file repo tidak ada. APK akan dibangun untuk Mode Tamu.")
+          write_output("ready", "false")
+          write_output("status_label", "Mode Tamu Saja (GOOGLE_SERVICES_JSON belum diatur)")
+          write_summary("### Firebase Config\n- Status: **Mode Tamu Saja** (`GOOGLE_SERVICES_JSON` secret belum diatur)")
+          PY
 
       - name: Restore release keystore from secret (optional)
         id: signing
@@ -156,6 +241,20 @@ jobs:
             -PgithubRepo="${{ steps.meta.outputs.repo }}" \
             --no-daemon --stacktrace
 
+      - name: Verify release Google Services resources
+        id: firebase_verify
+        run: |
+          RES_XML="app/build/generated/res/processReleaseGoogleServices/values/values.xml"
+          if [ -f "$RES_XML" ] && grep -q 'name="google_app_id"' "$RES_XML" && grep -q 'name="project_id"' "$RES_XML"; then
+            echo "res_ok=true" >> "$GITHUB_OUTPUT"
+            echo "final_badge=Firebase Aktif (Login Google & Cloud Sync)" >> "$GITHUB_OUTPUT"
+            echo "Verified google_app_id and project_id in release resources."
+          else
+            echo "res_ok=false" >> "$GITHUB_OUTPUT"
+            echo "final_badge=${{ steps.firebase_cfg.outputs.status_label }}" >> "$GITHUB_OUTPUT"
+            echo "::warning::Release build does NOT include Firebase google_app_id resources — app will run safely in Guest Mode."
+          fi
+
       - name: Rename APK artifact
         run: |
           APK_SRC=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
@@ -173,6 +272,8 @@ jobs:
           name: LuciHub ${{ steps.meta.outputs.tag }}
           body: |
             ${{ steps.meta.outputs.notes }}
+
+            - **Status Firebase:** ${{ steps.firebase_verify.outputs.final_badge }}
           files: LuciHub-${{ steps.meta.outputs.tag }}.apk
           generate_release_notes: true
           make_latest: true
