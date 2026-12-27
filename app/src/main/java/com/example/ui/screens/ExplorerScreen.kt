@@ -1,8 +1,13 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -28,6 +33,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -108,9 +114,16 @@ import com.example.ui.components.EditorialTitleText
 import com.example.ui.components.FloatingTopBarSurface
 import com.example.ui.components.GlobeLanguageButton
 import com.example.ui.components.ManhwaCoverImage
+import com.example.ui.components.MotionTokens
 import com.example.ui.components.ReloadExistingDialog
 import com.example.ui.components.QuickPlusButton
+import androidx.compose.material.icons.rounded.Link
+import androidx.compose.foundation.layout.heightIn
+import com.example.core.WebViewCookieBridge
+import com.example.ui.components.ImportSeriesByUrlDialog
 import com.example.ui.components.SourceBadgePill
+import com.example.ui.components.SourceVerificationWebViewDialog
+import com.example.ui.components.staggeredEntrance
 import com.example.viewmodel.HalamanUiState
 
 @Composable
@@ -145,7 +158,10 @@ fun ExplorerScreen(
     onRequestFetchConfirmation: () -> Unit = { onSyncSelected(emptySet(), "") },
     onRequestFetchNewWithGenre: (String) -> Unit = { g -> onSyncSelected(emptySet(), g) },
     onReloadSavedReadings: (ReloadScopeMode, String, String) -> Unit = { _, _, _ -> onRequestFetchConfirmation() },
-    onDeleteAllReadings: () -> Unit = {}
+    onDeleteAllReadings: () -> Unit = {},
+    onImportSeriesUrl: (url: String, onComplete: (Result<String>) -> Unit) -> Unit = { _, cb ->
+        cb(Result.failure(UnsupportedOperationException("Impor URL belum dihubungkan.")))
+    }
 ) {
     val strings = LocalAppStrings.current
     var editingManhwa by remember { mutableStateOf<ManhwaItem?>(null) }
@@ -153,6 +169,9 @@ fun ExplorerScreen(
     var showFilterSheet by remember { mutableStateOf(false) }
     var showDeleteAllDialog by remember { mutableStateOf(false) }
     var showReloadDialog by remember { mutableStateOf(false) }
+    var showImportUrlDialog by remember { mutableStateOf(false) }
+    var importInitialUrl by remember { mutableStateOf("") }
+    var webViewVerifyTarget by remember { mutableStateOf<Triple<String, String, Boolean>?>(null) }
     var previewGroup by remember { mutableStateOf<SmartSearchGroup?>(null) }
     var previewInitialCandidateId by remember { mutableStateOf<String?>(null) }
     val sortedSources = remember(state.sources) { curatedBuiltInSources(state.sources) }
@@ -194,6 +213,10 @@ fun ExplorerScreen(
                 }
             matchesQuery && matchesSource && matchesGenre
         }
+    }
+
+    val progressByManhwaId = remember(state.progressList) {
+        state.progressList.associateBy { it.manhwaId }
     }
 
     Box(
@@ -405,12 +428,12 @@ fun ExplorerScreen(
                 }
             }
 
-            // Filters ONLY appear once readings have been fetched successfully
+            // Unified single-row filter bar (Filter pill + Reset + Sources + Divider + Genres)
             item {
                 AnimatedVisibility(
                     visible = hasLibraryItems,
-                    enter = fadeIn(),
-                    exit = fadeOut()
+                    enter = fadeIn(tween(MotionTokens.QUICK_MS)),
+                    exit = fadeOut(tween(MotionTokens.INSTANT_MS))
                 ) {
                     Row(
                         modifier = Modifier
@@ -419,109 +442,137 @@ fun ExplorerScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        // Left Grid icon button to open full filter popup sheet without horizontal scrolling
+                        // Compact Filter pill button with animated active badge
                         Surface(
-                            shape = RoundedCornerShape(16.dp),
+                            shape = RoundedCornerShape(50.dp),
                             color = if (activeFilterCount > 0) MaterialTheme.colorScheme.primaryContainer
                             else MaterialTheme.colorScheme.surfaceVariant,
                             border = BorderStroke(
                                 1.dp,
                                 if (activeFilterCount > 0) MaterialTheme.colorScheme.primary
-                                else MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
+                                else MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
                             ),
                             modifier = Modifier
-                                .clip(RoundedCornerShape(16.dp))
+                                .height(48.dp)
+                                .clip(RoundedCornerShape(50.dp))
                                 .clickable { showFilterSheet = true }
                                 .testTag("open_filter_grid_button")
                         ) {
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier.size(width = 48.dp, height = 56.dp)
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.GridView,
                                     contentDescription = "Buka semua filter",
                                     tint = if (activeFilterCount > 0) MaterialTheme.colorScheme.primary
                                     else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(22.dp)
+                                    modifier = Modifier.size(18.dp)
                                 )
-                                if (activeFilterCount > 0) {
-                                    Surface(
-                                        shape = RoundedCornerShape(50.dp),
-                                        color = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier
-                                            .align(Alignment.TopEnd)
-                                            .padding(4.dp)
-                                    ) {
-                                        Text(
-                                            text = "$activeFilterCount",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onPrimary,
-                                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
-                                        )
+                                Text(
+                                    text = "Filter",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = if (activeFilterCount > 0) MaterialTheme.colorScheme.onPrimaryContainer
+                                    else MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                                AnimatedContent(
+                                    targetState = activeFilterCount,
+                                    transitionSpec = {
+                                        (scaleIn(MotionTokens.popSpring()) + fadeIn()) togetherWith
+                                            (scaleOut() + fadeOut())
+                                    },
+                                    label = "filterBadgeCount"
+                                ) { count ->
+                                    if (count > 0) {
+                                        Surface(
+                                            shape = RoundedCornerShape(50.dp),
+                                            color = MaterialTheme.colorScheme.primary
+                                        ) {
+                                            Text(
+                                                text = "$count",
+                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                                color = MaterialTheme.colorScheme.onPrimary,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                            )
+                                        }
                                     }
                                 }
                             }
                         }
 
-                        Column(
+                        LazyRow(
                             modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                            contentPadding = PaddingValues(end = 18.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            if (fetchedSourceNames.isNotEmpty()) {
-                                LazyRow(
-                                    contentPadding = PaddingValues(end = 18.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    items(fetchedSourceNames) { srcName ->
-                                        val selected = srcName in state.selectedSourceFilters
-                                        FilterChip(
-                                            selected = selected,
-                                            onClick = { onToggleSourceFilter(srcName) },
-                                            shape = RoundedCornerShape(50.dp),
-                                            label = { Text(srcName, maxLines = 1) },
-                                            colors = FilterChipDefaults.filterChipColors(
-                                                selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                                                selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
-                                            )
-                                        )
-                                    }
-                                }
-                            }
-                            LazyRow(
-                                contentPadding = PaddingValues(end = 18.dp),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                if (activeFilterCount > 0) {
-                                    item {
-                                        FilterChip(
-                                            selected = false,
-                                            onClick = onClearFilters,
-                                            shape = RoundedCornerShape(50.dp),
-                                            label = { Text(strings.resetFilter) },
-                                            leadingIcon = {
-                                                Icon(
-                                                    Icons.Rounded.Clear,
-                                                    contentDescription = null,
-                                                    modifier = Modifier.size(16.dp)
-                                                )
-                                            }
-                                        )
-                                    }
-                                }
-                                items(CanonicalGenres.ALL) { genre ->
-                                    val selected = genre in state.selectedGenreFilters
+                            if (activeFilterCount > 0) {
+                                item(key = "filter_reset") {
                                     FilterChip(
-                                        selected = selected,
-                                        onClick = { onToggleGenreFilter(genre) },
+                                        selected = false,
+                                        onClick = onClearFilters,
                                         shape = RoundedCornerShape(50.dp),
-                                        label = { Text(genre, maxLines = 1) },
-                                        colors = FilterChipDefaults.filterChipColors(
-                                            selectedContainerColor = MaterialTheme.colorScheme.primary,
-                                            selectedLabelColor = MaterialTheme.colorScheme.onPrimary
-                                        )
+                                        label = { Text(strings.resetFilter, maxLines = 1) },
+                                        leadingIcon = {
+                                            Icon(
+                                                Icons.Rounded.Clear,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        },
+                                        modifier = Modifier.testTag("explorer_reset_filter_chip")
                                     )
                                 }
+                            }
+                            items(fetchedSourceNames, key = { "src_$it" }) { srcName ->
+                                val selected = srcName in state.selectedSourceFilters
+                                FilterChip(
+                                    selected = selected,
+                                    onClick = { onToggleSourceFilter(srcName) },
+                                    shape = RoundedCornerShape(50.dp),
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Public,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                    },
+                                    label = { Text(srcName, maxLines = 1, softWrap = false) },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
+                                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                        selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        selectedLeadingIconColor = MaterialTheme.colorScheme.primary
+                                    ),
+                                    modifier = Modifier.testTag("explorer_source_chip_${srcName.lowercase().replace(' ', '_')}")
+                                )
+                            }
+                            if (fetchedSourceNames.isNotEmpty()) {
+                                item(key = "filter_divider") {
+                                    Box(
+                                        modifier = Modifier
+                                            .width(1.dp)
+                                            .height(22.dp)
+                                            .background(MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
+                                    )
+                                }
+                            }
+                            items(CanonicalGenres.ALL, key = { "genre_$it" }) { genre ->
+                                val selected = genre in state.selectedGenreFilters
+                                FilterChip(
+                                    selected = selected,
+                                    onClick = { onToggleGenreFilter(genre) },
+                                    shape = RoundedCornerShape(50.dp),
+                                    label = { Text(genre, maxLines = 1, softWrap = false) },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = MaterialTheme.colorScheme.primary,
+                                        selectedLabelColor = MaterialTheme.colorScheme.onPrimary
+                                    ),
+                                    modifier = Modifier.testTag("explorer_genre_chip_${genre.lowercase().replace(' ', '_')}")
+                                )
                             }
                         }
                     }
@@ -805,15 +856,18 @@ fun ExplorerScreen(
                         )
                     }
                 }
-                items(filteredLibrary, key = { it.id }) { item ->
+                itemsIndexed(filteredLibrary, key = { _, it -> it.id }) { idx, item ->
                     ExplorerManhwaRow(
                         item = item,
                         langCode = strings.langCode,
+                        unreadCount = com.example.data.model.computeUnreadChaptersCount(item, progressByManhwaId[item.id]),
                         onOpen = { onOpenDetail(item.id) },
                         onToggleFavorite = { onToggleFavorite(item) },
                         onEdit = { editingManhwa = item },
                         onDelete = { onDeleteManhwa(item.id) },
-                        modifier = Modifier.padding(horizontal = 18.dp)
+                        modifier = Modifier
+                            .padding(horizontal = 18.dp)
+                            .staggeredEntrance(index = idx, key = "exp_${item.id}")
                     )
                 }
             }
@@ -978,13 +1032,65 @@ fun ExplorerScreen(
                                     style = MaterialTheme.typography.titleSmall
                                 )
                                 state.smartSearchStatuses.forEach { st ->
-                                    Text(
-                                        text = "${st.sourceName}: ${if (st.success) "0 hasil" else st.message}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = if (st.success) MaterialTheme.colorScheme.onSurfaceVariant
-                                        else MaterialTheme.colorScheme.error,
-                                        maxLines = 2
+                                    val matchingSrc = sortedSources.firstOrNull {
+                                        it.name.equals(st.sourceName, ignoreCase = true)
+                                    }
+                                    val canVerify = !st.success && matchingSrc != null &&
+                                        !matchingSrc.baseUrl.contains("api.mangadex.org", ignoreCase = true)
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text(
+                                            text = "${st.sourceName}: ${if (st.success) "0 hasil" else st.message}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (st.success) MaterialTheme.colorScheme.onSurfaceVariant
+                                            else MaterialTheme.colorScheme.error,
+                                            maxLines = 2,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        if (canVerify && matchingSrc != null) {
+                                            TextButton(
+                                                onClick = {
+                                                    webViewVerifyTarget = Triple(
+                                                        matchingSrc.name,
+                                                        matchingSrc.baseUrl,
+                                                        true
+                                                    )
+                                                },
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                                modifier = Modifier
+                                                    .heightIn(min = 48.dp)
+                                                    .testTag("smart_status_verify_${matchingSrc.id}")
+                                            ) {
+                                                Text(
+                                                    text = "Verifikasi",
+                                                    style = MaterialTheme.typography.labelSmall
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                Spacer(modifier = Modifier.height(2.dp))
+                                OutlinedButton(
+                                    onClick = {
+                                        importInitialUrl = ""
+                                        showImportUrlDialog = true
+                                    },
+                                    shape = RoundedCornerShape(50.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                        .testTag("smart_search_import_url_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Link,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
                                     )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Tambah dari Link Seri")
                                 }
                             }
                         }
@@ -1104,6 +1210,15 @@ fun ExplorerScreen(
             onFetchNewReadings = { genre ->
                 onDismissSourcesSheet()
                 onRequestFetchNewWithGenre(genre)
+            },
+            onOpenImportUrl = {
+                onDismissSourcesSheet()
+                importInitialUrl = ""
+                showImportUrlDialog = true
+            },
+            onOpenSourceWebView = { src ->
+                onDismissSourcesSheet()
+                webViewVerifyTarget = Triple(src.name, src.baseUrl, false)
             }
         )
     }
@@ -1159,6 +1274,39 @@ fun ExplorerScreen(
             }
         )
     }
+
+    if (showImportUrlDialog) {
+        ImportSeriesByUrlDialog(
+            initialUrl = importInitialUrl,
+            onDismiss = { showImportUrlDialog = false },
+            onImport = { url, onComplete ->
+                onImportSeriesUrl(url, onComplete)
+            },
+            onOpenWebView = { url ->
+                importInitialUrl = url
+                showImportUrlDialog = false
+                webViewVerifyTarget = Triple("Verifikasi Situs", url, false)
+            }
+        )
+    }
+
+    webViewVerifyTarget?.let { (sourceName, url, retrySearchOnDone) ->
+        SourceVerificationWebViewDialog(
+            sourceName = sourceName,
+            targetUrl = url,
+            onDismiss = {
+                webViewVerifyTarget = null
+            },
+            onVerifiedAndRetry = {
+                webViewVerifyTarget = null
+                if (retrySearchOnDone && state.searchQuery.isNotBlank()) {
+                    onTriggerSmartSearch(state.searchQuery)
+                } else if (importInitialUrl.isNotBlank()) {
+                    showImportUrlDialog = true
+                }
+            }
+        )
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -1166,6 +1314,7 @@ fun ExplorerScreen(
 private fun ExplorerManhwaRow(
     item: ManhwaItem,
     langCode: String,
+    unreadCount: Int = 0,
     onOpen: () -> Unit,
     onToggleFavorite: () -> Unit,
     onEdit: () -> Unit,
@@ -1200,6 +1349,16 @@ private fun ExplorerManhwaRow(
                         .align(Alignment.TopEnd)
                         .padding(5.dp)
                 )
+                if (unreadCount > 0) {
+                    com.example.ui.components.UnreadChaptersBadge(
+                        count = unreadCount,
+                        isEn = langCode == "en",
+                        testTag = "explorer_unread_badge_${item.id}",
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .padding(4.dp)
+                    )
+                }
             }
             Column(
                 modifier = Modifier.weight(1f),
@@ -1802,7 +1961,9 @@ private fun ManageSourcesSheet(
     onDismiss: () -> Unit,
     onToggleEnabled: (ManhwaSource, Boolean) -> Unit,
     onRestoreDefaults: () -> Unit,
-    onFetchNewReadings: (targetGenre: String) -> Unit
+    onFetchNewReadings: (targetGenre: String) -> Unit,
+    onOpenImportUrl: () -> Unit,
+    onOpenSourceWebView: (ManhwaSource) -> Unit
 ) {
     var selectedGenre by remember { mutableStateOf("") }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -1881,16 +2042,32 @@ private fun ManageSourcesSheet(
                 }
             }
 
-            OutlinedButton(
-                onClick = onRestoreDefaults,
-                shape = RoundedCornerShape(50.dp),
-                modifier = Modifier
-                    .height(48.dp)
-                    .testTag("restore_default_sources_button")
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(modifier = Modifier.width(6.dp))
-                Text("Perbaiki 6 Sumber Default")
+                OutlinedButton(
+                    onClick = onRestoreDefaults,
+                    shape = RoundedCornerShape(50.dp),
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("restore_default_sources_button")
+                ) {
+                    Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Perbaiki 6 Sumber Default")
+                }
+                OutlinedButton(
+                    onClick = onOpenImportUrl,
+                    shape = RoundedCornerShape(50.dp),
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("sources_import_url_button")
+                ) {
+                    Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Tambah dari Link Seri")
+                }
             }
 
             sources.forEach { src ->
@@ -1934,6 +2111,29 @@ private fun ManageSourcesSheet(
                                 },
                                 maxLines = 2
                             )
+                            val hasCfSession = remember(src.baseUrl) {
+                                !isMangaDex && WebViewCookieBridge.hasCloudflareCookie(src.baseUrl)
+                            }
+                            if (hasCfSession) {
+                                Text(
+                                    text = "Sesi WebView/Cloudflare aktif",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.tertiary
+                                )
+                            }
+                        }
+                        if (!isMangaDex) {
+                            IconButton(
+                                onClick = { onOpenSourceWebView(src) },
+                                modifier = Modifier.testTag("source_webview_${src.id}")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Public,
+                                    contentDescription = "Buka WebView ${src.name}",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
                         }
                         Switch(
                             checked = src.enabled,

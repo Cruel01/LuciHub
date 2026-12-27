@@ -1,7 +1,18 @@
 package com.example.ui.components
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -36,6 +47,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.CompareArrows
 import androidx.compose.material.icons.automirrored.rounded.Login
 import androidx.compose.material.icons.automirrored.rounded.Logout
+import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material.icons.outlined.Home
@@ -44,19 +56,31 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.SystemUpdateAlt
+import androidx.compose.material.icons.rounded.UploadFile
+import com.example.core.FirebaseInitStatus
+import com.example.core.FirebaseState
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -88,6 +112,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalUriHandler
@@ -109,12 +134,17 @@ import com.example.R
 import com.example.core.LocalAppStrings
 import com.example.core.formatRelativeTime
 import com.example.data.model.BulkGetSummary
+import com.example.data.model.ChapterAccessStatus
+import com.example.data.model.DefaultSourcesCatalog
 import com.example.data.model.DuplicateCandidate
 import com.example.data.model.DuplicateGroup
+import com.example.data.model.ManhwaSource
 import com.example.data.model.PendingFetchRequest
 import com.example.data.model.ReaderPreferences
 import com.example.data.model.ReaderSurfaceMode
 import com.example.data.model.ReloadScopeMode
+import com.example.data.model.SourceDiagnosticProbeResult
+import com.example.data.model.SourceStatusSummary
 import com.example.data.model.ThemeScheduleMode
 import com.example.data.model.sourceBadgeCode
 import com.example.data.network.AppUpdateInfo
@@ -345,9 +375,10 @@ fun QuickPlusButton(
 ) {
     val bgColor by animateColorAsState(
         targetValue = if (isActive) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary,
-        animationSpec = spring(),
+        animationSpec = MotionTokens.snappySpring(),
         label = "quickPlusBg"
     )
+    val popScale = rememberTogglePopScale(active = isActive, peakScale = 1.24f)
     IconButton(
         onClick = onClick,
         modifier = modifier.testTag(testTag)
@@ -355,17 +386,30 @@ fun QuickPlusButton(
         Box(
             modifier = Modifier
                 .size(32.dp)
+                .graphicsLayer {
+                    scaleX = popScale
+                    scaleY = popScale
+                }
                 .shadow(4.dp, CircleShape)
                 .clip(CircleShape)
                 .background(bgColor),
             contentAlignment = Alignment.Center
         ) {
-            Icon(
-                imageVector = if (isActive) Icons.Rounded.Bookmark else Icons.Rounded.Add,
-                contentDescription = contentDescription,
-                tint = Color.White,
-                modifier = Modifier.size(18.dp)
-            )
+            AnimatedContent(
+                targetState = isActive,
+                transitionSpec = {
+                    (scaleIn(MotionTokens.popSpring(), initialScale = 0.6f) + fadeIn(tween(120))) togetherWith
+                        (scaleOut(targetScale = 0.6f) + fadeOut(tween(100)))
+                },
+                label = "quickPlusIcon"
+            ) { active ->
+                Icon(
+                    imageVector = if (active) Icons.Rounded.Bookmark else Icons.Rounded.Add,
+                    contentDescription = contentDescription,
+                    tint = Color.White,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
         }
     }
 }
@@ -426,6 +470,11 @@ fun FloatingBottomNavBar(
                         animationSpec = spring(),
                         label = "navTint"
                     )
+                    val iconScale by animateFloatAsState(
+                        targetValue = if (selected) 1.09f else 1f,
+                        animationSpec = MotionTokens.popSpring(),
+                        label = "navIconScale"
+                    )
                     Column(
                         modifier = Modifier
                             .weight(1f)
@@ -442,7 +491,12 @@ fun FloatingBottomNavBar(
                             imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
                             contentDescription = tab.labelSelector(strings),
                             tint = contentColor,
-                            modifier = Modifier.size(22.dp)
+                            modifier = Modifier
+                                .size(22.dp)
+                                .graphicsLayer {
+                                    scaleX = iconScale
+                                    scaleY = iconScale
+                                }
                         )
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
@@ -568,6 +622,33 @@ fun FetchConfirmationDialog(
     )
 }
 
+fun friendlySourceStatusMessage(status: SourceStatusSummary, isEn: Boolean = false): String {
+    if (status.success) {
+        return if (status.itemCount > 0) {
+            if (isEn) "${status.itemCount} titles found." else "${status.itemCount} judul ditemukan."
+        } else {
+            if (isEn) "No new titles available." else "Belum ada judul baru."
+        }
+    }
+    val combined = "${status.message} ${status.errorDetail}".lowercase()
+    return when {
+        status.httpCode == 403 || combined.contains("cloudflare") || combined.contains("captcha") || combined.contains("verifikasi") ->
+            if (isEn) "Needs browser verification first." else "Perlu verifikasi situs di browser dulu."
+        status.httpCode == 429 || combined.contains("rate") || combined.contains("too many") ->
+            if (isEn) "Site is busy. Try again shortly." else "Situs sedang sibuk. Coba lagi sebentar lagi."
+        status.httpCode == 404 ->
+            if (isEn) "Catalog page not found." else "Halaman katalog sumber belum ditemukan."
+        status.httpCode in 500..599 ->
+            if (isEn) "Source server is temporarily unavailable." else "Server sumber sedang gangguan."
+        combined.contains("timeout") || combined.contains("timed out") ->
+            if (isEn) "Connection took too long." else "Koneksi ke sumber terlalu lama."
+        combined.contains("unknownhost") || combined.contains("connect") || combined.contains("network") || combined.contains("koneksi") ->
+            if (isEn) "Could not reach this source." else "Tidak dapat terhubung ke sumber."
+        else ->
+            if (isEn) "Could not fetch titles right now." else "Belum bisa mengambil data dari sumber ini."
+    }
+}
+
 @Composable
 fun BulkGetResultDialog(
     summary: BulkGetSummary,
@@ -577,6 +658,7 @@ fun BulkGetResultDialog(
     onOpenSources: () -> Unit = {}
 ) {
     val strings = LocalAppStrings.current
+    val isEn = strings.langCode == "en"
     val hasFailures = summary.sourceStatuses.any { !it.success }
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -612,8 +694,18 @@ fun BulkGetResultDialog(
                 )
                 if (summary.rejectedJunkCount > 0 || summary.skippedEmptyCount > 0) {
                     val qualityNotes = buildList {
-                        if (summary.rejectedJunkCount > 0) add("${summary.rejectedJunkCount} sampah/tanpa cover ditolak")
-                        if (summary.skippedEmptyCount > 0) add("${summary.skippedEmptyCount} bab kosong dilewati")
+                        if (summary.rejectedJunkCount > 0) {
+                            add(
+                                if (isEn) "${summary.rejectedJunkCount} invalid items filtered"
+                                else "${summary.rejectedJunkCount} item tidak sesuai disaring"
+                            )
+                        }
+                        if (summary.skippedEmptyCount > 0) {
+                            add(
+                                if (isEn) "${summary.skippedEmptyCount} without chapters skipped"
+                                else "${summary.skippedEmptyCount} judul tanpa bab dilewati"
+                            )
+                        }
                     }.joinToString(" · ")
                     Surface(
                         shape = RoundedCornerShape(12.dp),
@@ -640,8 +732,8 @@ fun BulkGetResultDialog(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(
-                            modifier = Modifier.padding(11.dp),
-                            verticalArrangement = Arrangement.spacedBy(5.dp)
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -658,69 +750,26 @@ fun BulkGetResultDialog(
                                     style = MaterialTheme.typography.labelLarge,
                                     modifier = Modifier.weight(1f)
                                 )
-                                if (st.httpCode > 0) {
-                                    Surface(
-                                        shape = RoundedCornerShape(50.dp),
-                                        color = if (st.success) MaterialTheme.colorScheme.tertiary.copy(alpha = 0.16f)
-                                        else MaterialTheme.colorScheme.error.copy(alpha = 0.16f)
-                                    ) {
-                                        Text(
-                                            text = "HTTP ${st.httpCode}",
-                                            style = MaterialTheme.typography.labelSmall.copy(
-                                                fontSize = 10.sp,
-                                                fontWeight = FontWeight.Bold
-                                            ),
-                                            color = if (st.success) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error,
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
-                                        )
-                                    }
-                                }
                             }
                             Text(
-                                text = st.message,
+                                text = friendlySourceStatusMessage(st, isEn = isEn),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
-                            if (st.rejectedJunkCount > 0) {
-                                Text(
-                                    text = "${st.rejectedJunkCount} item tidak valid/chapter/tanpa cover disaring.",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            if (!st.success && (st.endpointUrl.isNotBlank() || st.errorDetail.isNotBlank())) {
-                                Surface(
-                                    shape = RoundedCornerShape(12.dp),
-                                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Column(
-                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
-                                        verticalArrangement = Arrangement.spacedBy(2.dp)
-                                    ) {
-                                        if (st.endpointUrl.isNotBlank()) {
-                                            Text(
-                                                text = "URL: ${st.endpointUrl}",
-                                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                maxLines = 2,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-                                        if (st.errorDetail.isNotBlank()) {
-                                            Text(
-                                                text = st.errorDetail,
-                                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                                                color = MaterialTheme.colorScheme.error,
-                                                maxLines = 4,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-                                    }
-                                }
-                            }
                         }
                     }
+                }
+                if (hasFailures) {
+                    Text(
+                        text = if (isEn) {
+                            "Technical details are available in Settings → Source Diagnostics."
+                        } else {
+                            "Detail teknis tersimpan di Pengaturan → Diagnostik Sumber."
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.testTag("bulk_result_diagnostics_hint")
+                    )
                 }
                 if (hasFailures) {
                     Row(
@@ -1050,12 +1099,24 @@ fun SettingsBottomSheet(
     updateStatusMessage: String? = null,
     onCheckForUpdate: () -> Unit = {},
     realtimeRepoSlug: String = "",
-    lastUpdateCheckLabel: String? = null
+    lastUpdateCheckLabel: String? = null,
+    firebaseState: FirebaseState? = null,
+    appVersionLabel: String = "",
+    onRetryFirebaseInit: () -> Unit = {},
+    onSyncCloudNow: () -> Unit = {},
+    onExportBackup: () -> Unit = {},
+    onImportBackup: () -> Unit = {},
+    lastSyncDiagnostics: BulkGetSummary? = null,
+    sources: List<ManhwaSource> = emptyList(),
+    liveProbeResult: SourceDiagnosticProbeResult? = null,
+    onRunLiveSourceTest: (ManhwaSource) -> Unit = {},
+    onOpenSourceWebView: (ManhwaSource) -> Unit = {}
 ) {
     val isEn = prefs.appLanguage == "en"
     var fontSizeInput by remember(prefs.readerFontSizeSp.toInt()) {
         mutableStateOf(prefs.readerFontSizeSp.toInt().toString())
     }
+    var diagnosticsExpanded by remember { mutableStateOf(false) }
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         containerColor = MaterialTheme.colorScheme.surface,
@@ -1385,6 +1446,609 @@ fun SettingsBottomSheet(
                 }
             }
 
+            // Compact Firebase / Cloud Status & Quick Sync/Retry Card
+            if (firebaseState != null) {
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = if (firebaseState.isReady && !isGuest) {
+                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
+                    } else {
+                        MaterialTheme.colorScheme.surfaceVariant
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_firebase_status_card")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = when {
+                                        firebaseState.isReady && !isGuest -> Icons.Rounded.CloudDone
+                                        firebaseState.isReady -> Icons.Rounded.CloudSync
+                                        else -> Icons.Rounded.CloudOff
+                                    },
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                                Text(
+                                    text = when {
+                                        firebaseState.isReady && !isGuest ->
+                                            if (isEn) "Firebase Cloud Active" else "Cloud Firebase Aktif"
+                                        firebaseState.isReady ->
+                                            if (isEn) "Guest Mode (Cloud Ready)" else "Mode Tamu (Cloud Siap)"
+                                        firebaseState.status == FirebaseInitStatus.MISSING_CONFIG ->
+                                            if (isEn) "Guest Mode (Missing Config)" else "Mode Tamu (Konfig Hilang)"
+                                        else ->
+                                            if (isEn) "Guest Mode (Init Failed)" else "Mode Tamu (Gagal Init)"
+                                    },
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                            if (appVersionLabel.isNotBlank()) {
+                                Text(
+                                    text = appVersionLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+
+                        if (!firebaseState.isReady) {
+                            val detailText = buildString {
+                                if (firebaseState.detail.isNotBlank()) append(firebaseState.detail)
+                                if (firebaseState.missingKeys.isNotEmpty() && !firebaseState.detail.contains(firebaseState.missingKeys.first())) {
+                                    if (isNotEmpty()) append("\n")
+                                    append("Resource hilang: ${firebaseState.missingKeys.joinToString(", ")}")
+                                }
+                            }
+                            if (detailText.isNotBlank()) {
+                                Text(
+                                    text = detailText,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = onRetryFirebaseInit,
+                                shape = RoundedCornerShape(50.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("settings_retry_firebase_button")
+                            ) {
+                                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(if (isEn) "Retry Firebase Init" else "Coba Ulang Koneksi Firebase")
+                            }
+                        } else if (!isGuest) {
+                            OutlinedButton(
+                                onClick = onSyncCloudNow,
+                                shape = RoundedCornerShape(50.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("settings_sync_cloud_button")
+                            ) {
+                                Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(if (isEn) "Sync Progress to Cloud" else "Sinkronkan Progres ke Cloud")
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Local JSON Backup (Zero-Permission SAF)
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("settings_backup_card")
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = if (isEn) "Local Progress Backup (JSON)" else "Backup Progres Lokal (JSON)",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = if (isEn) {
+                            "Save or restore your library, reading progress, bookmarks, and preferences offline."
+                        } else {
+                            "Simpan atau pulihkan katalog, progres baca, bookmark, dan pengaturan langsung tanpa izin penyimpanan luas."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = onExportBackup,
+                            shape = RoundedCornerShape(50.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("settings_export_backup_button")
+                        ) {
+                            Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(if (isEn) "Export" else "Ekspor", maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = onImportBackup,
+                            shape = RoundedCornerShape(50.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("settings_import_backup_button")
+                        ) {
+                            Icon(Icons.Rounded.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(if (isEn) "Import" else "Impor", maxLines = 1)
+                        }
+                    }
+                }
+            }
+
+            // Expandable Technical Source Diagnostics Card
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("settings_diagnostics_card")
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 56.dp)
+                            .clickable { diagnosticsExpanded = !diagnosticsExpanded }
+                            .padding(horizontal = 14.dp, vertical = 12.dp)
+                            .testTag("settings_diagnostics_toggle"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Info,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (isEn) "Source Diagnostics" else "Diagnostik Sumber",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = if (lastSyncDiagnostics == null && liveProbeResult == null) {
+                                    if (isEn) "Test sources live or inspect sync logs."
+                                    else "Uji langsung sumber & lihat catatan teknis."
+                                } else {
+                                    if (isEn) "Live source tester, HTTP codes, and details"
+                                    else "Uji sumber langsung, kode HTTP, dan rincian teknis"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Icon(
+                            imageVector = if (diagnosticsExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                            contentDescription = if (diagnosticsExpanded) {
+                                if (isEn) "Collapse diagnostics" else "Tutup diagnostik"
+                            } else {
+                                if (isEn) "Expand diagnostics" else "Buka diagnostik"
+                            },
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    AnimatedVisibility(
+                        visible = diagnosticsExpanded,
+                        enter = expandVertically(tween(200)) + fadeIn(tween(180)),
+                        exit = shrinkVertically(tween(180)) + fadeOut(tween(140))
+                    ) {
+                        val probeSources = remember(sources) {
+                            if (sources.isNotEmpty()) sources
+                            else DefaultSourcesCatalog.ALL.map { seed ->
+                                ManhwaSource(
+                                    id = seed.id,
+                                    name = seed.name,
+                                    baseUrl = seed.baseUrl,
+                                    adapterType = seed.adapter.name,
+                                    enabled = seed.defaultEnabled
+                                )
+                            }
+                        }
+                        var selectedProbeId by remember(probeSources) {
+                            mutableStateOf(
+                                probeSources.firstOrNull { it.name.contains("Asura", true) }?.id
+                                    ?: probeSources.firstOrNull()?.id.orEmpty()
+                            )
+                        }
+                        val activeProbeSource = probeSources.firstOrNull { it.id == selectedProbeId }
+                            ?: probeSources.firstOrNull()
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 14.dp, end = 14.dp, bottom = 14.dp)
+                                .testTag("settings_diagnostics_panel"),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
+
+                            // Interactive 3-Stage Live Front-End Source & Reader Tester
+                            Text(
+                                text = if (isEn) "Live Source & Comic Reader Test" else "Uji Langsung Sumber & Isi Komik",
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = if (isEn) {
+                                    "Pick any scanlation below to check Titles, Chapters, and Comic Pages live."
+                                } else {
+                                    "Pilih salah satu sumber di bawah untuk mengecek Daftar Judul, Daftar Bab, dan Halaman Isi Komik secara langsung."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                probeSources.forEach { src ->
+                                    val selected = src.id == activeProbeSource?.id
+                                    FilterChip(
+                                        selected = selected,
+                                        onClick = { selectedProbeId = src.id },
+                                        shape = RoundedCornerShape(50.dp),
+                                        label = {
+                                            Text(
+                                                text = src.name,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                maxLines = 1
+                                            )
+                                        },
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("probe_source_chip_${src.id}")
+                                    )
+                                }
+                            }
+                            if (activeProbeSource != null) {
+                                Button(
+                                    onClick = { onRunLiveSourceTest(activeProbeSource) },
+                                    enabled = liveProbeResult?.inProgress != true,
+                                    shape = RoundedCornerShape(50.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                        .testTag("settings_run_live_probe_button")
+                                ) {
+                                    if (liveProbeResult?.inProgress == true) {
+                                        CircularProgressIndicator(
+                                            strokeWidth = 2.dp,
+                                            color = MaterialTheme.colorScheme.onPrimary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Rounded.PlayArrow,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = if (liveProbeResult?.inProgress == true) {
+                                            if (isEn) "Checking ${activeProbeSource.name}..." else "Mengecek ${activeProbeSource.name}..."
+                                        } else {
+                                            if (isEn) "Check Titles → Chapters → Comic Pages" else "Cek Daftar Judul → Bab → Halaman Komik"
+                                        }
+                                    )
+                                }
+                            }
+
+                            if (liveProbeResult != null && !liveProbeResult.inProgress) {
+                                val probeTarget = probeSources.firstOrNull { it.id == liveProbeResult.sourceId } ?: activeProbeSource
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f),
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (liveProbeResult.pagesOk) {
+                                            MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f)
+                                        } else {
+                                            MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
+                                        }
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("settings_live_probe_result")
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = if (isEn) "Probe Result: ${liveProbeResult.sourceName}" else "Hasil Uji: ${liveProbeResult.sourceName}",
+                                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                        @Composable
+                                        fun ProbeStageLine(ok: Boolean, stage: String, note: String) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = if (ok) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,
+                                                    contentDescription = null,
+                                                    tint = if (ok) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                                Text(
+                                                    text = "$stage: $note",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurface
+                                                )
+                                            }
+                                        }
+                                        ProbeStageLine(
+                                            ok = liveProbeResult.catalogOk,
+                                            stage = if (isEn) "1. Titles" else "1. Daftar Judul",
+                                            note = liveProbeResult.catalogNote
+                                        )
+                                        ProbeStageLine(
+                                            ok = liveProbeResult.chaptersOk,
+                                            stage = if (isEn) "2. Chapters" else "2. Daftar Bab",
+                                            note = liveProbeResult.chaptersNote
+                                        )
+                                        ProbeStageLine(
+                                            ok = liveProbeResult.pagesOk,
+                                            stage = if (isEn) "3. Comic Pages" else "3. Halaman Isi Komik",
+                                            note = liveProbeResult.pagesNote
+                                        )
+                                        if (liveProbeResult.technicalTrace.isNotBlank()) {
+                                            Text(
+                                                text = liveProbeResult.technicalTrace,
+                                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 3,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        if (!liveProbeResult.pagesOk && probeTarget != null &&
+                                            (liveProbeResult.accessStatus == ChapterAccessStatus.BLOCKED ||
+                                                liveProbeResult.accessStatus == ChapterAccessStatus.EMPTY ||
+                                                liveProbeResult.accessStatus == ChapterAccessStatus.PAYWALLED)
+                                        ) {
+                                            OutlinedButton(
+                                                onClick = { onOpenSourceWebView(probeTarget) },
+                                                shape = RoundedCornerShape(50.dp),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .heightIn(min = 48.dp)
+                                                    .testTag("settings_probe_open_webview_button")
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Language,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                Text(
+                                                    if (isEn) "Verify in WebView (${probeTarget.name})"
+                                                    else "Verifikasi WebView (${probeTarget.name})"
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
+
+                            val diag = lastSyncDiagnostics
+                            if (diag == null || diag.sourceStatuses.isEmpty()) {
+                                Text(
+                                    text = if (isEn) {
+                                        "Run a library fetch to inspect batch source response details."
+                                    } else {
+                                        "Jalankan pengambilan library terlebih dahulu untuk melihat log batch tiap sumber."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            } else {
+                                Text(
+                                    text = if (isEn) {
+                                        "Last run: ${diag.succeededSources}/${diag.totalSources} ok · saved ${diag.savedUniqueCount} · filtered ${diag.rejectedJunkCount} · skipped ${diag.skippedEmptyCount}"
+                                    } else {
+                                        "Terakhir: ${diag.succeededSources}/${diag.totalSources} sukses · ${diag.savedUniqueCount} tersimpan · ${diag.rejectedJunkCount} disaring · ${diag.skippedEmptyCount} dilewati"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                diag.sourceStatuses.forEach { st ->
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.8f),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(10.dp),
+                                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Text(
+                                                    text = st.sourceName,
+                                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                                    color = MaterialTheme.colorScheme.onSurface,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                if (st.httpCode > 0) {
+                                                    Text(
+                                                        text = "HTTP ${st.httpCode}",
+                                                        style = MaterialTheme.typography.labelSmall.copy(
+                                                            fontSize = 10.sp,
+                                                            fontWeight = FontWeight.Bold
+                                                        ),
+                                                        color = if (st.success) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error
+                                                    )
+                                                }
+                                            }
+                                            Text(
+                                                text = st.message,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                            if (st.rejectedJunkCount > 0) {
+                                                Text(
+                                                    text = "Disaring: ${st.rejectedJunkCount}",
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                            if (st.endpointUrl.isNotBlank()) {
+                                                Text(
+                                                    text = "URL: ${st.endpointUrl}",
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            if (st.errorDetail.isNotBlank()) {
+                                                Text(
+                                                    text = st.errorDetail,
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                                    color = MaterialTheme.colorScheme.error,
+                                                    maxLines = 4,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Collapsible "Cara Kerja Aplikasi" Guideline Card
+            var howItWorksExpanded by remember { mutableStateOf(false) }
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 52.dp)
+                            .clickable { howItWorksExpanded = !howItWorksExpanded }
+                            .padding(horizontal = 14.dp, vertical = 10.dp)
+                            .testTag("settings_how_it_works_toggle"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.MenuBook,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = if (isEn) "How This App Works" else "Cara Kerja Aplikasi",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        Text(
+                            text = if (howItWorksExpanded) {
+                                if (isEn) "Hide" else "Tutup"
+                            } else {
+                                if (isEn) "Read" else "Lihat"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    AnimatedVisibility(visible = howItWorksExpanded) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 14.dp, end = 14.dp, bottom = 14.dp)
+                                .testTag("settings_how_it_works_panel"),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+                            val guideItems = if (isEn) {
+                                listOf(
+                                    "Fast API + Single Headless WebView Queue" to "Titles and chapters load via fast APIs first. When a site blocks API calls or returns 404, one reusable hidden WebView queues requests sequentially while blocking images, fonts, video, and ads to keep RAM light.",
+                                    "Local-First Storage" to "Batch-fetched catalog data is stored directly on your device so browsing feels instant and saves cloud quota.",
+                                    "On-Device Smart Filtering (No Cloud AI)" to "A lightweight local scoring filter removes ads, novels, promo banners, and links from unrelated sidebar comics so chapter lists stay in order.",
+                                    "Paid Chapters Hidden & Auto Re-Checked" to "Paid or early-access chapters are hidden from your list instead of cluttering it. The app remembers when they unlock and re-checks automatically on reload or release date."
+                                )
+                            } else {
+                                listOf(
+                                    "API Cepat + Antrean 1 Headless WebView" to "Judul dan bab selalu diambil lewat jalur API tercepat dulu. Bila situs menutup API atau error 404, 1 WebView tersembunyi dipakai bergantian sambil memblokir gambar, font, video, dan iklan agar RAM tetap lega.",
+                                    "Simpan Lokal Super Cepat" to "Hasil pengambilan massal (misalnya 50 judul) langsung disimpan di perangkat agar jelajah terasa instan dan hemat kuota.",
+                                    "Filter Cerdas Lokal Tanpa Kuota AI" to "Penyaring statistik ringan di perangkat otomatis membuang iklan, novel, gambar promo, dan tautan seri lain dari menu samping sehingga urutan bab tetap rapi.",
+                                    "Bab Berbayar Disembunyikan & Cek Ulang" to "Bab berbayar atau akses awal tidak dimasukkan ke daftar baca agar tidak membingungkan. Aplikasi mencatat jadwal gratisnya dan otomatis mengecek ulang saat tanggal rilis tiba atau saat kamu memuat ulang halaman detail."
+                                )
+                            }
+                            guideItems.forEachIndexed { idx, (heading, body) ->
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = "${idx + 1}. $heading",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        text = body,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             Spacer(modifier = Modifier.height(4.dp))
 
             if (isGuest) {
@@ -1660,6 +2324,29 @@ fun ReloadExistingDialog(
             }
         }
     )
+}
+
+@Composable
+fun UnreadChaptersBadge(
+    count: Int,
+    isEn: Boolean = false,
+    modifier: Modifier = Modifier,
+    testTag: String = "unread_chapters_badge"
+) {
+    if (count <= 0) return
+    Surface(
+        shape = RoundedCornerShape(50.dp),
+        color = MaterialTheme.colorScheme.primary,
+        modifier = modifier.testTag(testTag)
+    ) {
+        Text(
+            text = if (isEn) "+$count new" else "+$count baru",
+            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+            color = MaterialTheme.colorScheme.onPrimary,
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+        )
+    }
 }
 
 fun formatDurationIndonesian(totalSeconds: Long): String {

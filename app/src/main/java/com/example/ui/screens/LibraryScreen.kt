@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -21,6 +22,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -54,13 +56,17 @@ import com.example.R
 import com.example.core.LocalAppStrings
 import com.example.data.model.BookmarkType
 import com.example.data.model.ReadingShelfStatus
+import com.example.data.model.computeUnreadChaptersCount
 import com.example.ui.components.DeleteAllReadingsDialog
 import com.example.ui.components.EditorialTitleText
 import com.example.ui.components.FloatingTopBarSurface
 import com.example.ui.components.GlobeLanguageButton
 import com.example.ui.components.ManhwaCoverImage
+import com.example.ui.components.MotionTokens
 import com.example.ui.components.SourceBadgePill
+import com.example.ui.components.UnreadChaptersBadge
 import com.example.ui.components.formatDurationIndonesian
+import com.example.ui.components.staggeredEntrance
 import com.example.viewmodel.HalamanUiState
 
 private enum class LibraryTab(val label: String) {
@@ -96,6 +102,9 @@ fun LibraryScreen(
     }
     val pageBookmarks = remember(state.bookmarks) {
         state.bookmarks.filter { it.typeEnum() == BookmarkType.PAGE }
+    }
+    val progressByManhwaId = remember(state.progressList) {
+        state.progressList.associateBy { it.manhwaId }
     }
 
     val totalCount = when (activeTab) {
@@ -222,27 +231,42 @@ fun LibraryScreen(
 
         Spacer(modifier = Modifier.height(6.dp))
 
-        LazyColumn(
-            modifier = Modifier.weight(1f),
-            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 6.dp, bottom = 120.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            if (totalCount == 0) {
-                item {
-                    LibraryEmptyState(tab = activeTab)
-                }
-            } else {
-                when (activeTab) {
-                    LibraryTab.FAVORITES -> {
-                        items(favoriteBooks, key = { it.id }) { item ->
-                            Surface(
-                                shape = RoundedCornerShape(18.dp),
-                                color = MaterialTheme.colorScheme.surfaceVariant,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(18.dp))
-                                    .clickable { onOpenDetail(item.id) }
-                            ) {
+        AnimatedContent(
+            targetState = activeTab,
+            transitionSpec = {
+                MotionTokens.tabTransition(forward = targetState.ordinal >= initialState.ordinal)
+            },
+            label = "libraryTabContent",
+            modifier = Modifier.weight(1f)
+        ) { currentTab ->
+            val currentTabCount = when (currentTab) {
+                LibraryTab.FAVORITES -> favoriteBooks.size
+                LibraryTab.PAGES -> pageBookmarks.size
+                LibraryTab.OFFLINE -> state.offlineChapters.size
+                LibraryTab.HISTORY -> state.progressList.size
+            }
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 6.dp, bottom = 120.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                if (currentTabCount == 0) {
+                    item {
+                        LibraryEmptyState(tab = currentTab)
+                    }
+                } else {
+                    when (currentTab) {
+                        LibraryTab.FAVORITES -> {
+                            itemsIndexed(favoriteBooks, key = { _, it -> it.id }) { idx, item ->
+                                Surface(
+                                    shape = RoundedCornerShape(18.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .staggeredEntrance(index = idx, key = "lib_fav_${item.id}")
+                                        .clip(RoundedCornerShape(18.dp))
+                                        .clickable { onOpenDetail(item.id) }
+                                ) {
                                 Row(
                                     modifier = Modifier.padding(12.dp),
                                     verticalAlignment = Alignment.CenterVertically,
@@ -277,6 +301,12 @@ fun LibraryScreen(
                                                 "${item.totalChapters} bab · ${item.sourceNames.firstOrNull() ?: "Manual"}",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = MaterialTheme.colorScheme.primary
+                                            )
+                                            val unreadCount = computeUnreadChaptersCount(item, progressByManhwaId[item.id])
+                                            UnreadChaptersBadge(
+                                                count = unreadCount,
+                                                isEn = isEn,
+                                                testTag = "library_unread_badge_${item.id}"
                                             )
                                             val shelf = item.readingShelfStatus()
                                             if (shelf != ReadingShelfStatus.NONE) {
@@ -435,9 +465,10 @@ fun LibraryScreen(
                 ) {
                     Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        if (state.isSyncingSources) strings.syncingLabel else strings.syncAllSources
-                    )
+                        Text(
+                            if (state.isSyncingSources) strings.syncingLabel else strings.syncAllSources
+                        )
+                    }
                 }
             }
         }

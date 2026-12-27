@@ -40,6 +40,17 @@ data class OfflineChapterEntity(
     val downloadedAt: Long = System.currentTimeMillis()
 )
 
+@Entity(tableName = "pending_unlock_chapters")
+data class PendingUnlockChapterEntity(
+    @PrimaryKey val chapterKey: String,
+    val manhwaId: String,
+    val chapterNumber: Double,
+    val externalUrl: String,
+    val sourceName: String,
+    val unlockAtMillis: Long = 0L,
+    val lastCheckedAtMillis: Long = System.currentTimeMillis()
+)
+
 @Entity(tableName = "local_resume_positions")
 data class LocalResumeEntity(
     @PrimaryKey val manhwaId: String,
@@ -263,6 +274,18 @@ interface OfflineDao {
 
     @Query("DELETE FROM local_resume_positions")
     suspend fun clearAllResumePositions()
+
+    @Query("SELECT * FROM pending_unlock_chapters WHERE manhwaId = :manhwaId ORDER BY chapterNumber DESC")
+    suspend fun getPendingUnlockChapters(manhwaId: String): List<PendingUnlockChapterEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertPendingUnlockChapters(list: List<PendingUnlockChapterEntity>)
+
+    @Query("DELETE FROM pending_unlock_chapters WHERE chapterKey = :key")
+    suspend fun deletePendingUnlockChapter(key: String)
+
+    @Query("DELETE FROM pending_unlock_chapters WHERE manhwaId = :manhwaId")
+    suspend fun clearPendingUnlockForManhwa(manhwaId: String)
 }
 
 @Dao
@@ -333,9 +356,10 @@ interface GuestDao {
         GuestSourceEntity::class,
         GuestManhwaEntity::class,
         GuestBookmarkEntity::class,
-        GuestRecommendationEntity::class
+        GuestRecommendationEntity::class,
+        PendingUnlockChapterEntity::class
     ],
-    version = 5,
+    version = 6,
     exportSchema = false
 )
 abstract class HalamanDatabase : RoomDatabase() {
@@ -358,13 +382,31 @@ abstract class HalamanDatabase : RoomDatabase() {
             }
         }
 
+        internal val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS pending_unlock_chapters (
+                        chapterKey TEXT NOT NULL PRIMARY KEY,
+                        manhwaId TEXT NOT NULL,
+                        chapterNumber REAL NOT NULL,
+                        externalUrl TEXT NOT NULL,
+                        sourceName TEXT NOT NULL,
+                        unlockAtMillis INTEGER NOT NULL,
+                        lastCheckedAtMillis INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun getInstance(context: Context): HalamanDatabase =
             INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     HalamanDatabase::class.java,
                     "halaman_offline.db"
-                ).addMigrations(MIGRATION_3_4, MIGRATION_4_5)
+                ).addMigrations(MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                     .fallbackToDestructiveMigration(true)
                     .build()
                     .also { INSTANCE = it }

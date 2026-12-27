@@ -730,4 +730,98 @@ class MultiSourceFetcherIntegrationTest {
         assertTrue("Vortexscan must check api.vortexscans.org/api/posts first", requestedUrls.first().startsWith("https://api.vortexscans.org/api/posts"))
         assertTrue("IkenCMS must not probe generic HTML /series or /comics", requestedUrls.none { it.endsWith("/series") || it.endsWith("/comics") })
     }
+
+    @Test
+    fun `Valirscan falls back to api_posts with searchTerm and maps relative cover to media_valirscans_org`() = runTest {
+        val requestedUrls = mutableListOf<String>()
+        val postsPayload = """
+            {
+              "posts": [
+                {
+                  "id": 301,
+                  "postTitle": "Say Ah, The Golden Spoon Is Entering",
+                  "alternative_names": "Here Comes the Golden Spoon",
+                  "slug": "say-ah-golden-spoon",
+                  "isNovel": false,
+                  "featuredImage": "uploads/series/golden-spoon.webp",
+                  "totalChapters": 42
+                }
+              ]
+            }
+        """.trimIndent()
+        val fetcher = buildMockFetcher { url ->
+            synchronized(requestedUrls) { requestedUrls.add(url) }
+            if (url.startsWith("https://api.valirscans.org/api/posts")) {
+                MockHttpReply.Ok(postsPayload)
+            } else {
+                MockHttpReply.Ok("404", code = 404, contentType = "text/html")
+            }
+        }
+        val src = ManhwaSource(
+            id = "src_valirscan",
+            name = "Valirscan",
+            baseUrl = "https://valirscans.org",
+            adapterType = AdapterType.HEAN_CMS.name,
+            enabled = true
+        )
+        val res = fetcher.fetchFromSource(src, query = "Here Comes the Golden Spoon", lightweightSearch = false, maxItemsPerSource = 20)
+        assertTrue("Expected Valirscan /api/posts fallback success: ${res.statusMessage}", res.success)
+        assertEquals(1, res.items.size)
+        assertEquals("https://media.valirscans.org/uploads/series/golden-spoon.webp", res.items.first().coverUrl)
+        assertTrue(
+            "Expected searchTerm param sent to /api/posts: $requestedUrls",
+            requestedUrls.any { it.startsWith("https://api.valirscans.org/api/posts") && it.contains("searchTerm=") }
+        )
+    }
+
+    @Test
+    fun `Valirscan preserves Cloudflare 403 without probing api_posts fallback`() = runTest {
+        val requestedUrls = mutableListOf<String>()
+        val fetcher = buildMockFetcher { url ->
+            synchronized(requestedUrls) { requestedUrls.add(url) }
+            MockHttpReply.Ok("<html><title>Just a moment...</title>cf-chl-bypass</html>", code = 403, contentType = "text/html")
+        }
+        val src = ManhwaSource(
+            id = "src_valirscan",
+            name = "Valirscan",
+            baseUrl = "https://valirscans.org",
+            adapterType = AdapterType.HEAN_CMS.name,
+            enabled = true
+        )
+        val res = fetcher.fetchFromSource(src, query = "golden spoon", lightweightSearch = true)
+        assertFalse(res.success)
+        assertEquals(403, res.httpCode)
+        assertEquals("Should stop immediately on CF 403", 1, requestedUrls.size)
+    }
+
+    @Test
+    fun `Valirscan fetches chapters via api_valirscans_org api_posts slug fallback`() = runTest {
+        val postDetail = """
+            {
+              "post": {
+                "id": 99,
+                "isNovel": false,
+                "chapters": [
+                  {"id": 1, "number": 1, "slug": "chapter-1", "title": "Chapter 1"},
+                  {"id": 2, "number": 2, "slug": "chapter-2", "title": "Chapter 2"}
+                ]
+              }
+            }
+        """.trimIndent()
+        val fetcher = buildMockFetcher { url ->
+            if (url.contains("api.valirscans.org/api/posts?slug=golden-spoon")) {
+                MockHttpReply.Ok(postDetail)
+            } else {
+                MockHttpReply.Ok("404", code = 404, contentType = "text/html")
+            }
+        }
+        val chapters = fetcher.fetchGenericWebsiteChapters(
+            manhwaId = "mh_valir",
+            seriesUrl = "https://valirscans.org/series/golden-spoon",
+            sourceName = "Valirscan",
+            preferredLanguage = "id"
+        )
+        assertEquals(2, chapters.size)
+        assertEquals(2.0, chapters.first().number, 0.01)
+    }
 }

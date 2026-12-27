@@ -138,11 +138,29 @@ fun onGoogleSignInClicked(
     onAuthSuccess: () -> Unit,
     onAuthError: (String) -> Unit,
     scope: CoroutineScope,
-    onAuthCancelled: () -> Unit = {}
+    onAuthCancelled: () -> Unit = {},
+    firebaseState: FirebaseState? = null
 ) {
-    val firebaseAuth = getFirebaseAuthOrNull(context)
+    val resolvedState = firebaseState ?: com.example.core.resolveFirebaseState(context)
+    val firebaseAuth = if (resolvedState.isReady) getFirebaseAuthOrNull(context) else null
     if (firebaseAuth == null) {
-        onAuthError("Login Google belum aktif di build ini (konfigurasi google-services.json tidak ditemukan atau gagal inisialisasi). Silakan lanjut lewat Mode Tamu.")
+        val reason = buildString {
+            when (resolvedState.status) {
+                FirebaseInitStatus.MISSING_CONFIG -> append("Login Google belum aktif (MISSING_CONFIG): ")
+                FirebaseInitStatus.INIT_FAILED -> append("Inisialisasi Firebase gagal (INIT_FAILED): ")
+                FirebaseInitStatus.READY -> append("FirebaseAuth gagal dimuat: ")
+            }
+            if (resolvedState.detail.isNotBlank()) {
+                append(resolvedState.detail)
+            } else {
+                append("konfigurasi google-services.json tidak ditemukan di APK ini.")
+            }
+            if (resolvedState.missingKeys.isNotEmpty() && !resolvedState.detail.contains(resolvedState.missingKeys.first())) {
+                append(" [Hilang: ${resolvedState.missingKeys.joinToString(", ")}]")
+            }
+            append(" Lanjut lewat Mode Tamu untuk membaca lokal.")
+        }
+        onAuthError(reason)
         return
     }
     val activity = context.findActivity() ?: run {
@@ -150,9 +168,13 @@ fun onGoogleSignInClicked(
         return
     }
     val clientId = try {
-        context.getString(R.string.default_web_client_id)
+        context.getString(R.string.default_web_client_id).trim()
     } catch (_: Exception) {
         onAuthError("Konfigurasi Google Sign-In tidak ditemukan (default_web_client_id).")
+        return
+    }
+    if (clientId.isBlank() || clientId == "placeholder-configure-in-firebase") {
+        onAuthError("default_web_client_id masih placeholder di APK ini. Pastikan GOOGLE_SERVICES_JSON valid saat build rilis.")
         return
     }
     val signInOption = GetSignInWithGoogleOption.Builder(serverClientId = clientId).build()
@@ -255,16 +277,16 @@ fun AuthScreen(
             Spacer(modifier = Modifier.height(12.dp))
 
             Text(
-                text = "Semua dunia manhwa,\ndalam satu ruang tenang.",
+                text = "Baca langsung\ndi satu tempat.",
                 style = MaterialTheme.typography.displaySmall,
                 color = MaterialTheme.colorScheme.onBackground,
                 textAlign = TextAlign.Center
             )
 
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(10.dp))
 
             Text(
-                text = "Gabungkan katalog dari berbagai situs, rapikan genre otomatis dengan AI, simpan bookmark halaman, dan sinkronkan progres bacaanmu secara real-time.",
+                text = "Baca kapan saja tanpa ribet pindah situs.",
                 style = MaterialTheme.typography.bodyLarge,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center
@@ -321,6 +343,14 @@ fun AuthScreen(
                                 textAlign = TextAlign.Center
                             )
                         }
+                        if (firebaseState.missingKeys.isNotEmpty() && !firebaseState.detail.contains(firebaseState.missingKeys.first())) {
+                            Text(
+                                text = "Hilang: ${firebaseState.missingKeys.joinToString(", ")}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f),
+                                textAlign = TextAlign.Center
+                            )
+                        }
                         if (appVersionLabel.isNotBlank()) {
                             Text(
                                 text = "Build: $appVersionLabel",
@@ -351,7 +381,8 @@ fun AuthScreen(
                         scope = scope,
                         onAuthCancelled = {
                             isLoading = false
-                        }
+                        },
+                        firebaseState = firebaseState
                     )
                 },
                 enabled = !isLoading,

@@ -1,7 +1,16 @@
 package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -47,6 +56,7 @@ import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.LibraryAddCheck
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SwapVert
 import java.text.SimpleDateFormat
@@ -82,6 +92,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -100,7 +111,9 @@ import com.example.data.model.ReadingShelfStatus
 import com.example.data.model.cleanSynopsisText
 import com.example.ui.components.EditorialTitleText
 import com.example.ui.components.ManhwaCoverImage
+import com.example.ui.components.MotionTokens
 import com.example.ui.components.SourceBadgePill
+import com.example.ui.components.rememberTogglePopScale
 import kotlinx.coroutines.launch
 
 private val PAGE_SIZE_OPTIONS = listOf(10, 20, 30, 50)
@@ -221,10 +234,24 @@ fun DetailScreen(
                         .background(MaterialTheme.colorScheme.surfaceVariant),
                     contentAlignment = Alignment.Center
                 ) {
+                    val heroReveal = remember(manhwa.id) { Animatable(0f) }
+                    LaunchedEffect(manhwa.id) {
+                        heroReveal.animateTo(
+                            targetValue = 1f,
+                            animationSpec = tween(MotionTokens.EMPHASIZED_MS, easing = FastOutSlowInEasing)
+                        )
+                    }
                     Box(
                         modifier = Modifier
                             .padding(top = 74.dp, bottom = 22.dp)
                             .size(width = 186.dp, height = 256.dp)
+                            .graphicsLayer {
+                                val v = heroReveal.value
+                                val s = 0.92f + 0.08f * v
+                                scaleX = s
+                                scaleY = s
+                                alpha = v
+                            }
                             .shadow(14.dp, RoundedCornerShape(22.dp))
                     ) {
                         ManhwaCoverImage(
@@ -836,6 +863,35 @@ fun DetailScreen(
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
                 ) {
                     IconButton(
+                        onClick = { onLoadDetail(manhwa) },
+                        enabled = !chaptersLoading,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("detail_reload_button")
+                    ) {
+                        if (chaptersLoading) {
+                            CircularProgressIndicator(
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = if (isEn) "Reload chapters" else "Muat ulang daftar bab",
+                                tint = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                    shadowElevation = 6.dp,
+                    tonalElevation = 4.dp,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
+                ) {
+                    IconButton(
                         onClick = {
                             onDeleteManhwa(manhwa.id)
                             onBack()
@@ -856,15 +912,29 @@ fun DetailScreen(
                     tonalElevation = 4.dp,
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
                 ) {
+                    val favPopScale = rememberTogglePopScale(active = manhwa.favorite, peakScale = 1.28f)
                     IconButton(
                         onClick = { onToggleFavorite(manhwa) },
                         modifier = Modifier.testTag("detail_favorite_button")
                     ) {
-                        Icon(
-                            imageVector = if (manhwa.favorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
-                            contentDescription = if (isEn) "Favorite" else "Favorit",
-                            tint = if (manhwa.favorite) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
-                        )
+                        AnimatedContent(
+                            targetState = manhwa.favorite,
+                            transitionSpec = {
+                                (scaleIn(MotionTokens.popSpring(), initialScale = 0.65f) + fadeIn(tween(110))) togetherWith
+                                    (scaleOut(targetScale = 0.65f) + fadeOut(tween(90)))
+                            },
+                            label = "detailFavoriteIcon",
+                            modifier = Modifier.graphicsLayer {
+                                scaleX = favPopScale
+                                scaleY = favPopScale
+                            }
+                        ) { fav ->
+                            Icon(
+                                imageVector = if (fav) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                                contentDescription = if (isEn) "Favorite" else "Favorit",
+                                tint = if (fav) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                            )
+                        }
                     }
                 }
             }

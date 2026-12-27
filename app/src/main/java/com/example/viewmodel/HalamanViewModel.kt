@@ -20,9 +20,12 @@ import com.example.data.model.LeaderboardEntry
 import com.example.data.model.ManhwaItem
 import com.example.data.model.ManhwaSource
 import com.example.data.model.ManhwaStatus
+import com.example.data.model.MatchKind
+import com.example.data.model.MatchTier
 import com.example.data.model.PendingFetchRequest
 import com.example.data.model.ProgressLinePosition
 import com.example.data.model.ReaderPreferences
+import com.example.data.model.ReaderReadingMode
 import com.example.data.model.ReaderSurfaceMode
 import com.example.data.model.ReloadScopeMode
 import com.example.data.model.ReadingProgress
@@ -30,6 +33,7 @@ import com.example.data.model.ReadingSession
 import com.example.data.model.ReadingShelfStatus
 import com.example.data.model.SmartSearchCandidate
 import com.example.data.model.SmartSearchGroup
+import com.example.data.model.SourceDiagnosticProbeResult
 import com.example.data.model.SourceStatusSummary
 import com.example.data.model.ThemeScheduleMode
 import com.example.data.model.UserProfile
@@ -84,7 +88,9 @@ data class ReaderSessionState(
     val accessStatus: com.example.data.model.ChapterAccessStatus = com.example.data.model.ChapterAccessStatus.OK,
     val accessMessage: String = "",
     val detectedCoinPrice: Int = 0,
-    val detectedUnlockAtMillis: Long = 0L
+    val detectedUnlockAtMillis: Long = 0L,
+    val chapterSwitchToken: Long = 0L,
+    val shouldResumeScroll: Boolean = false
 )
 
 data class HalamanUiState(
@@ -147,6 +153,11 @@ class HalamanViewModel(
     private val _syncReport = MutableStateFlow<String?>(null)
     private val _dataError = MutableStateFlow<String?>(null)
     private val _bulkGetSummary = MutableStateFlow<BulkGetSummary?>(null)
+    private val _lastSyncDiagnostics = MutableStateFlow<BulkGetSummary?>(null)
+    val lastSyncDiagnostics: StateFlow<BulkGetSummary?> = _lastSyncDiagnostics.asStateFlow()
+    private val _liveProbeResult = MutableStateFlow<SourceDiagnosticProbeResult?>(null)
+    val liveProbeResult: StateFlow<SourceDiagnosticProbeResult?> = _liveProbeResult.asStateFlow()
+    private var liveProbeJob: Job? = null
     private val _pendingDuplicates = MutableStateFlow<List<DuplicateGroup>>(emptyList())
     private val _showDuplicateReview = MutableStateFlow(false)
     private val _detailChaptersLoading = MutableStateFlow(false)
@@ -443,8 +454,65 @@ class HalamanViewModel(
     fun setProgressLinePosition(position: ProgressLinePosition) {
         viewModelScope.launch { prefsRepository.setProgressLinePosition(position) }
     }
+    fun setReadingMode(mode: ReaderReadingMode) {
+        viewModelScope.launch { prefsRepository.setReadingMode(mode) }
+    }
     fun resetReaderSettings() {
         viewModelScope.launch { prefsRepository.resetReaderSettings() }
+    }
+
+    suspend fun exportLocalBackupJson(): Result<String> {
+        val current = uiState.value
+        return repository.exportLocalBackupJson(
+            preferences = current.preferences,
+            currentLibrary = current.library,
+            currentProgress = current.progressList,
+            currentBookmarks = current.bookmarks
+        )
+    }
+
+    fun importLocalBackupJson(rawJson: String) {
+        viewModelScope.launch {
+            repository.importLocalBackupJson(rawJson) { restoredPrefs ->
+                prefsRepository.applyBackupPreferences(restoredPrefs)
+            }.onSuccess { summary ->
+                val isEn = uiState.value.preferences.appLanguage == "en"
+                val msg = if (isEn) {
+                    "Backup restored: ${summary.libraryCount} titles, ${summary.progressCount} progress, ${summary.bookmarkCount} bookmarks."
+                } else {
+                    "Backup dipulihkan: ${summary.libraryCount} judul, ${summary.progressCount} progres, ${summary.bookmarkCount} bookmark."
+                }
+                _messages.tryEmit(msg)
+            }.onFailure { err ->
+                val isEn = uiState.value.preferences.appLanguage == "en"
+                _messages.tryEmit(
+                    err.localizedMessage ?: if (isEn) "Failed to import backup JSON." else "Gagal mengimpor file backup JSON."
+                )
+            }
+        }
+    }
+
+    fun syncCloudDataNow() {
+        viewModelScope.launch {
+            repository.syncLocalProgressToCloud()
+                .onSuccess { count ->
+                    val isEn = uiState.value.preferences.appLanguage == "en"
+                    _messages.tryEmit(
+                        if (isEn) "Cloud sync complete ($count reading progress synced)."
+                        else "Sinkronisasi cloud berhasil ($count progres baca diselaraskan)."
+                    )
+                }
+                .onFailure { err ->
+                    val isEn = uiState.value.preferences.appLanguage == "en"
+                    _messages.tryEmit(
+                        err.localizedMessage ?: if (isEn) "Cloud sync failed." else "Sinkronisasi cloud gagal."
+                    )
+                }
+        }
+    }
+
+    fun notifyBackupMessage(message: String) {
+        _messages.tryEmit(message)
     }
     fun toggleAppLanguage() {
         val current = uiState.value.preferences.appLanguage
@@ -733,30 +801,29 @@ class HalamanViewModel(
                     targetGenre = targetGenre,
                     maxItemsPerSource = DEFAULT_WAVE_CAPACITY,
                     pageBySourceId = pageBySourceId,
-                    validateReadableChapters = true
+                    validateReadableChapters = false
                 )
                 if (summary.nextPageCursors.isNotEmpty()) {
                     prefsRepository.updateFetchPageCursors(summary.nextPageCursors)
                 }
                 _pendingDuplicates.value = duplicates
                 _bulkGetSummary.value = summary
+                _lastSyncDiagnostics.value = summary
                 _syncReport.value = null
                 val msg = if (summary.succeededSources == 0) {
-                    val reason = summary.sourceStatuses.firstOrNull()?.message
-                        ?: "cek koneksi atau aktifkan sumber di Tambah Bacaan & Situs"
-                    "Fetch gagal: $reason"
+                    "Belum bisa mengambil bacaan baru. Periksa koneksi atau buka Pengaturan untuk detail."
                 } else {
                     val parts = mutableListOf<String>()
                     parts += "+${summary.newlyAddedCount} judul baru"
                     if (summary.updatedCount > 0) parts += "${summary.updatedCount} diperbarui"
-                    if (summary.rejectedJunkCount > 0) parts += "${summary.rejectedJunkCount} sampah ditolak"
-                    if (summary.skippedEmptyCount > 0) parts += "${summary.skippedEmptyCount} kosong dilewati"
+                    if (summary.rejectedJunkCount > 0) parts += "${summary.rejectedJunkCount} disaring"
+                    if (summary.skippedEmptyCount > 0) parts += "${summary.skippedEmptyCount} tanpa bab dilewati"
                     if (duplicates.isNotEmpty()) parts += "${duplicates.size} duplikat siap ditinjau"
                     val endSuffix = if (summary.reachedEndSources.isNotEmpty()) {
-                        " · Akhir katalog ${summary.reachedEndSources.joinToString(", ")} (berikutnya mulai hal. 1)"
+                        " · Semua halaman ${summary.reachedEndSources.joinToString(", ")} sudah diambil"
                     } else ""
                     val genrePrefix = targetGenre.takeIf { it.isNotBlank() }?.let { "($it) " }.orEmpty()
-                    "Fetch $genrePrefix: ${parts.joinToString(" · ")}$endSuffix"
+                    "Selesai $genrePrefix: ${parts.joinToString(" · ")}$endSuffix"
                 }
                 _messages.tryEmit(msg)
             } catch (e: CancellationException) {
@@ -864,6 +931,55 @@ class HalamanViewModel(
                 _messages.tryEmit(err.localizedMessage ?: "Gagal menyimpan manhwa.")
             }
             _savingSmartCandidateId.value = null
+        }
+    }
+
+    fun importSeriesFromUrl(
+        rawUrl: String,
+        onComplete: (Result<String>) -> Unit
+    ) {
+        viewModelScope.launch {
+            val draftResult = repository.fetcher.fetchSeriesDraftByUrl(
+                rawUrl = rawUrl,
+                knownSources = uiState.value.sources
+            )
+            val draft = draftResult.getOrElse { err ->
+                val msg = err.localizedMessage ?: "Gagal membaca tautan seri."
+                _messages.tryEmit(msg)
+                onComplete(Result.failure(err))
+                return@launch
+            }
+            val candidate = SmartSearchCandidate(
+                candidateId = "${draft.sourceId}_${draft.externalId.ifBlank { draft.normalizedKey }}",
+                title = draft.title,
+                normalizedKey = draft.normalizedKey,
+                synopsis = draft.synopsis,
+                coverUrl = draft.coverUrl,
+                author = draft.author,
+                status = draft.status,
+                rating = draft.rating,
+                totalChapters = draft.totalChapters,
+                rawTags = draft.rawTags,
+                sourceId = draft.sourceId,
+                sourceName = draft.sourceName,
+                sourceUrl = draft.sourceUrl,
+                externalId = draft.externalId,
+                lastUpdatedMillis = draft.lastUpdatedMillis,
+                latestChapterLabel = draft.latestChapterLabel,
+                recentChaptersSummary = draft.recentChaptersSummary,
+                altTitles = draft.altTitles,
+                matchScore = 1.0,
+                matchKind = MatchKind.EXACT,
+                matchLabel = "Link Seri",
+                matchTier = MatchTier.DIRECT
+            )
+            val saveRes = repository.saveSingleSmartMatch(candidate)
+            saveRes.onSuccess { savedId ->
+                _messages.tryEmit("${draft.title} berhasil diimpor dari ${draft.sourceName}!")
+            }.onFailure { err ->
+                _messages.tryEmit(err.localizedMessage ?: "Gagal menyimpan manhwa dari tautan.")
+            }
+            onComplete(saveRes)
         }
     }
 
@@ -1011,14 +1127,22 @@ class HalamanViewModel(
     }
 
     // --- Reader Session (Auto-Resume, Real-Time Timer, Page Bookmark) ---
+    private var chapterSwitchSeq: Long = 0L
+
     fun openReader(manhwa: ManhwaItem, requestedChapterId: String? = null) {
         stopReaderTimer()
+        val token = ++chapterSwitchSeq
         viewModelScope.launch {
-            _readerState.value = ReaderSessionState(manhwa = manhwa, loading = true)
+            _readerState.value = ReaderSessionState(
+                manhwa = manhwa,
+                loading = true,
+                chapterSwitchToken = token
+            )
             val chapters = repository.loadChaptersForManhwa(
                 manhwa = manhwa,
                 preferredLanguage = uiState.value.preferences.appLanguage
             )
+            if (chapterSwitchSeq != token) return@launch
             val localResume = repository.getLocalResumePosition(manhwa.id)
             val cloudResume = uiState.value.progressList.firstOrNull { it.manhwaId == manhwa.id }
 
@@ -1046,6 +1170,7 @@ class HalamanViewModel(
             } else {
                 repository.loadChapterPagesDetailed(manhwa, targetChapter)
             }
+            if (chapterSwitchSeq != token) return@launch
             val pages = loadResult.pages
             val effectiveChapter = if (loadResult.status == com.example.data.model.ChapterAccessStatus.PAYWALLED && !targetChapter.isLocked) {
                 targetChapter.copy(
@@ -1079,7 +1204,9 @@ class HalamanViewModel(
                 accessStatus = loadResult.status,
                 accessMessage = loadResult.message,
                 detectedCoinPrice = loadResult.coinPrice.takeIf { it > 0 } ?: effectiveChapter.coinPrice,
-                detectedUnlockAtMillis = loadResult.unlockAtMillis.takeIf { it > 0L } ?: effectiveChapter.unlockAtMillis
+                detectedUnlockAtMillis = loadResult.unlockAtMillis.takeIf { it > 0L } ?: effectiveChapter.unlockAtMillis,
+                chapterSwitchToken = token,
+                shouldResumeScroll = resumePage > 0 || resumeScroll > 0
             )
             startReaderTimer()
             preloadNextChapter(manhwa, chapters, effectiveChapter)
@@ -1090,6 +1217,7 @@ class HalamanViewModel(
         val currentState = _readerState.value
         val manhwa = currentState.manhwa ?: return
         saveCurrentProgressNow(completed = false)
+        val token = ++chapterSwitchSeq
         val cacheKey = "${manhwa.id}__${chapter.id}"
         val cachedPages = preloadedChapterPages[cacheKey]
         if (cachedPages != null && !chapter.isLocked) {
@@ -1105,19 +1233,28 @@ class HalamanViewModel(
                 accessStatus = com.example.data.model.ChapterAccessStatus.OK,
                 accessMessage = "",
                 detectedCoinPrice = 0,
-                detectedUnlockAtMillis = 0L
+                detectedUnlockAtMillis = 0L,
+                chapterSwitchToken = token,
+                shouldResumeScroll = false
             )
             preloadNextChapter(manhwa, currentState.chapters, chapter)
             return
         }
         viewModelScope.launch {
             _readerState.value = _readerState.value.copy(
+                activeChapter = chapter,
+                pages = emptyList(),
+                currentPageIndex = 0,
+                initialScrollOffset = 0,
                 loading = true,
                 error = null,
                 nextChapterPreloaded = false,
-                preloadedNextImageUrls = emptyList()
+                preloadedNextImageUrls = emptyList(),
+                chapterSwitchToken = token,
+                shouldResumeScroll = false
             )
             val loadResult = repository.loadChapterPagesDetailed(manhwa, chapter)
+            if (chapterSwitchSeq != token) return@launch
             val effectiveChapter = if (loadResult.status == com.example.data.model.ChapterAccessStatus.PAYWALLED && !chapter.isLocked) {
                 chapter.copy(
                     isLocked = true,
@@ -1138,7 +1275,9 @@ class HalamanViewModel(
                 accessStatus = loadResult.status,
                 accessMessage = loadResult.message,
                 detectedCoinPrice = loadResult.coinPrice.takeIf { it > 0 } ?: effectiveChapter.coinPrice,
-                detectedUnlockAtMillis = loadResult.unlockAtMillis.takeIf { it > 0L } ?: effectiveChapter.unlockAtMillis
+                detectedUnlockAtMillis = loadResult.unlockAtMillis.takeIf { it > 0L } ?: effectiveChapter.unlockAtMillis,
+                chapterSwitchToken = token,
+                shouldResumeScroll = false
             )
             preloadNextChapter(manhwa, _readerState.value.chapters, effectiveChapter)
         }
@@ -1190,10 +1329,15 @@ class HalamanViewModel(
 
     fun updateReaderPage(pageIndex: Int, scrollOffset: Int) {
         val state = _readerState.value
+        if (state.loading || state.pages.isEmpty()) return
         val maxIdx = (state.pages.size - 1).coerceAtLeast(0)
         val clamped = pageIndex.coerceIn(0, maxIdx)
-        if (clamped != state.currentPageIndex) {
-            _readerState.value = state.copy(currentPageIndex = clamped, initialScrollOffset = scrollOffset)
+        if (clamped != state.currentPageIndex || (clamped == 0 && state.initialScrollOffset != scrollOffset)) {
+            _readerState.value = state.copy(
+                currentPageIndex = clamped,
+                initialScrollOffset = scrollOffset,
+                shouldResumeScroll = false
+            )
             val manhwa = state.manhwa
             val active = state.activeChapter
             if (manhwa != null && active != null && !state.nextChapterPreloaded && clamped >= maxIdx / 2) {
@@ -1278,10 +1422,40 @@ class HalamanViewModel(
         timerJob = null
     }
 
+    fun runLiveSourceDiagnostic(source: ManhwaSource) {
+        liveProbeJob?.cancel()
+        _liveProbeResult.value = SourceDiagnosticProbeResult(
+            sourceId = source.id,
+            sourceName = source.name,
+            inProgress = true,
+            catalogNote = "Menguji katalog, daftar bab, dan panel ${source.name}..."
+        )
+        liveProbeJob = viewModelScope.launch {
+            try {
+                val result = repository.runLiveSourceDiagnostic(
+                    source = source,
+                    preferredLang = uiState.value.preferences.appLanguage
+                )
+                _liveProbeResult.value = result
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _liveProbeResult.value = SourceDiagnosticProbeResult(
+                    sourceId = source.id,
+                    sourceName = source.name,
+                    inProgress = false,
+                    catalogNote = "Gagal menguji sumber: ${e.localizedMessage ?: "error"}",
+                    pagesNote = "Coba lagi atau buka Mode WebView."
+                )
+            }
+        }
+    }
+
     override fun onCleared() {
         stopReaderTimer()
         preloadJob?.cancel()
         batchDownloadJob?.cancel()
+        liveProbeJob?.cancel()
         super.onCleared()
     }
 

@@ -5,9 +5,11 @@ import android.graphics.Bitmap
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import com.example.core.WebViewRequestFilter
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -56,6 +58,8 @@ import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -90,12 +94,14 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.example.core.NetworkImageLoader
+import com.example.core.WebViewCookieBridge
 import com.example.data.model.ChapterSummary
 import com.example.data.model.ProgressLinePosition
 import com.example.data.model.ReaderPreferences
+import com.example.data.model.ReaderReadingMode
 
-private const val READER_WEBVIEW_USER_AGENT =
-    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+private const val READER_WEBVIEW_USER_AGENT = NetworkImageLoader.CHROME_MOBILE_UA
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -315,6 +321,7 @@ internal fun ReaderSettingsSheet(
     onToggleAutoScroll: () -> Unit,
     onAutoScrollSpeedChange: (Int) -> Unit,
     onProgressLineChange: (ProgressLinePosition) -> Unit,
+    onReadingModeChange: (ReaderReadingMode) -> Unit = {},
     onToggleWebViewMode: () -> Unit,
     onReset: () -> Unit,
     onDismiss: () -> Unit
@@ -386,6 +393,54 @@ internal fun ReaderSettingsSheet(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.fillMaxWidth()) {
+                    // Reading mode picker (Vertical continuous vs Horizontal paged)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Mode baca",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            ReaderReadingMode.entries.forEach { mode ->
+                                val selected = prefs.readingMode == mode
+                                FilterChip(
+                                    selected = selected,
+                                    onClick = { onReadingModeChange(mode) },
+                                    shape = RoundedCornerShape(50.dp),
+                                    label = {
+                                        Text(
+                                            text = mode.displayLabel(),
+                                            maxLines = 1,
+                                            modifier = Modifier.fillMaxWidth(),
+                                            textAlign = TextAlign.Center
+                                        )
+                                    },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                        selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("reader_mode_${mode.name.lowercase()}")
+                                )
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = 16.dp),
+                        color = MaterialTheme.colorScheme.outline.copy(alpha = 0.28f)
+                    )
+
                     // Continuous reading toggle
                     Row(
                         modifier = Modifier
@@ -848,14 +903,36 @@ internal fun ReaderWebViewFallback(
                         }
                     }
                     webViewClient = object : WebViewClient() {
+                        override fun shouldInterceptRequest(
+                            view: WebView?,
+                            request: WebResourceRequest?
+                        ): WebResourceResponse? {
+                            val reqUrl = request?.url?.toString().orEmpty()
+                            return if (WebViewRequestFilter.shouldBlockRequest(reqUrl, headlessMode = false)) {
+                                WebViewRequestFilter.emptyBlockedResponse()
+                            } else {
+                                null
+                            }
+                        }
+
                         override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                             loadProgress = 10
                         }
+
+                        override fun onPageCommitVisible(view: WebView?, url: String?) {
+                            view?.evaluateJavascript(WebViewRequestFilter.READER_CLEANUP_CSS_JS, null)
+                        }
+
                         override fun onPageFinished(view: WebView?, url: String?) {
                             loadProgress = 100
+                            view?.evaluateJavascript(WebViewRequestFilter.READER_CLEANUP_CSS_JS, null)
+                            WebViewCookieBridge.flushCookies()
                         }
+
                         override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                            return false
+                            val targetUrl = request?.url?.toString().orEmpty()
+                            return !targetUrl.startsWith("https://", ignoreCase = true) &&
+                                !targetUrl.startsWith("http://", ignoreCase = true)
                         }
                     }
                     loadUrl(chapterUrl)

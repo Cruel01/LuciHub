@@ -256,16 +256,39 @@ jobs:
       - name: Verify release Google Services resources
         id: firebase_verify
         run: |
-          RES_XML="app/build/generated/res/processReleaseGoogleServices/values/values.xml"
-          if [ -f "$RES_XML" ] && grep -q 'name="google_app_id"' "$RES_XML" && grep -q 'name="project_id"' "$RES_XML"; then
-            echo "res_ok=true" >> "$GITHUB_OUTPUT"
-            echo "final_badge=Firebase Aktif (Login Google & Cloud Sync)" >> "$GITHUB_OUTPUT"
-            echo "Verified google_app_id and project_id in release resources."
-          else
-            echo "res_ok=false" >> "$GITHUB_OUTPUT"
-            echo "final_badge=${{ steps.firebase_cfg.outputs.status_label }}" >> "$GITHUB_OUTPUT"
-            echo "::warning::Release build does NOT include Firebase google_app_id resources — app will run safely in Guest Mode."
-          fi
+          python3 - <<'PY'
+          import os, pathlib, re
+
+          res_xml = pathlib.Path("app/build/generated/res/processReleaseGoogleServices/values/values.xml")
+          required_keys = ["google_app_id", "google_api_key", "project_id", "default_web_client_id"]
+          missing = []
+          if not res_xml.exists():
+              missing = required_keys
+          else:
+              text = res_xml.read_text(encoding="utf-8", errors="ignore")
+              for key in required_keys:
+                  m = re.search(rf'name="{key}"[^>]*>([^<]+)<', text)
+                  if not m or not m.group(1).strip() or "placeholder-configure-in-firebase" in m.group(1):
+                      missing.append(key)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              if not missing:
+                  fh.write("res_ok=true\n")
+                  fh.write("final_badge=Firebase Aktif (Login Google & Cloud Sync)\n")
+                  print("Verified all Firebase resources: " + ", ".join(required_keys))
+              else:
+                  fh.write("res_ok=false\n")
+                  fh.write(f"final_badge=Mode Tamu Saja (resource kurang: {', '.join(missing)})\n")
+                  print(f"::warning::Release APK tidak memiliki resource Firebase lengkap ({', '.join(missing)}) — app berjalan di Mode Tamu.")
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  if not missing:
+                      fh.write("- Verifikasi Resource APK: **LENGKAP** (`" + "`, `".join(required_keys) + "`)\n")
+                  else:
+                      fh.write("- Verifikasi Resource APK: **TIDAK LENGKAP** — hilang: `" + "`, `".join(missing) + "`\n")
+          PY
 
       - name: Rename APK artifact & inspect signing fingerprint
         id: apk_meta
@@ -279,16 +302,17 @@ jobs:
           cp "$APK_SRC" "$APK_OUT"
           ls -lh "$APK_OUT"
 
-          CERT_INFO=$(keytool -printcert -jarfile "$APK_OUT" 2>/dev/null || true)
-          if [ -z "$CERT_INFO" ]; then
-            SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
-            APKSIGNER=$(find "$SDK_ROOT/build-tools" -name apksigner -type f 2>/dev/null | sort -V | tail -n 1)
-            if [ -n "$APKSIGNER" ]; then
-              CERT_INFO=$("$APKSIGNER" verify --print-certs "$APK_OUT" 2>/dev/null || true)
-            fi
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          APKSIGNER=$(find "$SDK_ROOT/build-tools" -name apksigner -type f 2>/dev/null | sort -V | tail -n 1 || true)
+          CERT_INFO=""
+          if [ -n "$APKSIGNER" ]; then
+            CERT_INFO=$("$APKSIGNER" verify --print-certs "$APK_OUT" 2>/dev/null || true)
           fi
-          SHA1=$(echo "$CERT_INFO" | grep -m1 -i "SHA1:\|SHA-1 digest:" | sed 's/.*[: ] //' | tr -d '[:space:]')
-          SHA256=$(echo "$CERT_INFO" | grep -m1 -i "SHA256:\|SHA-256 digest:" | sed 's/.*[: ] //' | tr -d '[:space:]')
+          if [ -z "$CERT_INFO" ]; then
+            CERT_INFO=$(keytool -printcert -jarfile "$APK_OUT" 2>/dev/null || true)
+          fi
+          SHA1=$(echo "$CERT_INFO" | grep -m1 -i -E "SHA1:|SHA-1 digest:" | sed 's/.*: *//' | tr -d '[:space:]' || true)
+          SHA256=$(echo "$CERT_INFO" | grep -m1 -i -E "SHA256:|SHA-256 digest:" | sed 's/.*: *//' | tr -d '[:space:]' || true)
           SHA1="${SHA1:-tidak-terbaca}"
           SHA256="${SHA256:-tidak-terbaca}"
           echo "sha1=${SHA1}" >> "$GITHUB_OUTPUT"

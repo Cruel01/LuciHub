@@ -2,15 +2,20 @@ package com.example.data.repository
 
 import android.content.Context
 import com.example.R
+import com.example.core.AndroidHeadlessWebViewProvider
 import com.example.core.OperationType
 import com.example.core.handleFirestoreError
 import com.example.core.isFirebaseInitialized
 import com.example.data.ai.AiRecommendationDraft
 import com.example.data.ai.GeminiAiService
 import com.example.data.ai.GenreNormalizationInput
+import com.example.data.backup.BackupImportSummary
+import com.example.data.backup.LocalBackupManager
+import com.example.data.backup.LocalBackupSnapshot
 import com.example.data.local.HalamanDatabase
 import com.example.data.local.LocalResumeEntity
 import com.example.data.local.OfflineChapterEntity
+import com.example.data.local.PendingUnlockChapterEntity
 import com.example.data.model.AchievementCatalog
 import com.example.data.model.AdapterType
 import com.example.data.model.AiRecommendation
@@ -22,6 +27,7 @@ import com.example.data.model.ChapterPage
 import com.example.data.model.ChapterPagesResult
 import com.example.data.model.ChapterSummary
 import com.example.data.model.DefaultSourcesCatalog
+import com.example.data.model.ReaderPreferences
 import com.example.data.model.DuplicateCandidate
 import com.example.data.model.DuplicateGroup
 import com.example.data.model.LeaderboardEntry
@@ -36,6 +42,7 @@ import com.example.data.model.ReadingShelfStatus
 import com.example.data.model.SmartSearchCandidate
 import com.example.data.model.SmartSearchGroup
 import com.example.data.model.SmartSearchOutcome
+import com.example.data.model.SourceDiagnosticProbeResult
 import com.example.data.model.SourceStatusSummary
 import com.example.data.model.TitleMatchHelper
 import com.example.data.model.UserProfile
@@ -57,6 +64,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
@@ -86,6 +94,9 @@ class HalamanRepository(
         },
         offlineDb = HalamanDatabase.getInstance(context.applicationContext),
         isGuest = isGuest,
+        fetcher = MultiSourceFetcher(
+            webViewSnapshotProvider = AndroidHeadlessWebViewProvider(context.applicationContext)
+        ),
         dbProvider = {
             FirebaseFirestore.getInstance(
                 context.applicationContext.getString(R.string.firestore_database_id)
@@ -653,7 +664,7 @@ class HalamanRepository(
         targetGenre: String = "",
         maxItemsPerSource: Int = DEFAULT_WAVE_CAPACITY,
         pageBySourceId: Map<String, Int> = emptyMap(),
-        validateReadableChapters: Boolean = true
+        validateReadableChapters: Boolean = false
     ): Pair<BulkGetSummary, List<DuplicateGroup>> {
         if (isGuest) return guestLocal.syncSourcesAndMerge(
             sources = sources,
@@ -1391,7 +1402,79 @@ class HalamanRepository(
         }
 
         if (liveChapters.isNotEmpty()) {
-            return liveChapters.map { it.copy(offlineSaved = it.id in offlineKeys) }
+            val nowMs = System.currentTimeMillis()
+            val (lockedChapters, freeChapters) = liveChapters.partition { it.isLocked }
+            val unlockedMap = freeChapters.associateBy { it.number }.toMutableMap()
+
+            // Persist paid/early-access chapters ONLY in the lightweight pending_unlock_chapters table
+            // (never displayed in the visible chapter list until verified free!)
+            val pendingToSave = lockedChapters.map { ch ->
+                val chNumStr = if (ch.number % 1.0 == 0.0) ch.number.toInt().toString() else ch.number.toString()
+                PendingUnlockChapterEntity(
+                    chapterKey = "${manhwa.id}__${chNumStr}",
+                    manhwaId = manhwa.id,
+                    chapterNumber = ch.number,
+                    externalUrl = ch.externalUrl,
+                    sourceName = ch.sourceName,
+                    unlockAtMillis = ch.unlockAtMillis,
+                    lastCheckedAtMillis = nowMs
+                )
+            }
+            if (pendingToSave.isNotEmpty()) {
+                runCatching { offlineDao.upsertPendingUnlockChapters(pendingToSave) }
+            }
+
+            // Re-verify any previously hidden chapters that are now free on the source or due for unlock
+            val storedPending = runCatching { offlineDao.getPendingUnlockChapters(manhwa.id) }.getOrDefault(emptyList())
+            for (pending in storedPending) {
+                val alreadyListedFree = unlockedMap.containsKey(pending.chapterNumber)
+                if (alreadyListedFree) {
+                    runCatching { offlineDao.deletePendingUnlockChapter(pending.chapterKey) }
+                    continue
+                }
+                val isDueBySchedule = pending.unlockAtMillis > 0L && nowMs >= pending.unlockAtMillis
+                val isStillLockedThisFetch = lockedChapters.any { kotlin.math.abs(it.number - pending.chapterNumber) < 0.001 }
+                if (!isStillLockedThisFetch || isDueBySchedule) {
+                    val verifyUrl = pending.externalUrl.takeIf { it.startsWith("http", ignoreCase = true) }
+                    if (verifyUrl != null) {
+                        val verifyRes = runCatching {
+                            fetcher.fetchGenericChapterPagesDetailed(verifyUrl, seriesCoverUrl = manhwa.coverUrl)
+                        }.getOrNull()
+                        if (verifyRes != null && verifyRes.status == ChapterAccessStatus.OK && verifyRes.pages.isNotEmpty()) {
+                            runCatching { offlineDao.deletePendingUnlockChapter(pending.chapterKey) }
+                            val chNumStr = if (pending.chapterNumber % 1.0 == 0.0) {
+                                pending.chapterNumber.toInt().toString()
+                            } else {
+                                pending.chapterNumber.toString()
+                            }
+                            unlockedMap[pending.chapterNumber] = ChapterSummary(
+                                id = "unlocked_${manhwa.id}_$chNumStr".replace(".", "_"),
+                                manhwaId = manhwa.id,
+                                number = pending.chapterNumber,
+                                title = if (preferredLanguage == "en") "Chapter $chNumStr" else "Bab $chNumStr",
+                                sourceName = pending.sourceName,
+                                externalUrl = verifyUrl,
+                                pageCount = verifyRes.pages.size,
+                                languageCode = preferredLanguage,
+                                publishedAtMillis = nowMs,
+                                thumbnailUrl = manhwa.coverUrl,
+                                isLocked = false
+                            )
+                        } else {
+                            // Update lastCheckedAtMillis so it stays hidden until truly free
+                            runCatching {
+                                offlineDao.upsertPendingUnlockChapters(
+                                    listOf(pending.copy(lastCheckedAtMillis = nowMs))
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            return unlockedMap.values
+                .sortedByDescending { it.number }
+                .map { it.copy(offlineSaved = it.id in offlineKeys) }
         }
 
         val count = manhwa.totalChapters.toInt().coerceIn(1, 100)
@@ -1450,9 +1533,17 @@ class HalamanRepository(
                 ChapterPagesResult(
                     pages = emptyList(),
                     status = ChapterAccessStatus.EMPTY,
-                    message = "Panel MangaDex tidak tersedia."
+                    message = "Panel MangaDex tidak tersedia. Coba Mode WebView atau pilih grup rilis lain."
                 )
             }
+        } else if (chapter.sourceName.contains("MangaDex", ignoreCase = true) &&
+            chapter.externalUrl.startsWith("http", ignoreCase = true)
+        ) {
+            return ChapterPagesResult(
+                pages = emptyList(),
+                status = ChapterAccessStatus.EMPTY,
+                message = "Bab ini dialihkan ke situs resmi eksternal. Gunakan Mode WebView untuk membaca."
+            )
         } else if (chapter.externalUrl.startsWith("http", ignoreCase = true)) {
             return fetcher.fetchGenericChapterPagesDetailed(
                 chapterUrl = chapter.externalUrl,
@@ -1466,6 +1557,235 @@ class HalamanRepository(
             pages = emptyList(),
             status = ChapterAccessStatus.EMPTY,
             message = "Panel gambar bab tidak tersedia."
+        )
+    }
+
+    /**
+     * Runs a live 3-stage front-end diagnostic probe (Catalog -> Chapters -> Chapter Panels)
+     * for any of the configured scanlation sources so users can verify source health directly.
+     */
+    suspend fun runLiveSourceDiagnostic(
+        source: ManhwaSource,
+        preferredLang: String = "id"
+    ): SourceDiagnosticProbeResult {
+        val catRes = fetcher.fetchFromSource(
+            source = source,
+            query = "",
+            preferredLang = preferredLang,
+            maxItemsPerSource = 5
+        )
+        val firstDraft = catRes.items.firstOrNull()
+        val catalogOk = catRes.success && firstDraft != null
+        val catalogNote = when {
+            catalogOk -> "${catRes.items.size} judul valid ditemukan."
+            catRes.httpCode == 403 || catRes.httpCode == 503 || catRes.statusMessage.contains("cloudflare", true) ->
+                "Perlu verifikasi WebView / Cloudflare."
+            !catRes.success -> catRes.statusMessage.ifBlank { "Gagal mengambil katalog." }
+            else -> "Katalog kosong."
+        }
+        val traceParts = mutableListOf<String>()
+        if (catRes.httpCode > 0) traceParts.add("Katalog HTTP ${catRes.httpCode}")
+        if (catRes.endpointUrl.isNotBlank()) traceParts.add(catRes.endpointUrl.take(64))
+
+        if (firstDraft == null) {
+            return SourceDiagnosticProbeResult(
+                sourceId = source.id,
+                sourceName = source.name,
+                inProgress = false,
+                catalogOk = false,
+                catalogCount = catRes.items.size,
+                catalogNote = catalogNote,
+                chaptersOk = false,
+                chaptersNote = "Dilewati karena katalog belum tersedia.",
+                pagesOk = false,
+                accessStatus = if (catRes.httpCode == 403 || catRes.httpCode == 503) {
+                    ChapterAccessStatus.BLOCKED
+                } else {
+                    ChapterAccessStatus.EMPTY
+                },
+                testedChapterUrl = source.baseUrl,
+                pagesNote = "Selesaikan verifikasi sumber terlebih dahulu.",
+                technicalTrace = traceParts.joinToString(" · ")
+            )
+        }
+
+        val probeId = "probe_${firstDraft.normalizedKey.ifBlank { firstDraft.title.lowercase().replace(' ', '_') }.take(24)}"
+        val chapters = when {
+            source.adapterType == AdapterType.MANGADEX.name ||
+                source.name.contains("MangaDex", ignoreCase = true) ->
+                fetcher.fetchMangaDexChapters(
+                    manhwaId = probeId,
+                    externalId = firstDraft.externalId,
+                    sourceName = source.name,
+                    preferredLanguage = preferredLang,
+                    seriesCoverUrl = firstDraft.coverUrl
+                )
+            firstDraft.sourceUrl.startsWith("http", ignoreCase = true) ->
+                fetcher.fetchGenericWebsiteChapters(
+                    manhwaId = probeId,
+                    seriesUrl = firstDraft.sourceUrl,
+                    sourceName = source.name,
+                    preferredLanguage = preferredLang,
+                    seriesCoverUrl = firstDraft.coverUrl,
+                    externalId = firstDraft.externalId,
+                    expectedTotalChapters = firstDraft.totalChapters
+                )
+            else -> emptyList()
+        }
+        val freeChaptersList = chapters.filter { !it.isLocked }
+        val hiddenPaidCount = chapters.size - freeChaptersList.size
+        val chaptersOk = freeChaptersList.isNotEmpty()
+        val chaptersNote = when {
+            chaptersOk && hiddenPaidCount > 0 ->
+                "${freeChaptersList.size} bab gratis terbaca untuk ${firstDraft.title} ($hiddenPaidCount bab berbayar disembunyikan sementara)."
+            chaptersOk ->
+                "${freeChaptersList.size} bab terbaca untuk ${firstDraft.title}."
+            else ->
+                "Daftar bab belum terbaca untuk ${firstDraft.title}."
+        }
+
+        val nonLockedPreferred = chapters.filter {
+            !it.isLocked &&
+                !(source.name.contains("MangaDex", true) && !it.externalUrl.contains("mangadex.org", true))
+        }.ifEmpty { chapters.filter { !it.isLocked } }
+
+        val candidateChapters = if (nonLockedPreferred.isNotEmpty()) {
+            val picked = linkedMapOf<String, ChapterSummary>()
+            val indices = buildList {
+                add(0)
+                if (nonLockedPreferred.size > 1) add(1)
+                if (nonLockedPreferred.size > 2) add(2)
+                if (nonLockedPreferred.size > 5) add(nonLockedPreferred.size / 4)
+                if (nonLockedPreferred.size > 8) add(nonLockedPreferred.size / 2)
+            }
+            indices.forEach { idx ->
+                val ch = nonLockedPreferred.getOrNull(idx) ?: return@forEach
+                picked.putIfAbsent(ch.id, ch)
+            }
+            picked.values.take(5)
+        } else {
+            chapters.take(2)
+        }
+
+        if (candidateChapters.isEmpty()) {
+            return SourceDiagnosticProbeResult(
+                sourceId = source.id,
+                sourceName = source.name,
+                inProgress = false,
+                catalogOk = catalogOk,
+                catalogCount = catRes.items.size,
+                catalogNote = catalogNote,
+                chaptersOk = false,
+                chapterCount = 0,
+                testedTitle = firstDraft.title,
+                chaptersNote = chaptersNote,
+                pagesOk = false,
+                accessStatus = ChapterAccessStatus.EMPTY,
+                testedChapterUrl = firstDraft.sourceUrl,
+                pagesNote = "Tidak ada bab yang bisa dibuka untuk judul ini.",
+                technicalTrace = traceParts.joinToString(" · ")
+            )
+        }
+
+        suspend fun fetchChapterPagesForProbe(ch: ChapterSummary): ChapterPagesResult = when {
+            ch.isLocked -> ChapterPagesResult(
+                pages = emptyList(),
+                status = ChapterAccessStatus.PAYWALLED,
+                coinPrice = ch.coinPrice,
+                unlockAtMillis = ch.unlockAtMillis,
+                message = ch.lockReason.ifBlank { "Bab uji terkunci/berbayar." }
+            )
+            ch.externalUrl.contains("mangadex.org", ignoreCase = true) -> {
+                val mdPages = fetcher.fetchMangaDexChapterPages(ch.id)
+                if (mdPages.isNotEmpty()) {
+                    ChapterPagesResult(pages = mdPages, status = ChapterAccessStatus.OK)
+                } else {
+                    ChapterPagesResult(
+                        pages = emptyList(),
+                        status = ChapterAccessStatus.EMPTY,
+                        message = "Halaman komik MangaDex tidak tersedia."
+                    )
+                }
+            }
+            source.name.contains("MangaDex", ignoreCase = true) -> ChapterPagesResult(
+                pages = emptyList(),
+                status = ChapterAccessStatus.EMPTY,
+                message = "Bab dialihkan ke situs resmi eksternal."
+            )
+            ch.externalUrl.startsWith("http", ignoreCase = true) ->
+                fetcher.fetchGenericChapterPagesDetailed(
+                    chapterUrl = ch.externalUrl,
+                    seriesCoverUrl = firstDraft.coverUrl
+                )
+            else -> ChapterPagesResult(
+                pages = emptyList(),
+                status = ChapterAccessStatus.EMPTY,
+                message = "Tautan bab tidak valid."
+            )
+        }
+
+        var skippedPaywalledCount = chapters.count { it.isLocked && chapters.indexOf(it) < 3 }
+        var targetChapter = candidateChapters.first()
+        var pageResult = ChapterPagesResult(status = ChapterAccessStatus.EMPTY)
+        for (candidate in candidateChapters) {
+            targetChapter = candidate
+            pageResult = fetchChapterPagesForProbe(candidate)
+            if (pageResult.status == ChapterAccessStatus.OK && pageResult.pages.isNotEmpty()) {
+                break
+            }
+            if (pageResult.status == ChapterAccessStatus.PAYWALLED) {
+                skippedPaywalledCount++
+                continue
+            }
+            if (pageResult.status == ChapterAccessStatus.BLOCKED) {
+                break
+            }
+        }
+
+        val pagesOk = pageResult.status == ChapterAccessStatus.OK && pageResult.pages.isNotEmpty()
+        val noiseNote = if (pageResult.filteredNoiseCount > 0) {
+            " (${pageResult.filteredNoiseCount} gambar luar komik/iklan disaring)"
+        } else ""
+        val testedChapterLabel = targetChapter.title.ifBlank {
+            val numStr = if (targetChapter.number % 1.0 == 0.0) targetChapter.number.toInt().toString() else targetChapter.number.toString()
+            "Bab $numStr"
+        }
+        val skippedPaywallNote = if (skippedPaywalledCount > 0) {
+            " (bab terbaru terkunci akses awal, otomatis menguji $testedChapterLabel gratis)"
+        } else ""
+        val pagesNote = when {
+            pagesOk -> "${pageResult.pages.size} halaman komik berhasil dimuat$skippedPaywallNote$noiseNote."
+            pageResult.status == ChapterAccessStatus.PAYWALLED ->
+                "Bab terbaru sedang akses awal/berbayar ($skippedPaywalledCount bab dicek). Coba buka Mode WebView."
+            pageResult.status == ChapterAccessStatus.BLOCKED ->
+                "Situs membatasi akses otomatis$noiseNote — ketuk Verifikasi WebView."
+            else ->
+                (pageResult.message.ifBlank { "Halaman isi komik belum ditemukan." }) + noiseNote
+        }
+        traceParts.add("Halaman: ${pageResult.status.name}")
+        if (skippedPaywalledCount > 0) traceParts.add("Bab berbayar dilewati: $skippedPaywalledCount")
+        if (pageResult.filteredNoiseCount > 0) traceParts.add("Disaring: ${pageResult.filteredNoiseCount}")
+        if (targetChapter.externalUrl.isNotBlank()) traceParts.add(targetChapter.externalUrl.take(64))
+
+        return SourceDiagnosticProbeResult(
+            sourceId = source.id,
+            sourceName = source.name,
+            inProgress = false,
+            catalogOk = catalogOk,
+            catalogCount = catRes.items.size,
+            catalogNote = catalogNote,
+            chaptersOk = chaptersOk,
+            chapterCount = chapters.size,
+            testedTitle = firstDraft.title,
+            chaptersNote = chaptersNote,
+            pagesOk = pagesOk,
+            pageCount = pageResult.pages.size,
+            filteredNoiseCount = pageResult.filteredNoiseCount,
+            accessStatus = pageResult.status,
+            testedChapterTitle = targetChapter.title,
+            testedChapterUrl = targetChapter.externalUrl,
+            pagesNote = pagesNote,
+            technicalTrace = traceParts.joinToString(" · ")
         )
     }
 
@@ -1720,6 +2040,219 @@ class HalamanRepository(
             throw e
         } catch (_: Exception) {
             // Non-critical badge update
+        }
+    }
+
+    // --- Local JSON Backup (Zero-Permission SAF) & Manual Cloud Sync ---
+
+    suspend fun exportLocalBackupJson(
+        preferences: ReaderPreferences,
+        currentLibrary: List<ManhwaItem>,
+        currentProgress: List<ReadingProgress>,
+        currentBookmarks: List<BookmarkEntry>
+    ): Result<String> = runCatching {
+        val localResumes = offlineDao.observeAllResumePositions().first().map { it.toDomain() }
+        val mergedProgress = (currentProgress + localResumes)
+            .associateBy { it.manhwaId }
+            .values
+            .toList()
+        val effectiveLibrary = if (isGuest && currentLibrary.isEmpty()) {
+            guestLocal.observeLibrary().first()
+        } else {
+            currentLibrary
+        }
+        val effectiveBookmarks = if (isGuest && currentBookmarks.isEmpty()) {
+            guestLocal.observeBookmarks().first()
+        } else {
+            currentBookmarks
+        }
+        LocalBackupManager.encodeBackupJson(
+            LocalBackupSnapshot(
+                preferences = preferences,
+                library = effectiveLibrary,
+                progress = mergedProgress,
+                bookmarks = effectiveBookmarks
+            )
+        )
+    }
+
+    suspend fun importLocalBackupJson(
+        rawJson: String,
+        onApplyPreferences: suspend (ReaderPreferences) -> Unit
+    ): Result<BackupImportSummary> {
+        val snapshot = LocalBackupManager.decodeBackupJson(rawJson)
+            .getOrElse { return Result.failure(it) }
+        return try {
+            var importedProgress = 0
+            for (prog in snapshot.progress) {
+                if (prog.manhwaId.isBlank()) continue
+                val safeTotal = prog.totalPages.toInt().coerceAtLeast(1)
+                val safePage = prog.lastPageIndex.toInt().coerceIn(0, safeTotal - 1)
+                offlineDao.upsertResumePosition(
+                    LocalResumeEntity(
+                        manhwaId = prog.manhwaId,
+                        chapterId = prog.chapterId,
+                        chapterNumber = prog.chapterNumber.coerceAtLeast(0.0),
+                        chapterTitle = prog.chapterTitle,
+                        lastPageIndex = safePage,
+                        totalPages = safeTotal,
+                        scrollOffset = prog.scrollOffset.toInt().coerceAtLeast(0),
+                        readingSeconds = prog.readingSeconds.coerceAtLeast(0L),
+                        manhwaTitle = prog.manhwaTitle,
+                        coverUrl = prog.coverUrl,
+                        completed = prog.completed,
+                        genresCsv = prog.genres.joinToString("|||")
+                    )
+                )
+                importedProgress++
+            }
+
+            val (importedLib, importedBm) = if (isGuest) {
+                guestLocal.importBackupEntries(snapshot.library, snapshot.bookmarks)
+            } else {
+                val uid = auth.currentUser?.uid
+                if (uid.isNullOrBlank()) {
+                    0 to 0
+                } else {
+                    var libOk = 0
+                    var bmOk = 0
+                    val userRef = db.collection("users").document(uid)
+                    for (item in snapshot.library.take(500)) {
+                        val safeId = sanitizeDocId(item.id)
+                        userRef.collection("library").document(safeId).set(
+                            mapOf(
+                                "title" to item.title.take(200),
+                                "normalizedKey" to item.normalizedKey.ifBlank { normalizeTitleKey(item.title) }.take(200),
+                                "synopsis" to item.synopsis.take(4000),
+                                "coverUrl" to item.coverUrl.take(600),
+                                "author" to item.author.take(120),
+                                "status" to item.statusEnum().name,
+                                "rating" to item.rating.coerceIn(0.0, 10.0),
+                                "totalChapters" to item.totalChapters.coerceIn(0L, 50000L),
+                                "rawTags" to item.rawTags.take(40),
+                                "normalizedGenres" to item.normalizedGenres.take(20),
+                                "altTitles" to item.altTitles.take(20),
+                                "sourceNames" to item.sourceNames.take(10),
+                                "sourceUrls" to item.sourceUrls.take(10),
+                                "primarySourceId" to item.primarySourceId.take(100),
+                                "externalId" to item.externalId.take(200),
+                                "favorite" to item.favorite,
+                                "readingStatus" to item.readingShelfStatus().name,
+                                "manualEntry" to item.manualEntry,
+                                "lastUpdatedMillis" to item.effectiveUpdatedMillis(),
+                                "latestChapterLabel" to item.latestChapterLabel.take(100),
+                                "recentChaptersSummary" to item.recentChaptersSummary.take(500),
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            )
+                        ).await()
+                        libOk++
+                    }
+                    for (prog in snapshot.progress.take(500)) {
+                        val safeId = sanitizeDocId(prog.manhwaId)
+                        val safeTotal = prog.totalPages.coerceAtLeast(1L)
+                        val safePage = prog.lastPageIndex.coerceIn(0L, safeTotal - 1L)
+                        userRef.collection("progress").document(safeId).set(
+                            mapOf(
+                                "manhwaId" to prog.manhwaId.take(128),
+                                "manhwaTitle" to prog.manhwaTitle.take(200),
+                                "coverUrl" to prog.coverUrl.take(600),
+                                "chapterId" to prog.chapterId.take(200),
+                                "chapterNumber" to prog.chapterNumber.coerceAtLeast(0.0),
+                                "chapterTitle" to prog.chapterTitle.take(200),
+                                "lastPageIndex" to safePage,
+                                "totalPages" to safeTotal,
+                                "scrollOffset" to prog.scrollOffset.coerceAtLeast(0L),
+                                "percentComplete" to prog.percentComplete.coerceIn(0.0, 100.0),
+                                "readingSeconds" to prog.readingSeconds.coerceAtLeast(0L),
+                                "completed" to prog.completed,
+                                "genres" to prog.genres.take(20),
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            )
+                        ).await()
+                    }
+                    for (bm in snapshot.bookmarks.take(500)) {
+                        val safeId = sanitizeDocId(bm.id)
+                        userRef.collection("bookmarks").document(safeId).set(
+                            mapOf(
+                                "manhwaId" to bm.manhwaId.take(128),
+                                "manhwaTitle" to bm.manhwaTitle.take(200),
+                                "coverUrl" to bm.coverUrl.take(600),
+                                "bookmarkType" to bm.typeEnum().name,
+                                "chapterId" to bm.chapterId.take(200),
+                                "chapterNumber" to bm.chapterNumber.coerceAtLeast(0.0),
+                                "pageNumber" to bm.pageNumber.coerceAtLeast(0L),
+                                "note" to bm.note.take(500),
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            )
+                        ).await()
+                        bmOk++
+                    }
+                    libOk to bmOk
+                }
+            }
+
+            val prefsApplied = snapshot.preferences != null
+            if (snapshot.preferences != null) {
+                onApplyPreferences(snapshot.preferences)
+            }
+
+            Result.success(
+                BackupImportSummary(
+                    libraryCount = importedLib,
+                    progressCount = importedProgress,
+                    bookmarkCount = importedBm,
+                    preferencesApplied = prefsApplied
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun syncLocalProgressToCloud(): Result<Int> {
+        if (isGuest) {
+            return Result.failure(IllegalStateException("Mode Tamu aktif. Masuk dengan Google untuk sinkronisasi cloud."))
+        }
+        val uid = auth.currentUser?.uid
+            ?: return Result.failure(IllegalStateException("Belum login ke akun Google."))
+        return try {
+            ensureUserInitialized()
+            val localResumes = offlineDao.observeAllResumePositions().first()
+            val userRef = db.collection("users").document(uid)
+            var pushed = 0
+            for (pos in localResumes.take(200)) {
+                val safeId = sanitizeDocId(pos.manhwaId)
+                val safeTotal = pos.totalPages.coerceAtLeast(1)
+                val safePage = pos.lastPageIndex.coerceIn(0, safeTotal - 1)
+                val percent = (((safePage + 1).toDouble() / safeTotal.toDouble()) * 100.0).coerceIn(0.0, 100.0)
+                userRef.collection("progress").document(safeId).set(
+                    mapOf(
+                        "manhwaId" to pos.manhwaId.take(128),
+                        "manhwaTitle" to pos.manhwaTitle.ifBlank { pos.chapterTitle }.take(200),
+                        "coverUrl" to pos.coverUrl.take(600),
+                        "chapterId" to pos.chapterId.take(200),
+                        "chapterNumber" to pos.chapterNumber.coerceAtLeast(0.0),
+                        "chapterTitle" to pos.chapterTitle.take(200),
+                        "lastPageIndex" to safePage.toLong(),
+                        "totalPages" to safeTotal.toLong(),
+                        "scrollOffset" to pos.scrollOffset.coerceAtLeast(0).toLong(),
+                        "percentComplete" to percent,
+                        "readingSeconds" to pos.readingSeconds.coerceAtLeast(0L),
+                        "completed" to pos.completed,
+                        "genres" to pos.genresCsv.split("|||").filter { it.isNotBlank() }.take(20),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+                pushed++
+            }
+            Result.success(pushed)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, "users/$uid/progress")
+            Result.failure(e)
         }
     }
 }

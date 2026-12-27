@@ -61,6 +61,12 @@ object NetworkImageLoader {
                         }
                     }
                 }
+                if (req.header("Cookie").isNullOrBlank()) {
+                    val cookie = WebViewCookieBridge.cookieHeaderForUrl(req.url.toString())
+                    if (cookie.isNotBlank()) {
+                        builder.header("Cookie", cookie)
+                    }
+                }
                 chain.proceed(builder.build())
             }
             .build()

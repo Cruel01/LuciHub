@@ -27,19 +27,26 @@ import androidx.compose.material.icons.automirrored.rounded.Login
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bookmark
+import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.CloudSync
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.EmojiEvents
 import androidx.compose.material.icons.rounded.LocalFireDepartment
 import androidx.compose.material.icons.rounded.NightsStay
 import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -58,7 +65,10 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.layout.heightIn
 import coil.compose.AsyncImage
+import com.example.core.FirebaseInitStatus
+import com.example.core.FirebaseState
 import com.example.core.LocalAppStrings
 import com.example.data.model.AchievementCatalog
 import com.example.ui.components.EditorialTitleText
@@ -84,7 +94,13 @@ fun ProfileScreen(
     onOpenSettings: () -> Unit,
     isGuest: Boolean = false,
     onSignInWithGoogle: () -> Unit = {},
-    onToggleLanguage: () -> Unit = {}
+    onToggleLanguage: () -> Unit = {},
+    firebaseState: FirebaseState? = null,
+    appVersionLabel: String = "",
+    onRetryFirebaseInit: () -> Unit = {},
+    onSyncCloudNow: () -> Unit = {},
+    onExportBackup: () -> Unit = {},
+    onImportBackup: () -> Unit = {}
 ) {
     val strings = LocalAppStrings.current
     val isEn = strings.langCode == "en"
@@ -233,47 +249,117 @@ fun ProfileScreen(
                 }
             }
 
-            if (isGuest) {
-                item {
-                    Surface(
-                        shape = RoundedCornerShape(24.dp),
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        modifier = Modifier.fillMaxWidth()
+            // Compact Cloud / Firebase Status & Local JSON Backup Controls
+            item {
+                val cloudActive = !isGuest && (firebaseState == null || firebaseState.isReady)
+                val missingConfig = firebaseState != null && !firebaseState.isReady
+                Surface(
+                    shape = RoundedCornerShape(24.dp),
+                    color = if (cloudActive) {
+                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f)
+                    } else if (isGuest) {
+                        MaterialTheme.colorScheme.primaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.surfaceVariant
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("profile_firebase_status_card")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f)
                             ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.CloudSync,
+                                    imageVector = when {
+                                        cloudActive -> Icons.Rounded.CloudDone
+                                        missingConfig -> Icons.Rounded.CloudOff
+                                        else -> Icons.Rounded.CloudSync
+                                    },
                                     contentDescription = null,
                                     tint = MaterialTheme.colorScheme.onPrimaryContainer
                                 )
                                 Text(
-                                    text = if (isEn) "Guest Mode (Saved Locally)" else "Mode Tamu (Tersimpan Lokal)",
+                                    text = when {
+                                        cloudActive ->
+                                            if (isEn) "Firebase Cloud Active" else "Cloud Firebase Aktif"
+                                        firebaseState?.status == FirebaseInitStatus.MISSING_CONFIG ->
+                                            if (isEn) "Guest Mode · Missing Config" else "Mode Tamu · Konfig Hilang"
+                                        firebaseState?.status == FirebaseInitStatus.INIT_FAILED ->
+                                            if (isEn) "Guest Mode · Init Failed" else "Mode Tamu · Gagal Init"
+                                        else ->
+                                            if (isEn) "Guest Mode (Saved Locally)" else "Mode Tamu (Tersimpan Lokal)"
+                                    },
                                     style = MaterialTheme.typography.titleSmall,
                                     color = MaterialTheme.colorScheme.onPrimaryContainer
                                 )
                             }
-                            Text(
-                                text = if (isEn) {
-                                    "Reading history, bookmarks, sources, and AI recommendations stay on this device. Sign in with Google for cloud sync & community leaderboard."
+                            if (appVersionLabel.isNotBlank()) {
+                                Text(
+                                    text = appVersionLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
+                                )
+                            }
+                        }
+
+                        Text(
+                            text = when {
+                                missingConfig -> buildString {
+                                    if (firebaseState.detail.isNotBlank()) append(firebaseState.detail)
+                                    else append(
+                                        if (isEn) "Firebase config not found in this build."
+                                        else "Konfigurasi Firebase tidak ditemukan di build ini."
+                                    )
+                                    if (firebaseState.missingKeys.isNotEmpty() && !firebaseState.detail.contains(firebaseState.missingKeys.first())) {
+                                        append("\nResource hilang: ${firebaseState.missingKeys.joinToString(", ")}")
+                                    }
+                                }
+                                isGuest -> if (isEn) {
+                                    "Reading history, bookmarks, and progress stay safely on this device. Sign in with Google for cloud sync."
                                 } else {
-                                    "Riwayat baca, bookmark, sumber, dan rekomendasi AI tetap aktif di perangkat ini. Masuk dengan Google untuk sinkronisasi cloud & papan peringkat komunitas."
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
-                            )
+                                    "Riwayat baca, bookmark, dan progres tersimpan aman di perangkat ini. Masuk dengan Google untuk sinkronisasi cloud."
+                                }
+                                else -> if (isEn) {
+                                    "Your reading progress and favorites sync with your Google account automatically."
+                                } else {
+                                    "Progres baca dan favoritmu terhubung otomatis dengan akun Google."
+                                }
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.88f)
+                        )
+
+                        if (missingConfig) {
+                            OutlinedButton(
+                                onClick = onRetryFirebaseInit,
+                                shape = RoundedCornerShape(50.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("profile_retry_firebase_button")
+                            ) {
+                                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(if (isEn) "Retry Firebase" else "Coba Ulang Firebase")
+                            }
+                        } else if (isGuest) {
                             Button(
                                 onClick = onSignInWithGoogle,
                                 shape = RoundedCornerShape(50.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(50.dp)
+                                    .heightIn(min = 48.dp)
                                     .testTag("profile_google_sign_in_button")
                             ) {
                                 Icon(
@@ -283,6 +369,50 @@ fun ProfileScreen(
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(if (isEn) "Sign in with Google" else "Masuk dengan Google")
+                            }
+                        } else {
+                            OutlinedButton(
+                                onClick = onSyncCloudNow,
+                                shape = RoundedCornerShape(50.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("profile_sync_cloud_button")
+                            ) {
+                                Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(if (isEn) "Sync Progress Now" else "Sinkronkan Progres Sekarang")
+                            }
+                        }
+
+                        // Zero-permission local JSON backup export/import
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = onExportBackup,
+                                shape = RoundedCornerShape(50.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("profile_export_backup_button")
+                            ) {
+                                Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(if (isEn) "Backup JSON" else "Ekspor JSON", maxLines = 1)
+                            }
+                            OutlinedButton(
+                                onClick = onImportBackup,
+                                shape = RoundedCornerShape(50.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("profile_import_backup_button")
+                            ) {
+                                Icon(Icons.Rounded.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(if (isEn) "Import" else "Impor JSON", maxLines = 1)
                             }
                         }
                     }

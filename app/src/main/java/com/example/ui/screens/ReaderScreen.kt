@@ -39,6 +39,8 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -115,6 +117,8 @@ import com.example.data.model.ChapterAccessStatus
 import com.example.data.model.ChapterSummary
 import com.example.data.model.ProgressLinePosition
 import com.example.data.model.ReaderPreferences
+import com.example.data.model.ReaderReadingMode
+import com.example.ui.components.MotionTokens
 import com.example.ui.components.formatDurationIndonesian
 import com.example.viewmodel.ReaderSessionState
 import kotlinx.coroutines.delay
@@ -148,6 +152,7 @@ fun ReaderScreen(
     onContinuousReadingChange: (Boolean) -> Unit = {},
     onAutoScrollSpeedChange: (Int) -> Unit = {},
     onProgressLineChange: (ProgressLinePosition) -> Unit = {},
+    onReadingModeChange: (ReaderReadingMode) -> Unit = {},
     onResetReaderSettings: () -> Unit = {}
 ) {
     val currentOnExitAndSave by rememberUpdatedState(onExitAndSave)
@@ -163,10 +168,16 @@ fun ReaderScreen(
     var panX by remember(readerState.activeChapter?.id) { mutableFloatStateOf(0f) }
     var autoAdvancedFromChapterId by remember(readerState.manhwa?.id) { mutableStateOf<String?>(null) }
 
+    val isHorizontalMode = prefs.readingMode == ReaderReadingMode.HORIZONTAL_PAGED
     val listState = rememberLazyListState()
+    val pagerState = rememberPagerState(
+        initialPage = 0,
+        pageCount = { readerState.pages.size.coerceAtLeast(1) }
+    )
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val uriHandler = LocalUriHandler.current
+    var scrollReadyForToken by remember { mutableStateOf(-1L) }
 
     BackHandler {
         when {
@@ -228,37 +239,78 @@ fun ReaderScreen(
         }
     }
 
-    // Auto-resume straight to the last read page/offset once pages load
-    LaunchedEffect(readerState.activeChapter?.id, readerState.pages.size) {
-        if (readerState.pages.isNotEmpty() && readerState.currentPageIndex > 0) {
-            val target = readerState.currentPageIndex.coerceIn(0, readerState.pages.lastIndex)
-            listState.scrollToItem(target, readerState.initialScrollOffset.coerceAtLeast(0))
+    val latestPagesNotEmpty by rememberUpdatedState(readerState.pages.isNotEmpty())
+    val latestLoading by rememberUpdatedState(readerState.loading)
+    val latestSwitchToken by rememberUpdatedState(readerState.chapterSwitchToken)
+
+    // Stop auto-scroll cleanly if user switches to horizontal paged mode
+    LaunchedEffect(isHorizontalMode) {
+        if (isHorizontalMode && isAutoScrolling) {
+            isAutoScrolling = false
         }
     }
 
-    // Auto-hide floating controls while actively scrolling
-    LaunchedEffect(listState, prefs.hideControlsOnScroll) {
-        snapshotFlow { listState.isScrollInProgress }.distinctUntilChanged().collect { scrolling ->
+    // Deterministically reset to page 1 (0, 0) on chapter switch, or auto-resume on initial open
+    LaunchedEffect(readerState.chapterSwitchToken, readerState.activeChapter?.id, readerState.pages.isNotEmpty(), isHorizontalMode) {
+        if (readerState.pages.isNotEmpty()) {
+            val target = if (readerState.shouldResumeScroll && (readerState.currentPageIndex > 0 || readerState.initialScrollOffset > 0)) {
+                readerState.currentPageIndex.coerceIn(0, readerState.pages.lastIndex)
+            } else {
+                0
+            }
+            if (isHorizontalMode) {
+                pagerState.scrollToPage(target)
+            } else {
+                val offset = if (readerState.shouldResumeScroll) readerState.initialScrollOffset.coerceAtLeast(0) else 0
+                listState.scrollToItem(target, offset)
+            }
+            scrollReadyForToken = readerState.chapterSwitchToken
+        } else {
+            scrollReadyForToken = -1L
+            if (isHorizontalMode) {
+                pagerState.scrollToPage(0)
+            } else {
+                listState.scrollToItem(0, 0)
+            }
+        }
+    }
+
+    // Auto-hide floating controls while actively scrolling/swiping
+    LaunchedEffect(listState, pagerState, isHorizontalMode, prefs.hideControlsOnScroll) {
+        val scrollingFlow = if (isHorizontalMode) {
+            snapshotFlow { pagerState.isScrollInProgress }
+        } else {
+            snapshotFlow { listState.isScrollInProgress }
+        }
+        scrollingFlow.distinctUntilChanged().collect { scrolling ->
             if (scrolling && prefs.hideControlsOnScroll && controlsVisible && !isAutoScrolling) {
                 controlsVisible = false
             }
         }
     }
 
-    // Track visible page index
-    LaunchedEffect(listState) {
-        snapshotFlow {
-            listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
-        }.distinctUntilChanged().collect { (idx, offset) ->
-            if (readerState.pages.isNotEmpty()) {
-                onPageChanged(idx, offset)
+    // Track visible page index (guarded so stale scroll index never leaks into a newly switched chapter)
+    LaunchedEffect(listState, pagerState, isHorizontalMode) {
+        if (isHorizontalMode) {
+            snapshotFlow { pagerState.currentPage }.distinctUntilChanged().collect { page ->
+                if (latestPagesNotEmpty && !latestLoading && scrollReadyForToken == latestSwitchToken) {
+                    onPageChanged(page, 0)
+                }
+            }
+        } else {
+            snapshotFlow {
+                listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
+            }.distinctUntilChanged().collect { (idx, offset) ->
+                if (latestPagesNotEmpty && !latestLoading && scrollReadyForToken == latestSwitchToken) {
+                    onPageChanged(idx, offset)
+                }
             }
         }
     }
 
-    // Auto-scroll loop driven by frame clock (touching/dragging pauses immediately)
-    LaunchedEffect(isAutoScrolling, readerState.activeChapter?.id, useWebViewMode) {
-        if (!isAutoScrolling || useWebViewMode) return@LaunchedEffect
+    // Auto-scroll loop driven by frame clock (vertical mode only; touching/dragging pauses immediately)
+    LaunchedEffect(isAutoScrolling, readerState.activeChapter?.id, useWebViewMode, isHorizontalMode) {
+        if (!isAutoScrolling || useWebViewMode || isHorizontalMode) return@LaunchedEffect
         controlsVisible = false
         var lastNanos = 0L
         while (isActive && latestAutoScrolling) {
@@ -288,9 +340,9 @@ fun ReaderScreen(
         }
     }
 
-    // Manual continuous reading: auto-advance when user settles at bottom of chapter
-    LaunchedEffect(listState, prefs.continuousReading, readerState.activeChapter?.id, nextChapter?.id, useWebViewMode) {
-        if (!prefs.continuousReading || nextChapter == null || useWebViewMode || readerState.pages.isEmpty()) {
+    // Manual continuous reading: auto-advance when user settles at bottom of chapter (vertical mode)
+    LaunchedEffect(listState, prefs.continuousReading, readerState.activeChapter?.id, nextChapter?.id, useWebViewMode, isHorizontalMode) {
+        if (!prefs.continuousReading || isHorizontalMode || nextChapter == null || useWebViewMode || readerState.pages.isEmpty()) {
             return@LaunchedEffect
         }
         snapshotFlow { !listState.canScrollForward && listState.firstVisibleItemIndex >= (readerState.pages.lastIndex - 1).coerceAtLeast(0) }
@@ -373,10 +425,14 @@ fun ReaderScreen(
                     .fillMaxSize()
                     .windowInsetsPadding(WindowInsets.statusBars)
                     .windowInsetsPadding(WindowInsets.navigationBars)
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 20.dp, vertical = 84.dp),
-                contentAlignment = Alignment.Center
             ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 20.dp, vertical = 84.dp),
+                    contentAlignment = Alignment.Center
+                ) {
                 Surface(
                     shape = RoundedCornerShape(24.dp),
                     color = MaterialTheme.colorScheme.surfaceVariant,
@@ -534,6 +590,34 @@ fun ReaderScreen(
                         }
                     }
                 }
+                }
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
+                    shadowElevation = 4.dp,
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                ) {
+                    IconButton(
+                        onClick = {
+                            if (!exitSaved) {
+                                exitSaved = true
+                                currentOnExitAndSave(false)
+                            }
+                            onBack()
+                        },
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("reader_error_back_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = "Kembali",
+                            tint = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                }
             }
         } else {
             val density = LocalDensity.current
@@ -547,28 +631,242 @@ fun ReaderScreen(
                     .clipToBounds()
             ) {
                 val maxWidthPx = with(density) { maxWidth.toPx() }
-                    val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
-                    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-                    LazyColumn(
+                val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+                val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+                if (isHorizontalMode) {
+                    HorizontalPager(
+                        state = pagerState,
+                        beyondViewportPageCount = 1,
+                        userScrollEnabled = zoomScale <= 1.02f,
+                        key = { idx -> "${readerState.activeChapter?.id}_h_$idx" },
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .testTag("reader_horizontal_pager")
+                            .pointerInput(readerState.activeChapter?.id) {
+                                detectTapGestures(
+                                    onTap = {
+                                        controlsVisible = !controlsVisible
+                                    }
+                                )
+                            }
+                            .pointerInput(readerState.activeChapter?.id, maxWidthPx) {
+                                awaitEachGesture {
+                                    awaitFirstDown(requireUnconsumed = false)
+                                    do {
+                                        val event = awaitPointerEvent()
+                                        val pressedCount = event.changes.count { it.pressed }
+                                        if (pressedCount >= 2) {
+                                            val zoomDelta = event.calculateZoom()
+                                            val pan = event.calculatePan()
+                                            if (zoomDelta != 1f || pan.x != 0f) {
+                                                val newScale = (zoomScale * zoomDelta).coerceIn(1f, 3f)
+                                                val maxPan = ((maxWidthPx * (newScale - 1f)) / 2f).coerceAtLeast(0f)
+                                                zoomScale = newScale
+                                                panX = if (newScale <= 1.02f) 0f else (panX + pan.x).coerceIn(-maxPan, maxPan)
+                                                event.changes.forEach { if (it.positionChanged()) it.consume() }
+                                            }
+                                        } else if (pressedCount == 1 && zoomScale > 1.02f) {
+                                            val pan = event.calculatePan()
+                                            if (kotlin.math.abs(pan.x) > kotlin.math.abs(pan.y) * 1.15f && pan.x != 0f) {
+                                                val maxPan = ((maxWidthPx * (zoomScale - 1f)) / 2f).coerceAtLeast(0f)
+                                                panX = (panX + pan.x).coerceIn(-maxPan, maxPan)
+                                                event.changes.forEach { if (it.positionChanged()) it.consume() }
+                                            }
+                                        }
+                                    } while (event.changes.any { it.pressed })
+                                }
+                            }
+                            .graphicsLayer {
+                                scaleX = zoomScale
+                                scaleY = zoomScale
+                                translationX = panX
+                            }
+                    ) { idx ->
+                        val page = readerState.pages.getOrNull(idx) ?: return@HorizontalPager
+                        val isLastPage = idx == readerState.pages.lastIndex
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.Center,
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            val imageUrl = page.imageUrl
+                            if (!imageUrl.isNullOrBlank()) {
+                                val retryToken = reloadAllNonce + (pageReloadNonces[idx] ?: 0)
+                                val request = remember(imageUrl, externalLink, retryToken) {
+                                    val baseReq = NetworkImageLoader.buildImageRequest(
+                                        context = context,
+                                        imageUrl = imageUrl,
+                                        sourceOrChapterUrl = externalLink
+                                    )
+                                    if (retryToken > 0) {
+                                        baseReq.newBuilder()
+                                            .memoryCachePolicy(CachePolicy.WRITE_ONLY)
+                                            .diskCachePolicy(CachePolicy.WRITE_ONLY)
+                                            .build()
+                                    } else {
+                                        baseReq
+                                    }
+                                }
+                                val flaggedTiny = failedPageReasons[idx]?.contains("kosong", true) == true
+                                if (flaggedTiny) {
+                                    ReaderPageErrorCard(
+                                        pageNumber = idx + 1,
+                                        reason = failedPageReasons[idx].orEmpty(),
+                                        externalLink = externalLink,
+                                        testTagSuffix = "h_$idx",
+                                        onRetry = {
+                                            failedPageReasons.remove(idx)
+                                            pageReloadNonces[idx] = (pageReloadNonces[idx] ?: 0) + 1
+                                        },
+                                        onOpenWebView = { useWebViewMode = true }
+                                    )
+                                } else {
+                                    SubcomposeAsyncImage(
+                                        model = request,
+                                        contentDescription = "Halaman ${idx + 1}",
+                                        contentScale = ContentScale.FillWidth,
+                                        onLoading = { failedPageReasons.remove(idx) },
+                                        onSuccess = { state ->
+                                            val drawable = state.result.drawable
+                                            val w = drawable.intrinsicWidth
+                                            val h = drawable.intrinsicHeight
+                                            val isSpacer = (w <= 0 || h <= 0) ||
+                                                (w in 1..20 || h in 1..20) ||
+                                                (w.toFloat() / h.toFloat() > 25f)
+                                            if (isSpacer) {
+                                                failedPageReasons[idx] = "Server mengirim gambar kosong/spacer (${w}×${h}px)."
+                                            } else {
+                                                failedPageReasons.remove(idx)
+                                            }
+                                        },
+                                        onError = { errorState ->
+                                            failedPageReasons[idx] = formatReaderImageError(
+                                                throwable = errorState.result.throwable,
+                                                imageUrl = imageUrl
+                                            )
+                                        },
+                                        loading = {
+                                            Surface(
+                                                shape = RoundedCornerShape(14.dp),
+                                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .widthIn(max = 760.dp)
+                                                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                                                    .height(320.dp)
+                                            ) {
+                                                Column(
+                                                    modifier = Modifier.fillMaxSize(),
+                                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                                    verticalArrangement = Arrangement.Center
+                                                ) {
+                                                    CircularProgressIndicator(
+                                                        modifier = Modifier.size(30.dp),
+                                                        color = MaterialTheme.colorScheme.primary,
+                                                        strokeWidth = 2.5.dp
+                                                    )
+                                                    Spacer(modifier = Modifier.height(10.dp))
+                                                    Text(
+                                                        text = "Memuat halaman ${idx + 1}...",
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                }
+                                            }
+                                        },
+                                        error = { errorState ->
+                                            ReaderPageErrorCard(
+                                                pageNumber = idx + 1,
+                                                reason = formatReaderImageError(errorState.result.throwable, imageUrl),
+                                                externalLink = externalLink,
+                                                testTagSuffix = "h_$idx",
+                                                onRetry = {
+                                                    failedPageReasons.remove(idx)
+                                                    pageReloadNonces[idx] = (pageReloadNonces[idx] ?: 0) + 1
+                                                },
+                                                onOpenWebView = { useWebViewMode = true }
+                                            )
+                                        },
+                                        success = {
+                                            SubcomposeAsyncImageContent(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .widthIn(max = 760.dp)
+                                            )
+                                        },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .widthIn(max = 760.dp)
+                                    )
+                                }
+                            } else if (!page.textParagraph.isNullOrBlank()) {
+                                Column(
+                                    modifier = Modifier
+                                        .widthIn(max = 680.dp)
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 24.dp, vertical = 24.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = "Halaman ${idx + 1}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = fgColor.copy(alpha = 0.5f)
+                                    )
+                                    Text(
+                                        text = page.textParagraph,
+                                        style = MaterialTheme.typography.bodyLarge.copy(
+                                            fontSize = prefs.readerFontSizeSp.sp,
+                                            lineHeight = (prefs.readerFontSizeSp * 1.55f).sp
+                                        ),
+                                        color = fgColor
+                                    )
+                                }
+                            }
+                            if (isLastPage) {
+                                Spacer(modifier = Modifier.height(16.dp))
+                                Button(
+                                    onClick = {
+                                        if (nextChapter != null) {
+                                            onSwitchChapter(nextChapter)
+                                        } else {
+                                            onExitAndSave(true)
+                                            onBack()
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(18.dp),
+                                    modifier = Modifier
+                                        .padding(horizontal = 24.dp, vertical = 16.dp)
+                                        .heightIn(min = 52.dp)
+                                        .testTag("reader_finish_chapter_button")
+                                ) {
+                                    Text(
+                                        text = if (nextChapter != null) {
+                                            "Lanjut ke ${nextChapter.title}"
+                                        } else {
+                                            "Selesai & Simpan Progres"
+                                        }
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(navBottom + 60.dp))
+                            }
+                        }
+                    }
+                } else {
+                LazyColumn(
                     state = listState,
                     modifier = Modifier
                         .fillMaxSize()
                         .pointerInput(readerState.activeChapter?.id) {
+                            // Single-tap only (no onDoubleTap) so controls toggle instantly with 0ms double-tap timeout wait.
                             detectTapGestures(
                                 onTap = {
                                     if (latestAutoScrolling) {
                                         isAutoScrolling = false
-                                    } else if (!listState.isScrollInProgress) {
-                                        controlsVisible = !controlsVisible
-                                    }
-                                },
-                                onDoubleTap = {
-                                    if (zoomScale > 1.05f) {
-                                        zoomScale = 1f
-                                        panX = 0f
                                     } else {
-                                        zoomScale = 2f
-                                        panX = 0f
+                                        controlsVisible = !controlsVisible
                                     }
                                 }
                             )
@@ -609,8 +907,8 @@ fun ReaderScreen(
                             translationX = panX
                         },
                     contentPadding = PaddingValues(
-                        top = statusTop + 88.dp,
-                        bottom = navBottom + 168.dp
+                        top = 0.dp,
+                        bottom = navBottom + 148.dp
                     ),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
@@ -623,7 +921,12 @@ fun ReaderScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .widthIn(max = 560.dp)
-                                    .padding(horizontal = 16.dp, vertical = 10.dp)
+                                    .padding(
+                                        start = 16.dp,
+                                        end = 16.dp,
+                                        top = statusTop + 68.dp,
+                                        bottom = 10.dp
+                                    )
                                     .testTag("reader_low_pages_banner")
                             ) {
                                 Column(
@@ -680,7 +983,12 @@ fun ReaderScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .widthIn(max = 560.dp)
-                                    .padding(horizontal = 16.dp, vertical = 10.dp)
+                                    .padding(
+                                        start = 16.dp,
+                                        end = 16.dp,
+                                        top = statusTop + 68.dp,
+                                        bottom = 10.dp
+                                    )
                                     .testTag("reader_image_error_banner")
                             ) {
                                 Column(
@@ -914,6 +1222,7 @@ fun ReaderScreen(
                         }
                     }
                 }
+                }
             }
         }
 
@@ -1052,8 +1361,8 @@ fun ReaderScreen(
         // Floating Top Capsule
         AnimatedVisibility(
             visible = controlsVisible,
-            enter = slideInVertically(spring()) { -it } + fadeIn(),
-            exit = slideOutVertically(spring()) { -it } + fadeOut(),
+            enter = MotionTokens.readerOverlayEnterTop(),
+            exit = MotionTokens.readerOverlayExitTop(),
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .fillMaxWidth()
@@ -1134,8 +1443,8 @@ fun ReaderScreen(
         // Redesigned Horizontal Floating Bottom Capsule (no theme/font controls)
         AnimatedVisibility(
             visible = controlsVisible,
-            enter = slideInVertically(spring()) { it } + fadeIn(),
-            exit = slideOutVertically(spring()) { it } + fadeOut(),
+            enter = MotionTokens.readerOverlayEnterBottom(),
+            exit = MotionTokens.readerOverlayExitBottom(),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
@@ -1170,7 +1479,10 @@ fun ReaderScreen(
                             onValueChange = { target ->
                                 val idx = target.toInt().coerceIn(0, (totalPages - 1).coerceAtLeast(0))
                                 onPageChanged(idx, 0)
-                                scope.launch { listState.scrollToItem(idx) }
+                                scope.launch {
+                                    if (isHorizontalMode) pagerState.scrollToPage(idx)
+                                    else listState.scrollToItem(idx)
+                                }
                             },
                             valueRange = 0f..(totalPages - 1).coerceAtLeast(1).toFloat(),
                             modifier = Modifier.weight(1f)
@@ -1257,23 +1569,33 @@ fun ReaderScreen(
                             }
 
                             IconButton(
-                                onClick = { isAutoScrolling = !isAutoScrolling },
+                                onClick = { if (!isHorizontalMode) isAutoScrolling = !isAutoScrolling },
+                                enabled = !isHorizontalMode,
                                 modifier = Modifier
                                     .size(48.dp)
                                     .clip(CircleShape)
                                     .background(
-                                        if (isAutoScrolling) MaterialTheme.colorScheme.primary
-                                        else MaterialTheme.colorScheme.surfaceVariant
+                                        when {
+                                            isHorizontalMode -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                                            isAutoScrolling -> MaterialTheme.colorScheme.primary
+                                            else -> MaterialTheme.colorScheme.surfaceVariant
+                                        }
                                     )
                                     .testTag("reader_autoscroll_button")
                             ) {
                                 Icon(
                                     imageVector = if (isAutoScrolling) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                    contentDescription = if (isAutoScrolling) "Jeda auto-scroll" else "Mulai auto-scroll",
-                                    tint = if (isAutoScrolling) {
-                                        MaterialTheme.colorScheme.onPrimary
+                                    contentDescription = if (isHorizontalMode) {
+                                        "Auto-scroll hanya tersedia di mode vertikal"
+                                    } else if (isAutoScrolling) {
+                                        "Jeda auto-scroll"
                                     } else {
-                                        MaterialTheme.colorScheme.onSurface
+                                        "Mulai auto-scroll"
+                                    },
+                                    tint = when {
+                                        isHorizontalMode -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)
+                                        isAutoScrolling -> MaterialTheme.colorScheme.onPrimary
+                                        else -> MaterialTheme.colorScheme.onSurface
                                     }
                                 )
                             }
@@ -1306,6 +1628,11 @@ fun ReaderScreen(
             onSelectChapter = { ch ->
                 showChapterSheet = false
                 if (ch.id != readerState.activeChapter?.id) {
+                    scrollReadyForToken = -1L
+                    scope.launch {
+                        if (isHorizontalMode) pagerState.scrollToPage(0)
+                        else listState.scrollToItem(0, 0)
+                    }
                     onSwitchChapter(ch)
                 }
             },
@@ -1323,6 +1650,7 @@ fun ReaderScreen(
             onToggleAutoScroll = { isAutoScrolling = !isAutoScrolling },
             onAutoScrollSpeedChange = onAutoScrollSpeedChange,
             onProgressLineChange = onProgressLineChange,
+            onReadingModeChange = onReadingModeChange,
             onToggleWebViewMode = { useWebViewMode = !useWebViewMode },
             onReset = onResetReaderSettings,
             onDismiss = { showSettingsSheet = false }

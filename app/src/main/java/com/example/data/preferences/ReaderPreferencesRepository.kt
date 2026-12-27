@@ -12,6 +12,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.example.BuildConfig
 import com.example.data.model.ProgressLinePosition
 import com.example.data.model.ReaderPreferences
+import com.example.data.model.ReaderReadingMode
 import com.example.data.model.ReaderSurfaceMode
 import com.example.data.model.ThemeScheduleMode
 import kotlinx.coroutines.flow.Flow
@@ -38,6 +39,7 @@ class ReaderPreferencesRepository(private val context: Context) {
         val CONTINUOUS_READING = booleanPreferencesKey("continuous_reading")
         val AUTO_SCROLL_SPEED = intPreferencesKey("auto_scroll_speed_px_per_sec")
         val PROGRESS_LINE_POSITION = stringPreferencesKey("progress_line_position")
+        val READER_READING_MODE = stringPreferencesKey("reader_reading_mode")
     }
 
     private val searchHistorySep = "|||"
@@ -73,7 +75,8 @@ class ReaderPreferencesRepository(private val context: Context) {
             fetchPageCursors = parsedCursors,
             continuousReading = prefs[Keys.CONTINUOUS_READING] ?: false,
             autoScrollSpeedPxPerSec = (prefs[Keys.AUTO_SCROLL_SPEED] ?: 180).coerceIn(60, 420),
-            progressLinePosition = ProgressLinePosition.fromRaw(prefs[Keys.PROGRESS_LINE_POSITION])
+            progressLinePosition = ProgressLinePosition.fromRaw(prefs[Keys.PROGRESS_LINE_POSITION]),
+            readingMode = ReaderReadingMode.fromRaw(prefs[Keys.READER_READING_MODE])
         )
     }
 
@@ -114,11 +117,33 @@ class ReaderPreferencesRepository(private val context: Context) {
         context.halamanDataStore.edit { it[Keys.PROGRESS_LINE_POSITION] = position.name }
     }
 
+    suspend fun setReadingMode(mode: ReaderReadingMode) {
+        context.halamanDataStore.edit { it[Keys.READER_READING_MODE] = mode.name }
+    }
+
+    suspend fun applyBackupPreferences(prefs: ReaderPreferences) {
+        val safeLang = if (prefs.appLanguage.equals("en", ignoreCase = true)) "en" else "id"
+        context.halamanDataStore.edit {
+            it[Keys.THEME_MODE] = prefs.themeMode.name
+            it[Keys.DAY_START_HOUR] = prefs.dayStartHour.coerceIn(4, 11)
+            it[Keys.NIGHT_START_HOUR] = prefs.nightStartHour.coerceIn(15, 23)
+            it[Keys.READER_FONT_SIZE] = prefs.readerFontSizeSp.coerceIn(14f, 28f)
+            it[Keys.READER_SURFACE] = prefs.readerSurfaceMode.name
+            it[Keys.APP_LANGUAGE] = safeLang
+            it[Keys.CHAPTER_PAGE_SIZE] = prefs.chapterPageSize.coerceIn(10, 100)
+            it[Keys.CONTINUOUS_READING] = prefs.continuousReading
+            it[Keys.AUTO_SCROLL_SPEED] = prefs.autoScrollSpeedPxPerSec.coerceIn(60, 420)
+            it[Keys.PROGRESS_LINE_POSITION] = prefs.progressLinePosition.name
+            it[Keys.READER_READING_MODE] = prefs.readingMode.name
+        }
+    }
+
     suspend fun resetReaderSettings() {
         context.halamanDataStore.edit {
             it[Keys.CONTINUOUS_READING] = false
             it[Keys.AUTO_SCROLL_SPEED] = 180
             it[Keys.PROGRESS_LINE_POSITION] = ProgressLinePosition.BOTTOM.name
+            it[Keys.READER_READING_MODE] = ReaderReadingMode.VERTICAL_SCROLL.name
         }
     }
 

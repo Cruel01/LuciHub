@@ -4,8 +4,18 @@ import android.app.Application
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
@@ -39,11 +49,14 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import com.example.core.AppStrings
+import com.example.core.FirebaseState
 import com.example.core.LocalAppStrings
 import com.example.core.NetworkImageLoader
 import com.example.core.configureAppCheck
 import com.example.core.getFirebaseAuthOrNull
 import com.example.core.resolveFirebaseState
+import com.example.data.backup.MAX_BACKUP_BYTES
+import com.example.data.model.ManhwaSource
 import com.example.data.model.ProgressLinePosition
 import com.example.data.model.ReaderSurfaceMode
 import com.example.data.model.ThemeScheduleMode
@@ -52,7 +65,9 @@ import com.example.ui.components.BulkGetResultDialog
 import com.example.ui.components.DuplicateReviewSheet
 import com.example.ui.components.FetchConfirmationDialog
 import com.example.ui.components.FloatingBottomNavBar
+import com.example.ui.components.MotionTokens
 import com.example.ui.components.SettingsBottomSheet
+import com.example.ui.components.SourceVerificationWebViewDialog
 import com.example.ui.components.UpdateAvailableDialog
 import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.DetailScreen
@@ -91,9 +106,16 @@ private fun HalamanRoot(application: Application) {
     val prefsRepo = remember(application) { ReaderPreferencesRepository(application.applicationContext) }
     val isGuestMode by prefsRepo.guestModeFlow.collectAsStateWithLifecycle(initialValue = false)
     val scope = rememberCoroutineScope()
-    val firebaseState = remember(application) { resolveFirebaseState(application) }
+    var firebaseState by remember(application) { mutableStateOf(resolveFirebaseState(application)) }
     val firebaseAuth = remember(firebaseState.isReady) {
         if (firebaseState.isReady) getFirebaseAuthOrNull(application) else null
+    }
+    val retryFirebaseInit: () -> Unit = {
+        val next = resolveFirebaseState(application)
+        firebaseState = next
+        if (next.isReady) {
+            runCatching { configureAppCheck(application, null) }
+        }
     }
     var currentUser by remember(firebaseAuth) {
         mutableStateOf(runCatching { firebaseAuth?.currentUser }.getOrNull())
@@ -123,6 +145,9 @@ private fun HalamanRoot(application: Application) {
                     isGuest = false,
                     application = application,
                     systemDark = systemDark,
+                    firebaseState = firebaseState,
+                    appVersionLabel = appVersionLabel,
+                    onRetryFirebaseInit = retryFirebaseInit,
                     onGoogleUpgradeSuccess = {
                         currentUser = runCatching { firebaseAuth?.currentUser }.getOrNull()
                         scope.launch { prefsRepo.setGuestMode(false) }
@@ -141,6 +166,9 @@ private fun HalamanRoot(application: Application) {
                     isGuest = true,
                     application = application,
                     systemDark = systemDark,
+                    firebaseState = firebaseState,
+                    appVersionLabel = appVersionLabel,
+                    onRetryFirebaseInit = retryFirebaseInit,
                     onGoogleUpgradeSuccess = {
                         currentUser = runCatching { firebaseAuth?.currentUser }.getOrNull()
                         scope.launch { prefsRepo.setGuestMode(false) }
@@ -176,6 +204,9 @@ private fun HalamanAuthenticatedApp(
     isGuest: Boolean,
     application: Application,
     systemDark: Boolean,
+    firebaseState: FirebaseState,
+    appVersionLabel: String,
+    onRetryFirebaseInit: () -> Unit,
     onGoogleUpgradeSuccess: () -> Unit,
     onGuestSignOut: () -> Unit
 ) {
@@ -191,14 +222,102 @@ private fun HalamanAuthenticatedApp(
     val detailChapters by vm.detailChapters.collectAsStateWithLifecycle()
     val detailResume by vm.detailResume.collectAsStateWithLifecycle()
     val readerState by vm.readerState.collectAsStateWithLifecycle()
+    val lastSyncDiagnostics by vm.lastSyncDiagnostics.collectAsStateWithLifecycle()
+    val liveProbeResult by vm.liveProbeResult.collectAsStateWithLifecycle()
 
     val isDarkNow = shouldUseDarkTheme(state.preferences, systemDark)
     var currentRoute by remember { mutableStateOf<ScreenRoute>(ScreenRoute.Home) }
     var previousTabRoute by remember { mutableStateOf<ScreenRoute>(ScreenRoute.Home) }
     var showSettingsSheet by remember { mutableStateOf(false) }
     var showSourcesSheet by remember { mutableStateOf(false) }
+    var probeWebViewSource by remember { mutableStateOf<ManhwaSource?>(null) }
 
     val snackbarHostState = remember { SnackbarHostState() }
+
+    val exportBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val isEn = state.preferences.appLanguage == "en"
+            val result = vm.exportLocalBackupJson()
+            result.onSuccess { json ->
+                runCatching {
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(json.toByteArray(Charsets.UTF_8))
+                        out.flush()
+                    } ?: throw IllegalStateException("Tidak dapat membuka lokasi file.")
+                }.onSuccess {
+                    vm.notifyBackupMessage(
+                        if (isEn) "Backup JSON saved successfully." else "Backup JSON berhasil disimpan."
+                    )
+                }.onFailure { err ->
+                    vm.notifyBackupMessage(
+                        err.localizedMessage ?: if (isEn) "Failed to write backup file." else "Gagal menulis file backup."
+                    )
+                }
+            }.onFailure { err ->
+                vm.notifyBackupMessage(
+                    err.localizedMessage ?: if (isEn) "Failed to export backup." else "Gagal membuat backup JSON."
+                )
+            }
+        }
+    }
+
+    val importBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val isEn = state.preferences.appLanguage == "en"
+            runCatching {
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    val buffer = ByteArray(MAX_BACKUP_BYTES + 1)
+                    var total = 0
+                    while (total < buffer.size) {
+                        val read = input.read(buffer, total, buffer.size - total)
+                        if (read <= 0) break
+                        total += read
+                    }
+                    if (total > MAX_BACKUP_BYTES) {
+                        throw IllegalArgumentException(
+                            if (isEn) "Backup file exceeds 5 MB limit." else "Ukuran file backup melebihi batas 5 MB."
+                        )
+                    }
+                    String(buffer, 0, total, Charsets.UTF_8)
+                } ?: throw IllegalStateException("File backup tidak dapat dibaca.")
+            }.onSuccess { rawJson ->
+                vm.importLocalBackupJson(rawJson)
+            }.onFailure { err ->
+                vm.notifyBackupMessage(
+                    err.localizedMessage ?: if (isEn) "Failed to read backup file." else "Gagal membaca file backup."
+                )
+            }
+        }
+    }
+
+    val triggerExportBackup: () -> Unit = {
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
+        exportBackupLauncher.launch("lucihub_backup_$stamp.json")
+    }
+    val triggerImportBackup: () -> Unit = {
+        importBackupLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+    }
+    val triggerRetryFirebase: () -> Unit = {
+        onRetryFirebaseInit()
+        val refreshed = resolveFirebaseState(application)
+        val isEn = state.preferences.appLanguage == "en"
+        vm.notifyBackupMessage(
+            if (refreshed.isReady) {
+                if (isEn) "Firebase connected and ready." else "Firebase siap digunakan."
+            } else {
+                refreshed.detail.ifBlank {
+                    if (isEn) "Firebase is still unavailable on this build." else "Firebase masih belum tersedia di build ini."
+                }
+            }
+        )
+    }
+
     val triggerGoogleSignIn: () -> Unit = {
         onGoogleSignInClicked(
             context = context,
@@ -248,7 +367,44 @@ private fun HalamanAuthenticatedApp(
                 }
             ) { innerPadding ->
                 Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
-                    when (val route = currentRoute) {
+                    AnimatedContent(
+                        targetState = currentRoute,
+                        transitionSpec = {
+                            val tabOrder: (ScreenRoute) -> Int = { r ->
+                                when (r) {
+                                    is ScreenRoute.Home -> 0
+                                    is ScreenRoute.Explorer -> 1
+                                    is ScreenRoute.Library -> 2
+                                    is ScreenRoute.Profile -> 3
+                                    else -> -1
+                                }
+                            }
+                            val fromTab = tabOrder(initialState)
+                            val toTab = tabOrder(targetState)
+                            if (fromTab >= 0 && toTab >= 0 && fromTab != toTab) {
+                                MotionTokens.tabTransition(forward = toTab > fromTab)
+                            } else if (targetState is ScreenRoute.Detail || targetState is ScreenRoute.Reader) {
+                                MotionTokens.modalEnterTransition() togetherWith fadeOut(tween(MotionTokens.INSTANT_MS))
+                            } else if (initialState is ScreenRoute.Detail || initialState is ScreenRoute.Reader) {
+                                fadeIn(tween(MotionTokens.QUICK_MS)) togetherWith MotionTokens.modalExitTransition()
+                            } else {
+                                fadeIn(tween(MotionTokens.INSTANT_MS)) togetherWith fadeOut(tween(MotionTokens.INSTANT_MS))
+                            }
+                        },
+                        contentKey = { route ->
+                            when (route) {
+                                is ScreenRoute.Home -> "home"
+                                is ScreenRoute.Explorer -> "explorer"
+                                is ScreenRoute.Library -> "library"
+                                is ScreenRoute.Profile -> "profile"
+                                is ScreenRoute.Detail -> "detail_${route.manhwaId}"
+                                is ScreenRoute.Reader -> "reader_${route.manhwaId}"
+                            }
+                        },
+                        label = "screenRouteTransition",
+                        modifier = Modifier.fillMaxSize()
+                    ) { route ->
+                        when (route) {
                         is ScreenRoute.Home -> {
                             previousTabRoute = ScreenRoute.Home
                             HomeScreen(
@@ -322,7 +478,15 @@ private fun HalamanAuthenticatedApp(
                                 onRequestFetchConfirmation = { vm.requestFetchConfirmation() },
                                 onRequestFetchNewWithGenre = { genre -> vm.requestFetchConfirmation(targetGenre = genre) },
                                 onReloadSavedReadings = vm::reloadSavedReadings,
-                                onDeleteAllReadings = vm::deleteAllReadings
+                                onDeleteAllReadings = vm::deleteAllReadings,
+                                onImportSeriesUrl = { url, onComplete ->
+                                    vm.importSeriesFromUrl(url) { res ->
+                                        res.onSuccess { savedId ->
+                                            currentRoute = ScreenRoute.Detail(savedId)
+                                        }
+                                        onComplete(res)
+                                    }
+                                }
                             )
                         }
 
@@ -356,7 +520,13 @@ private fun HalamanAuthenticatedApp(
                                 onOpenSettings = { showSettingsSheet = true },
                                 isGuest = isGuest,
                                 onSignInWithGoogle = triggerGoogleSignIn,
-                                onToggleLanguage = vm::toggleAppLanguage
+                                onToggleLanguage = vm::toggleAppLanguage,
+                                firebaseState = firebaseState,
+                                appVersionLabel = appVersionLabel,
+                                onRetryFirebaseInit = triggerRetryFirebase,
+                                onSyncCloudNow = vm::syncCloudDataNow,
+                                onExportBackup = triggerExportBackup,
+                                onImportBackup = triggerImportBackup
                             )
                         }
 
@@ -415,22 +585,28 @@ private fun HalamanAuthenticatedApp(
                                 onContinuousReadingChange = vm::setContinuousReading,
                                 onAutoScrollSpeedChange = vm::setAutoScrollSpeed,
                                 onProgressLineChange = vm::setProgressLinePosition,
+                                onReadingModeChange = vm::setReadingMode,
                                 onResetReaderSettings = vm::resetReaderSettings
                             )
                         }
+                        }
                     }
 
-                    // Show floating bottom nav bar on the 4 main tabs only
+                    // Show floating bottom nav bar on the 4 main tabs only (smooth slide/fade)
                     val showNavBar = currentRoute is ScreenRoute.Home ||
                         currentRoute is ScreenRoute.Explorer ||
                         currentRoute is ScreenRoute.Library ||
                         currentRoute is ScreenRoute.Profile
 
-                    if (showNavBar) {
+                    AnimatedVisibility(
+                        visible = showNavBar,
+                        enter = slideInVertically(tween(MotionTokens.QUICK_MS)) { it } + fadeIn(tween(MotionTokens.QUICK_MS)),
+                        exit = slideOutVertically(tween(MotionTokens.INSTANT_MS)) { it } + fadeOut(tween(MotionTokens.INSTANT_MS)),
+                        modifier = Modifier.align(Alignment.BottomCenter)
+                    ) {
                         FloatingBottomNavBar(
                             currentRoute = currentRoute,
-                            onNavigate = { dest -> currentRoute = dest },
-                            modifier = Modifier.align(Alignment.BottomCenter)
+                            onNavigate = { dest -> currentRoute = dest }
                         )
                     }
                 }
@@ -463,7 +639,33 @@ private fun HalamanAuthenticatedApp(
                     updateStatusMessage = state.updateStatusMessage,
                     onCheckForUpdate = { vm.checkForAppUpdate(silentIfCurrent = false) },
                     realtimeRepoSlug = BuildConfig.GITHUB_RELEASES_REPO,
-                    lastUpdateCheckLabel = lastCheckLabel
+                    lastUpdateCheckLabel = lastCheckLabel,
+                    firebaseState = firebaseState,
+                    appVersionLabel = appVersionLabel,
+                    onRetryFirebaseInit = triggerRetryFirebase,
+                    onSyncCloudNow = vm::syncCloudDataNow,
+                    onExportBackup = triggerExportBackup,
+                    onImportBackup = triggerImportBackup,
+                    lastSyncDiagnostics = lastSyncDiagnostics,
+                    sources = state.sources,
+                    liveProbeResult = liveProbeResult,
+                    onRunLiveSourceTest = vm::runLiveSourceDiagnostic,
+                    onOpenSourceWebView = { src -> probeWebViewSource = src }
+                )
+            }
+
+            probeWebViewSource?.let { src ->
+                val targetUrl = liveProbeResult?.takeIf { it.sourceId == src.id }
+                    ?.testedChapterUrl?.takeIf { it.startsWith("http", ignoreCase = true) }
+                    ?: src.baseUrl
+                SourceVerificationWebViewDialog(
+                    sourceName = src.name,
+                    targetUrl = targetUrl,
+                    onDismiss = { probeWebViewSource = null },
+                    onVerifiedAndRetry = {
+                        probeWebViewSource = null
+                        vm.runLiveSourceDiagnostic(src)
+                    }
                 )
             }
 

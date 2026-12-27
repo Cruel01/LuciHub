@@ -99,6 +99,18 @@ enum class ProgressLinePosition(val labelId: String, val labelEn: String) {
     }
 }
 
+enum class ReaderReadingMode(val labelId: String, val labelEn: String) {
+    VERTICAL_SCROLL("Vertikal", "Vertical"),
+    HORIZONTAL_PAGED("Horizontal", "Horizontal");
+
+    fun displayLabel(isEn: Boolean = false): String = if (isEn) labelEn else labelId
+
+    companion object {
+        fun fromRaw(raw: String?): ReaderReadingMode =
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: VERTICAL_SCROLL
+    }
+}
+
 enum class ReloadScopeMode {
     ALL,
     SOURCE,
@@ -324,7 +336,8 @@ data class ChapterPagesResult(
     val status: ChapterAccessStatus = if (pages.isNotEmpty()) ChapterAccessStatus.OK else ChapterAccessStatus.EMPTY,
     val coinPrice: Int = 0,
     val unlockAtMillis: Long = 0L,
-    val message: String = ""
+    val message: String = "",
+    val filteredNoiseCount: Int = 0
 )
 
 data class ChapterSummary(
@@ -365,7 +378,8 @@ data class ReaderPreferences(
     val fetchPageCursors: Map<String, Int> = emptyMap(),
     val continuousReading: Boolean = false,
     val autoScrollSpeedPxPerSec: Int = 180,
-    val progressLinePosition: ProgressLinePosition = ProgressLinePosition.BOTTOM
+    val progressLinePosition: ProgressLinePosition = ProgressLinePosition.BOTTOM,
+    val readingMode: ReaderReadingMode = ReaderReadingMode.VERTICAL_SCROLL
 )
 
 data class BatchDownloadState(
@@ -443,6 +457,39 @@ fun sourceBadgeCode(sourceName: String): String {
         sourceName.isBlank() -> "SRC"
         else -> sourceName.replace(Regex("[^A-Za-z0-9]"), "").take(3).uppercase().ifBlank { "SRC" }
     }
+}
+
+private val chapterNumberRegex = Regex("""(?:ch(?:apter)?|bab|ep(?:isode)?)\s*[.#:\-]?\s*(\d+(?:\.\d+)?)""", RegexOption.IGNORE_CASE)
+private val fallbackNumberRegex = Regex("""(\d+(?:\.\d+)?)""")
+
+/**
+ * Extracts a numeric chapter index from labels like "Chapter 42", "Bab 12.5", or "Ch. 108".
+ */
+fun extractChapterNumber(raw: String?): Double? {
+    if (raw.isNullOrBlank()) return null
+    val match = chapterNumberRegex.find(raw) ?: fallbackNumberRegex.find(raw)
+    return match?.groupValues?.getOrNull(1)?.toDoubleOrNull()
+}
+
+/**
+ * Computes how many unread chapters are ahead of the user's last recorded reading position.
+ * Returns 0 if the user has no reading progress yet for this title or is already caught up.
+ */
+fun computeUnreadChaptersCount(item: ManhwaItem, progress: ReadingProgress?): Int {
+    if (progress == null) return 0
+    val readChapter = progress.chapterNumber.coerceAtLeast(0.0)
+    val latestFromLabel = extractChapterNumber(item.latestChapterLabel) ?: 0.0
+    val latestFromRecent = item.parsedRecentChapters()
+        .mapNotNull { extractChapterNumber(it.first) }
+        .maxOrNull() ?: 0.0
+    val latestAvailable = maxOf(
+        item.totalChapters.toDouble().coerceAtLeast(0.0),
+        latestFromLabel,
+        latestFromRecent
+    )
+    if (latestAvailable <= 0.0) return 0
+    val diff = kotlin.math.floor(latestAvailable) - kotlin.math.floor(readChapter)
+    return if (diff >= 1.0) diff.toInt().coerceAtMost(999) else 0
 }
 
 /**
@@ -658,5 +705,26 @@ data class SmartSearchOutcome(
     val groups: List<SmartSearchGroup>,
     val statuses: List<SourceStatusSummary>,
     val expandedVariants: List<String> = emptyList()
+)
+
+data class SourceDiagnosticProbeResult(
+    val sourceId: String,
+    val sourceName: String,
+    val inProgress: Boolean = false,
+    val catalogOk: Boolean = false,
+    val catalogCount: Int = 0,
+    val catalogNote: String = "",
+    val chaptersOk: Boolean = false,
+    val chapterCount: Int = 0,
+    val testedTitle: String = "",
+    val chaptersNote: String = "",
+    val pagesOk: Boolean = false,
+    val pageCount: Int = 0,
+    val filteredNoiseCount: Int = 0,
+    val accessStatus: ChapterAccessStatus = ChapterAccessStatus.EMPTY,
+    val testedChapterTitle: String = "",
+    val testedChapterUrl: String = "",
+    val pagesNote: String = "",
+    val technicalTrace: String = ""
 )
 

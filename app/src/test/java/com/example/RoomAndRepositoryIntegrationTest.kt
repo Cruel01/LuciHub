@@ -166,9 +166,13 @@ class RoomAndRepositoryIntegrationTest {
         )
         v3Helper.writableDatabase.close()
 
-        // Re-open with real production migration objects MIGRATION_3_4 + MIGRATION_4_5
+        // Re-open with real production migration objects MIGRATION_3_4 + MIGRATION_4_5 + MIGRATION_5_6
         val migratedDb = Room.databaseBuilder(context, HalamanDatabase::class.java, dbName)
-            .addMigrations(HalamanDatabase.MIGRATION_3_4, HalamanDatabase.MIGRATION_4_5)
+            .addMigrations(
+                HalamanDatabase.MIGRATION_3_4,
+                HalamanDatabase.MIGRATION_4_5,
+                HalamanDatabase.MIGRATION_5_6
+            )
             .allowMainThreadQueries()
             .build()
 

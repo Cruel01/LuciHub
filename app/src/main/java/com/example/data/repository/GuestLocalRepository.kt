@@ -334,7 +334,7 @@ class GuestLocalRepository(
         targetGenre: String = "",
         maxItemsPerSource: Int = DEFAULT_WAVE_CAPACITY,
         pageBySourceId: Map<String, Int> = emptyMap(),
-        validateReadableChapters: Boolean = true
+        validateReadableChapters: Boolean = false
     ): Pair<BulkGetSummary, List<DuplicateGroup>> {
         val normalizedAll = curatedBuiltInSources(sources.map(::normalizeLegacySourceInMemory))
         val targetSources = when {
@@ -947,5 +947,65 @@ class GuestLocalRepository(
                 unlockedBadgesCsv = updated.joinToString("|||")
             )
         )
+    }
+
+    suspend fun importBackupEntries(
+        library: List<ManhwaItem>,
+        bookmarks: List<BookmarkEntry>
+    ): Pair<Int, Int> {
+        var importedLib = 0
+        for (item in library) {
+            val safeId = sanitizeId(item.id)
+            if (safeId.isBlank() || item.title.isBlank()) continue
+            guestDao.upsertManhwa(
+                GuestManhwaEntity(
+                    id = safeId,
+                    title = item.title.take(200),
+                    normalizedKey = item.normalizedKey.ifBlank { normalizeTitleKey(item.title) }.take(200),
+                    synopsis = item.synopsis.take(4000),
+                    coverUrl = item.coverUrl.take(600),
+                    author = item.author.take(120),
+                    status = item.statusEnum().name,
+                    rating = item.rating.coerceIn(0.0, 10.0),
+                    totalChapters = item.totalChapters.coerceIn(0L, 50000L),
+                    rawTagsCsv = GuestManhwaEntity.encodeList(item.rawTags.take(40)),
+                    normalizedGenresCsv = GuestManhwaEntity.encodeList(item.normalizedGenres.take(20)),
+                    sourceNamesCsv = GuestManhwaEntity.encodeList(item.sourceNames.take(10)),
+                    sourceUrlsCsv = GuestManhwaEntity.encodeList(item.sourceUrls.take(10)),
+                    primarySourceId = item.primarySourceId.take(100),
+                    externalId = item.externalId.take(200),
+                    favorite = item.favorite,
+                    manualEntry = item.manualEntry,
+                    updatedAt = System.currentTimeMillis(),
+                    lastUpdatedMillis = item.effectiveUpdatedMillis().takeIf { it > 0L } ?: System.currentTimeMillis(),
+                    latestChapterLabel = item.latestChapterLabel.take(100),
+                    recentChaptersSummary = item.recentChaptersSummary.take(500),
+                    altTitlesCsv = GuestManhwaEntity.encodeList(item.altTitles.take(20)),
+                    readingStatus = item.readingShelfStatus().name
+                )
+            )
+            importedLib++
+        }
+        var importedBm = 0
+        for (bm in bookmarks) {
+            val safeId = sanitizeId(bm.id)
+            val safeManhwaId = sanitizeId(bm.manhwaId)
+            if (safeId.isBlank() || safeManhwaId.isBlank()) continue
+            guestDao.upsertBookmark(
+                GuestBookmarkEntity(
+                    id = safeId,
+                    manhwaId = safeManhwaId,
+                    manhwaTitle = bm.manhwaTitle.take(200),
+                    coverUrl = bm.coverUrl.take(600),
+                    bookmarkType = bm.typeEnum().name,
+                    chapterId = bm.chapterId.take(200),
+                    chapterNumber = bm.chapterNumber.coerceAtLeast(0.0),
+                    pageNumber = bm.pageNumber.coerceAtLeast(0L),
+                    note = bm.note.take(500)
+                )
+            )
+            importedBm++
+        }
+        return importedLib to importedBm
     }
 }

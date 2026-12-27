@@ -69,6 +69,7 @@ import com.example.core.formatRelativeTime
 import com.example.core.timeBasedGreeting
 import com.example.data.model.ManhwaItem
 import com.example.data.model.ReadingProgress
+import com.example.ui.components.ContinueReadingDeck
 import com.example.ui.components.FloatingTopBarSurface
 import com.example.ui.components.GlobeLanguageButton
 import com.example.ui.components.LucielleBrandAvatar
@@ -76,7 +77,9 @@ import com.example.ui.components.ManhwaCoverImage
 import com.example.ui.components.QuickPlusButton
 import com.example.ui.components.SourceBadgePill
 import com.example.ui.components.ThemeQuickToggleIcon
+import com.example.ui.components.TrendingHeroBanner
 import com.example.ui.components.formatDurationIndonesian
+import com.example.ui.components.staggeredEntrance
 import com.example.viewmodel.HalamanUiState
 
 private data class GenreTile(
@@ -112,6 +115,7 @@ fun HomeScreen(
 ) {
     val strings = LocalAppStrings.current
     val libraryById = remember(state.library) { state.library.associateBy { it.id } }
+    val progressByManhwaId = remember(state.progressList) { state.progressList.associateBy { it.manhwaId } }
 
     // Storefront curation lists
     val trendingList = remember(state.library) {
@@ -137,80 +141,16 @@ fun HomeScreen(
             contentPadding = PaddingValues(top = statusTop + 84.dp, bottom = navBottom + 104.dp),
             verticalArrangement = Arrangement.spacedBy(20.dp)
         ) {
-            // --- Warm Featured Storefront Banner ---
+            // --- Auto-Sliding Trending Manhwa Hero Banner (Luacomic style) ---
             item {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 18.dp)
-                        .height(158.dp)
-                        .clip(RoundedCornerShape(26.dp))
-                        .clickable { onOpenExplorer() }
-                ) {
-                    Image(
-                        painter = painterResource(id = R.drawable.img_lucihub_reading_banner_1798085016018),
-                        contentDescription = "Banner membaca LuciHub",
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(
-                                Brush.horizontalGradient(
-                                    listOf(
-                                        Color(0xD9192628),
-                                        Color(0x55192628),
-                                        Color.Transparent
-                                    )
-                                )
-                            )
-                    )
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(20.dp),
-                        verticalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(
-                                text = timeBasedGreeting(strings.langCode),
-                                style = MaterialTheme.typography.labelLarge,
-                                color = Color(0xFFF6D9BF)
-                            )
-                            Text(
-                                text = strings.bannerHeadline,
-                                style = MaterialTheme.typography.titleLarge,
-                                color = Color.White
-                            )
-                        }
-                        Button(
-                            onClick = onOpenExplorer,
-                            shape = RoundedCornerShape(50.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
-                            contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp),
-                            modifier = Modifier
-                                .height(44.dp)
-                                .testTag("home_explore_chip")
-                        ) {
-                            Icon(
-                                Icons.Rounded.Explore,
-                                contentDescription = null,
-                                tint = Color.White,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = strings.bannerCtaSync,
-                                style = MaterialTheme.typography.labelLarge,
-                                color = Color.White
-                            )
-                        }
-                    }
-                }
+                TrendingHeroBanner(
+                    trendingItems = trendingList,
+                    onOpenDetail = onOpenDetail,
+                    onOpenExplorer = onOpenExplorer
+                )
             }
 
-            // --- Continue Reading ---
+            // --- Continue Reading (adaptive full card vs stacked deck) ---
             if (state.progressList.isNotEmpty()) {
                 item {
                     SectionHeading(
@@ -219,22 +159,16 @@ fun HomeScreen(
                     )
                 }
                 item {
-                    LazyRow(
-                        contentPadding = PaddingValues(horizontal = 18.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        items(state.progressList.take(8), key = { it.manhwaId }) { prog ->
+                    ContinueReadingDeck(
+                        progressList = state.progressList,
+                        sourceNameFor = { id -> libraryById[id]?.sourceNames?.firstOrNull().orEmpty() },
+                        langCode = strings.langCode,
+                        onResume = { prog ->
                             val item = libraryById[prog.manhwaId]
-                            ContinueReadingCard(
-                                progress = prog,
-                                sourceName = item?.sourceNames?.firstOrNull().orEmpty(),
-                                onClick = {
-                                    if (item != null) onResumeReading(item)
-                                    else onOpenDetail(prog.manhwaId)
-                                }
-                            )
+                            if (item != null) onResumeReading(item)
+                            else onOpenDetail(prog.manhwaId)
                         }
-                    }
+                    )
                 }
             }
 
@@ -332,6 +266,8 @@ fun HomeScreen(
                             CompactManhwaCard(
                                 item = item,
                                 rankBadge = null,
+                                unreadCount = com.example.data.model.computeUnreadChaptersCount(item, progressByManhwaId[item.id]),
+                                isEn = strings.langCode == "en",
                                 onOpen = { onOpenDetail(item.id) },
                                 onQuickBookmark = { onToggleFavorite(item) }
                             )
@@ -358,8 +294,11 @@ fun HomeScreen(
                             CompactManhwaCard(
                                 item = item,
                                 rankBadge = "#${idx + 1}",
+                                unreadCount = com.example.data.model.computeUnreadChaptersCount(item, progressByManhwaId[item.id]),
+                                isEn = strings.langCode == "en",
                                 onOpen = { onOpenDetail(item.id) },
-                                onQuickBookmark = { onToggleFavorite(item) }
+                                onQuickBookmark = { onToggleFavorite(item) },
+                                modifier = Modifier.staggeredEntrance(index = idx, key = "trend_${item.id}")
                             )
                         }
                     }
@@ -448,12 +387,15 @@ fun HomeScreen(
                     }
                 }
             } else {
-                items(latestUpdatesList, key = { "upd_${it.id}" }) { item ->
+                itemsIndexed(latestUpdatesList, key = { _, it -> "upd_${it.id}" }) { idx, item ->
                     LatestUpdateStoreCard(
                         item = item,
                         langCode = strings.langCode,
+                        unreadCount = com.example.data.model.computeUnreadChaptersCount(item, progressByManhwaId[item.id]),
                         onOpen = { onOpenDetail(item.id) },
-                        modifier = Modifier.padding(horizontal = 18.dp)
+                        modifier = Modifier
+                            .padding(horizontal = 18.dp)
+                            .staggeredEntrance(index = idx, key = "upd_${item.id}")
                     )
                 }
             }
@@ -591,6 +533,7 @@ fun HomeScreen(
 private fun LatestUpdateStoreCard(
     item: ManhwaItem,
     langCode: String,
+    unreadCount: Int = 0,
     onOpen: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -624,6 +567,16 @@ private fun LatestUpdateStoreCard(
                         .align(Alignment.TopEnd)
                         .padding(6.dp)
                 )
+                if (unreadCount > 0) {
+                    com.example.ui.components.UnreadChaptersBadge(
+                        count = unreadCount,
+                        isEn = langCode == "en",
+                        testTag = "home_update_unread_badge_${item.id}",
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .padding(5.dp)
+                    )
+                }
             }
             Column(
                 modifier = Modifier.weight(1f),
@@ -728,117 +681,18 @@ private fun SectionHeading(
 }
 
 @Composable
-private fun ContinueReadingCard(
-    progress: ReadingProgress,
-    sourceName: String,
-    onClick: () -> Unit
-) {
-    Surface(
-        shape = RoundedCornerShape(22.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant,
-        modifier = Modifier
-            .width(236.dp)
-            .clip(RoundedCornerShape(22.dp))
-            .clickable { onClick() }
-            .testTag("continue_card_${progress.manhwaId}")
-    ) {
-        Column {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(120.dp)
-            ) {
-                ManhwaCoverImage(
-                    coverUrl = progress.coverUrl,
-                    contentDescription = progress.manhwaTitle,
-                    modifier = Modifier.fillMaxSize(),
-                    cornerRadius = 0
-                )
-                if (sourceName.isNotBlank()) {
-                    SourceBadgePill(
-                        sourceName = sourceName,
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(8.dp)
-                    )
-                }
-                Surface(
-                    shape = RoundedCornerShape(50.dp),
-                    color = Color(0xD92B2324),
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(10.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(
-                            Icons.AutoMirrored.Rounded.MenuBook,
-                            contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(12.dp)
-                        )
-                        Text(
-                            text = "Hal ${progress.lastPageIndex + 1}/${progress.totalPages.coerceAtLeast(1)}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color.White
-                        )
-                    }
-                }
-            }
-            Column(
-                modifier = Modifier.padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Text(
-                    text = progress.manhwaTitle,
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = progress.chapterTitle.ifBlank { "Bab ${progress.chapterNumber.toInt()}" },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1
-                    )
-                    Text(
-                        text = formatDurationIndonesian(progress.readingSeconds),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
-                LinearProgressIndicator(
-                    progress = { (progress.percentComplete / 100.0).toFloat().coerceIn(0f, 1f) },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(5.dp)
-                        .clip(RoundedCornerShape(4.dp)),
-                    color = MaterialTheme.colorScheme.primary,
-                    trackColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
-                )
-            }
-        }
-    }
-}
-
-@Composable
 private fun CompactManhwaCard(
     item: ManhwaItem,
     rankBadge: String?,
+    unreadCount: Int = 0,
+    isEn: Boolean = false,
     onOpen: () -> Unit,
-    onQuickBookmark: () -> Unit
+    onQuickBookmark: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val srcName = item.sourceNames.firstOrNull().orEmpty()
     Column(
-        modifier = Modifier
+        modifier = modifier
             .width(138.dp)
             .clip(RoundedCornerShape(18.dp))
             .clickable { onOpen() }
@@ -878,6 +732,16 @@ private fun CompactManhwaCard(
                         modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
                     )
                 }
+            }
+            if (unreadCount > 0) {
+                com.example.ui.components.UnreadChaptersBadge(
+                    count = unreadCount,
+                    isEn = isEn,
+                    testTag = "home_compact_unread_badge_${item.id}",
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(6.dp)
+                )
             }
             QuickPlusButton(
                 isActive = item.favorite,

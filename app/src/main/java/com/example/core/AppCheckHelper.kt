@@ -5,6 +5,7 @@ import android.content.Intent
 import android.util.Log
 import com.example.BuildConfig
 import com.google.firebase.FirebaseApp
+import com.google.firebase.FirebaseOptions
 import com.google.firebase.appcheck.FirebaseAppCheck
 import com.google.firebase.appcheck.debug.DebugAppCheckProviderFactory
 import com.google.firebase.appcheck.recaptcha.RecaptchaAppCheckProviderFactory
@@ -24,22 +25,52 @@ enum class FirebaseInitStatus {
 
 data class FirebaseState(
     val status: FirebaseInitStatus,
-    val detail: String = ""
+    val detail: String = "",
+    val missingKeys: List<String> = emptyList()
 ) {
     val isReady: Boolean get() = status == FirebaseInitStatus.READY
 }
 
-internal fun hasGoogleServicesResources(context: Context): Boolean {
+internal data class FirebaseResourceSnapshot(
+    val appId: String = "",
+    val apiKey: String = "",
+    val projectId: String = "",
+    val gcmSenderId: String = "",
+    val storageBucket: String = "",
+    val webClientId: String = ""
+) {
+    fun missingRequiredKeys(): List<String> = buildList {
+        if (appId.isBlank()) add("google_app_id")
+        if (apiKey.isBlank()) add("google_api_key")
+        if (projectId.isBlank()) add("project_id")
+    }
+
+    val hasRequiredKeys: Boolean get() = missingRequiredKeys().isEmpty()
+
+    fun hasValidWebClientId(): Boolean =
+        webClientId.isNotBlank() && webClientId != "placeholder-configure-in-firebase"
+}
+
+internal fun readFirebaseResourceSnapshot(context: Context): FirebaseResourceSnapshot {
     val res = context.resources
     val pkg = context.packageName
-    fun nonBlankString(name: String): Boolean {
+    fun readString(name: String): String {
         val id = res.getIdentifier(name, "string", pkg)
-        return id != 0 && runCatching { res.getString(id).isNotBlank() }.getOrDefault(false)
+        if (id == 0) return ""
+        return runCatching { res.getString(id).trim() }.getOrDefault("")
     }
-    return nonBlankString("google_app_id") &&
-        nonBlankString("google_api_key") &&
-        nonBlankString("project_id")
+    return FirebaseResourceSnapshot(
+        appId = readString("google_app_id"),
+        apiKey = readString("google_api_key"),
+        projectId = readString("project_id"),
+        gcmSenderId = readString("gcm_defaultSenderId"),
+        storageBucket = readString("google_storage_bucket"),
+        webClientId = readString("default_web_client_id")
+    )
 }
+
+internal fun hasGoogleServicesResources(context: Context): Boolean =
+    readFirebaseResourceSnapshot(context).hasRequiredKeys
 
 /**
  * Pure evaluator to keep Firebase availability logic easy to unit-test without mocking static APIs.
@@ -47,22 +78,30 @@ internal fun hasGoogleServicesResources(context: Context): Boolean {
 internal fun evaluateFirebaseState(
     configFlag: Boolean,
     hasResources: Boolean,
+    missingKeys: List<String> = emptyList(),
     ensureDefaultApp: () -> Result<Unit>
 ): FirebaseState {
     if (!configFlag && !hasResources) {
+        val missingDetail = if (missingKeys.isNotEmpty()) {
+            "Resource hilang: ${missingKeys.joinToString(", ")}. Cek secret GOOGLE_SERVICES_JSON saat build APK."
+        } else {
+            "Konfigurasi google-services.json tidak ditemukan di build ini."
+        }
         return FirebaseState(
             status = FirebaseInitStatus.MISSING_CONFIG,
-            detail = "Konfigurasi google-services.json tidak ditemukan di build ini."
+            detail = missingDetail,
+            missingKeys = missingKeys
         )
     }
     val initResult = ensureDefaultApp()
     return if (initResult.isSuccess) {
         FirebaseState(status = FirebaseInitStatus.READY)
     } else {
-        val reason = initResult.exceptionOrNull()?.message?.take(120).orEmpty()
+        val reason = initResult.exceptionOrNull()?.message?.take(160).orEmpty()
         FirebaseState(
             status = FirebaseInitStatus.INIT_FAILED,
-            detail = if (reason.isNotBlank()) reason else "FirebaseApp gagal diinisialisasi."
+            detail = if (reason.isNotBlank()) reason else "FirebaseApp gagal diinisialisasi.",
+            missingKeys = missingKeys
         )
     }
 }
@@ -71,26 +110,45 @@ internal fun evaluateFirebaseState(
  * Verifies that the DEFAULT FirebaseApp instance is initialized and usable.
  * Never relies solely on FirebaseApp.getApps(context).isNotEmpty(), because a non-default
  * app can leave FirebaseApp.getInstance() throwing IllegalStateException.
+ * Falls back to explicit FirebaseOptions.Builder from generated string resources if
+ * default resource discovery returns null on certain OEM ROMs or release builds.
  */
 fun resolveFirebaseState(context: Context): FirebaseState {
     val appContext = context.applicationContext ?: context
+    val snapshot = readFirebaseResourceSnapshot(appContext)
+    val missingKeys = snapshot.missingRequiredKeys()
     return evaluateFirebaseState(
         configFlag = BuildConfig.FIREBASE_CONFIGURED,
-        hasResources = hasGoogleServicesResources(appContext),
+        hasResources = snapshot.hasRequiredKeys,
+        missingKeys = missingKeys,
         ensureDefaultApp = {
             runCatching {
                 val defaultReady = runCatching { FirebaseApp.getInstance() }.isSuccess
                 if (!defaultReady) {
-                    val initialized = FirebaseApp.initializeApp(appContext)
-                        ?: throw IllegalStateException("FirebaseApp.initializeApp mengembalikan null (cek resource google-services.json).")
-                    // Explicitly confirm the default instance exists before reporting READY.
-                    FirebaseApp.getInstance().let {
-                        if (it.name != initialized.name && initialized.name == FirebaseApp.DEFAULT_APP_NAME) {
-                            throw IllegalStateException("Instance default FirebaseApp tidak cocok.")
+                    val initialized = FirebaseApp.initializeApp(appContext) ?: run {
+                        if (!snapshot.hasRequiredKeys) {
+                            throw IllegalStateException(
+                                "FirebaseApp.initializeApp null (resource hilang: ${missingKeys.joinToString(", ")})."
+                            )
                         }
+                        val optionsBuilder = FirebaseOptions.Builder()
+                            .setApplicationId(snapshot.appId)
+                            .setApiKey(snapshot.apiKey)
+                            .setProjectId(snapshot.projectId)
+                        if (snapshot.gcmSenderId.isNotBlank()) {
+                            optionsBuilder.setGcmSenderId(snapshot.gcmSenderId)
+                        }
+                        if (snapshot.storageBucket.isNotBlank()) {
+                            optionsBuilder.setStorageBucket(snapshot.storageBucket)
+                        }
+                        FirebaseApp.initializeApp(appContext, optionsBuilder.build())
+                    }
+                    // Explicitly confirm the default instance exists before reporting READY.
+                    val activeDefault = FirebaseApp.getInstance()
+                    if (activeDefault.name != initialized.name && initialized.name == FirebaseApp.DEFAULT_APP_NAME) {
+                        throw IllegalStateException("Instance default FirebaseApp tidak cocok.")
                     }
                 }
-                Unit
             }
         }
     )
