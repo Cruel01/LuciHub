@@ -95,7 +95,10 @@ class HalamanRepository(
         offlineDb = HalamanDatabase.getInstance(context.applicationContext),
         isGuest = isGuest,
         fetcher = MultiSourceFetcher(
-            webViewSnapshotProvider = AndroidHeadlessWebViewProvider(context.applicationContext)
+            webViewSnapshotProvider = AndroidHeadlessWebViewProvider(
+                context = context.applicationContext,
+                isLowPerformanceEnabled = { lowPerformanceModeEnabled }
+            )
         ),
         dbProvider = {
             FirebaseFirestore.getInstance(
@@ -103,6 +106,11 @@ class HalamanRepository(
             )
         }
     )
+
+    companion object {
+        @Volatile
+        var lowPerformanceModeEnabled: Boolean = false
+    }
 
     private val db: FirebaseFirestore by lazy {
         firestoreInstance ?: dbProvider?.invoke()
@@ -608,6 +616,42 @@ class HalamanRepository(
             handleFirestoreError(e, OperationType.UPDATE, ref.path)
             Result.failure(e)
         }
+    }
+
+    suspend fun updateManhwaDetailMetadata(
+        manhwaId: String,
+        synopsis: String? = null,
+        totalChapters: Long? = null
+    ): Result<Unit> {
+        if (isGuest) return guestLocal.updateManhwaDetailMetadata(manhwaId, synopsis, totalChapters)
+        val uid = try { requireUserId() } catch (e: Exception) { return Result.failure(e) }
+        val ref = db.collection("users").document(uid).collection("library").document(manhwaId)
+        val updates = mutableMapOf<String, Any>("updatedAt" to FieldValue.serverTimestamp())
+        val cleanSyn = synopsis?.trim().takeIf { !it.isNullOrBlank() }
+        if (cleanSyn != null) updates["synopsis"] = cleanSyn.take(1600)
+        if (totalChapters != null && totalChapters > 0L) updates["totalChapters"] = totalChapters
+        if (updates.size <= 1) return Result.success(Unit)
+        return try {
+            ref.update(updates).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, ref.path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun fetchSynopsisForManhwa(manhwa: ManhwaItem, sources: List<ManhwaSource>): String {
+        val candidateUrl = manhwa.sourceUrls.firstOrNull { it.startsWith("http", ignoreCase = true) }
+            ?: if (manhwa.externalId.isNotBlank() && manhwa.primarySourceId.contains("mangadex", true)) {
+                "https://mangadex.org/title/${manhwa.externalId}"
+            } else ""
+        if (candidateUrl.isBlank()) return ""
+        val result = runCatching {
+            fetcher.fetchSeriesDraftByUrl(candidateUrl, sources).getOrNull()
+        }.getOrNull()
+        return cleanSynopsisText(result?.synopsis.orEmpty())
     }
 
     suspend fun ensureDefaultSourcesPresent(existing: List<ManhwaSource>) {
@@ -1404,10 +1448,16 @@ class HalamanRepository(
         if (liveChapters.isNotEmpty()) {
             val nowMs = System.currentTimeMillis()
             val (lockedChapters, freeChapters) = liveChapters.partition { it.isLocked }
-            val unlockedMap = freeChapters.associateBy { it.number }.toMutableMap()
+            val visibleMap = linkedMapOf<Double, ChapterSummary>()
+            freeChapters.forEach { visibleMap[it.number] = it }
+            lockedChapters.forEach { locked ->
+                if (!visibleMap.containsKey(locked.number)) {
+                    visibleMap[locked.number] = locked
+                }
+            }
 
-            // Persist paid/early-access chapters ONLY in the lightweight pending_unlock_chapters table
-            // (never displayed in the visible chapter list until verified free!)
+            // Track paid/early-access chapters in pending_unlock_chapters so we re-verify and flip
+            // them from "Berbayar" -> "Gratis" once the site unlocks them (still kept visible!).
             val pendingToSave = lockedChapters.map { ch ->
                 val chNumStr = if (ch.number % 1.0 == 0.0) ch.number.toInt().toString() else ch.number.toString()
                 PendingUnlockChapterEntity(
@@ -1424,10 +1474,10 @@ class HalamanRepository(
                 runCatching { offlineDao.upsertPendingUnlockChapters(pendingToSave) }
             }
 
-            // Re-verify any previously hidden chapters that are now free on the source or due for unlock
+            // Re-verify any previously paid chapters that are now free on the source or due for unlock
             val storedPending = runCatching { offlineDao.getPendingUnlockChapters(manhwa.id) }.getOrDefault(emptyList())
             for (pending in storedPending) {
-                val alreadyListedFree = unlockedMap.containsKey(pending.chapterNumber)
+                val alreadyListedFree = freeChapters.any { kotlin.math.abs(it.number - pending.chapterNumber) < 0.001 }
                 if (alreadyListedFree) {
                     runCatching { offlineDao.deletePendingUnlockChapter(pending.chapterKey) }
                     continue
@@ -1447,7 +1497,14 @@ class HalamanRepository(
                             } else {
                                 pending.chapterNumber.toString()
                             }
-                            unlockedMap[pending.chapterNumber] = ChapterSummary(
+                            val existing = visibleMap[pending.chapterNumber]
+                            visibleMap[pending.chapterNumber] = existing?.copy(
+                                pageCount = verifyRes.pages.size,
+                                isLocked = false,
+                                coinPrice = 0,
+                                unlockAtMillis = 0L,
+                                lockReason = ""
+                            ) ?: ChapterSummary(
                                 id = "unlocked_${manhwa.id}_$chNumStr".replace(".", "_"),
                                 manhwaId = manhwa.id,
                                 number = pending.chapterNumber,
@@ -1461,7 +1518,7 @@ class HalamanRepository(
                                 isLocked = false
                             )
                         } else {
-                            // Update lastCheckedAtMillis so it stays hidden until truly free
+                            // Keep labeled Berbayar and update lastCheckedAtMillis
                             runCatching {
                                 offlineDao.upsertPendingUnlockChapters(
                                     listOf(pending.copy(lastCheckedAtMillis = nowMs))
@@ -1472,7 +1529,7 @@ class HalamanRepository(
                 }
             }
 
-            return unlockedMap.values
+            return visibleMap.values
                 .sortedByDescending { it.number }
                 .map { it.copy(offlineSaved = it.id in offlineKeys) }
         }

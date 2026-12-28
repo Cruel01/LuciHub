@@ -33,6 +33,7 @@ import java.util.concurrent.atomic.AtomicInteger
 class MultiSourceFetcherIntegrationTest {
 
     private fun buildMockFetcher(
+        webViewSnapshotProvider: com.example.core.WebViewSnapshotProvider? = null,
         handler: (url: String) -> MockHttpReply
     ): MultiSourceFetcher {
         val interceptor = Interceptor { chain ->
@@ -49,7 +50,10 @@ class MultiSourceFetcherIntegrationTest {
                     .build()
             }
         }
-        return MultiSourceFetcher(OkHttpClient.Builder().addInterceptor(interceptor).build())
+        return MultiSourceFetcher(
+            client = OkHttpClient.Builder().addInterceptor(interceptor).build(),
+            webViewSnapshotProvider = webViewSnapshotProvider
+        )
     }
 
     private sealed class MockHttpReply {
@@ -649,7 +653,7 @@ class MultiSourceFetcherIntegrationTest {
     }
 
     @Test
-    fun `Asurascan rejects chapter rows and missing covers while accepting valid series on asurascans_com`() = runTest {
+    fun `Asurascan rejects chapter rows while accepting valid series including missing covers on asurascans_com`() = runTest {
         val html = """
             <html><body>
               <a href="/series/solo-leveling-123/chapter/101">Chapter 101 16 hours ago</a>
@@ -677,13 +681,13 @@ class MultiSourceFetcherIntegrationTest {
         val res = fetcher.fetchFromSource(src, maxItemsPerSource = 20)
         assertTrue("Expected Asurascan to hit primary asurascans.com", requestedUrls.any { it.startsWith("https://asurascans.com/series") })
         assertTrue("Expected success: ${res.statusMessage}", res.success)
-        assertEquals(1, res.items.size)
-        assertEquals("Omniscient Reader", res.items.first().title)
-        assertEquals("https://gg.asuracomic.net/storage/media/2/conversions/orv.webp", res.items.first().coverUrl)
+        assertEquals(2, res.items.size)
+        assertTrue(res.items.any { it.title == "Omniscient Reader" && it.coverUrl == "https://gg.asuracomic.net/storage/media/2/conversions/orv.webp" })
+        assertTrue(res.items.any { it.title == "No Cover Series" })
     }
 
     @Test
-    fun `quality gate counts rejected chapter titles and missing covers in SourceFetchResult`() = runTest {
+    fun `quality gate counts rejected chapter titles while keeping valid series without cover in SourceFetchResult`() = runTest {
         val json = """
             {
               "data": [
@@ -704,18 +708,28 @@ class MultiSourceFetcherIntegrationTest {
         )
         val res = fetcher.fetchFromSource(src, maxItemsPerSource = 20)
         assertTrue(res.success)
-        assertEquals(1, res.items.size)
-        assertEquals("Valid Fantasy Manhwa", res.items.first().title)
-        assertEquals(3, res.rejectedJunkCount)
-        assertTrue(res.statusMessage.contains("3 item sampah", ignoreCase = true))
+        assertEquals(2, res.items.size)
+        assertTrue(res.items.any { it.title == "Valid Fantasy Manhwa" })
+        assertTrue(res.items.any { it.title == "Missing Cover Title" })
+        assertEquals(2, res.rejectedJunkCount)
+        assertTrue(res.statusMessage.contains("2 item sampah", ignoreCase = true))
     }
 
     @Test
-    fun `IkenCMS does not fall back to generic HTML when API fails with 404`() = runTest {
+    fun `IkenCMS follows API then HTML search fallback order when API returns 404`() = runTest {
         val requestedUrls = mutableListOf<String>()
+        val htmlSearchReply = """
+            <html><body>
+              <a href="/series/vortex-blade">Vortex Blade Chronicle</a>
+            </body></html>
+        """.trimIndent()
         val fetcher = buildMockFetcher { url ->
             synchronized(requestedUrls) { requestedUrls.add(url) }
-            MockHttpReply.Ok("404", code = 404, contentType = "text/html")
+            if (url.contains("/series?search=vortex")) {
+                MockHttpReply.Ok(htmlSearchReply, code = 200, contentType = "text/html")
+            } else {
+                MockHttpReply.Ok("404", code = 404, contentType = "text/html")
+            }
         }
         val src = ManhwaSource(
             id = "src_vortexscan",
@@ -724,11 +738,17 @@ class MultiSourceFetcherIntegrationTest {
             adapterType = AdapterType.IKEN_CMS.name,
             enabled = true
         )
-        val res = fetcher.fetchFromSource(src, maxItemsPerSource = 20)
-        assertFalse(res.success)
-        assertEquals(404, res.httpCode)
-        assertTrue("Vortexscan must check api.vortexscans.org/api/posts first", requestedUrls.first().startsWith("https://api.vortexscans.org/api/posts"))
-        assertTrue("IkenCMS must not probe generic HTML /series or /comics", requestedUrls.none { it.endsWith("/series") || it.endsWith("/comics") })
+        val res = fetcher.fetchFromSource(src, query = "vortex", lightweightSearch = true, maxItemsPerSource = 20)
+        assertTrue("Expected HTML search fallback success: ${res.statusMessage}", res.success)
+        assertEquals("Vortex Blade Chronicle", res.items.first().title)
+        assertTrue(
+            "Vortexscan must check same-origin vortexscans.org/api/posts first",
+            requestedUrls.first().startsWith("https://vortexscans.org/api/posts")
+        )
+        assertTrue(
+            "Expected HTML search URL tried after API 404",
+            requestedUrls.any { it.contains("vortexscans.org/series?search=vortex") }
+        )
     }
 
     @Test
@@ -823,5 +843,66 @@ class MultiSourceFetcherIntegrationTest {
         )
         assertEquals(2, chapters.size)
         assertEquals(2.0, chapters.first().number, 0.01)
+    }
+
+    @Test
+    fun `Valirscan uses HTML search match without invoking Headless WebView`() = runTest {
+        val webViewCalls = AtomicInteger(0)
+        val htmlWithTitle = """
+            <html><body>
+              <a href="/series/shadow-monarch">Shadow Monarch Return</a>
+            </body></html>
+        """.trimIndent()
+        val fetcher = buildMockFetcher(
+            webViewSnapshotProvider = { _, _ ->
+                webViewCalls.incrementAndGet()
+                null
+            }
+        ) { url ->
+            if (url.contains("valirscans.org/series?search=shadow")) {
+                MockHttpReply.Ok(htmlWithTitle, code = 200, contentType = "text/html")
+            } else {
+                MockHttpReply.Ok("404", code = 404, contentType = "text/html")
+            }
+        }
+        val src = ManhwaSource(
+            id = "src_valirscan",
+            name = "Valirscan",
+            baseUrl = "https://valirscans.org",
+            adapterType = AdapterType.HEAN_CMS.name,
+            enabled = true
+        )
+        val res = fetcher.fetchFromSource(src, query = "shadow", lightweightSearch = true)
+        assertTrue(res.success)
+        assertEquals("Shadow Monarch Return", res.items.first().title)
+        assertEquals("WebView should not run when HTML search succeeds", 0, webViewCalls.get())
+    }
+
+    @Test
+    fun `Valirscan falls back to Headless WebView when API and HTML fail and accepts match without cover`() = runTest {
+        val webViewUrls = mutableListOf<String>()
+        val fetcher = buildMockFetcher(
+            webViewSnapshotProvider = { url, _ ->
+                synchronized(webViewUrls) { webViewUrls.add(url) }
+                com.example.core.WebViewPageSnapshot(
+                    finalUrl = url,
+                    renderedHtml = """<html><body><a href="/series/hidden-valir-gem">Hidden Valir Gem</a></body></html>"""
+                )
+            }
+        ) { _ ->
+            MockHttpReply.Ok("404", code = 404, contentType = "text/html")
+        }
+        val src = ManhwaSource(
+            id = "src_valirscan",
+            name = "Valirscan",
+            baseUrl = "https://valirscans.org",
+            adapterType = AdapterType.HEAN_CMS.name,
+            enabled = true
+        )
+        val res = fetcher.fetchFromSource(src, query = "hidden valir", lightweightSearch = true)
+        assertTrue("Expected WebView fallback success: ${res.statusMessage}", res.success)
+        assertEquals(1, res.items.size)
+        assertEquals("Hidden Valir Gem", res.items.first().title)
+        assertTrue("WebView must inspect search URL first: $webViewUrls", webViewUrls.first().contains("search=hidden"))
     }
 }

@@ -59,6 +59,8 @@ object LocalBackupManager {
                 .put("autoScrollSpeedPxPerSec", prefs.autoScrollSpeedPxPerSec.coerceIn(60, 420))
                 .put("progressLinePosition", prefs.progressLinePosition.name)
                 .put("readingMode", prefs.readingMode.name)
+                .put("lowPerformanceMode", prefs.lowPerformanceMode)
+                .put("reducedMotionMode", prefs.reducedMotionMode)
             root.put("preferences", prefObj)
         }
 
@@ -162,7 +164,9 @@ object LocalBackupManager {
                     continuousReading = p.optBoolean("continuousReading", false),
                     autoScrollSpeedPxPerSec = p.optInt("autoScrollSpeedPxPerSec", 180).coerceIn(60, 420),
                     progressLinePosition = ProgressLinePosition.fromRaw(p.optString("progressLinePosition")),
-                    readingMode = ReaderReadingMode.fromRaw(p.optString("readingMode"))
+                    readingMode = ReaderReadingMode.fromRaw(p.optString("readingMode")),
+                    lowPerformanceMode = p.optBoolean("lowPerformanceMode", false),
+                    reducedMotionMode = p.optBoolean("reducedMotionMode", false)
                 )
             }
 

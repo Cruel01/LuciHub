@@ -11,7 +11,10 @@ import com.example.data.model.ChapterSummary
 import com.example.data.model.ManhwaSource
 import com.example.data.model.ManhwaStatus
 import com.example.data.model.TitleMatchHelper
+import com.example.data.model.cleanChapterSubtitleAndTimestamp
 import com.example.data.model.cleanSynopsisText
+import com.example.data.model.decodeHtmlEntities
+import com.example.data.model.isGenericSiteSlogan
 import com.example.data.model.normalizeTitleKey
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -103,7 +106,7 @@ class MultiSourceFetcher(
     private fun optCleanString(obj: JSONObject?, key: String): String {
         if (obj == null || !obj.has(key) || obj.isNull(key)) return ""
         val raw = obj.optString(key, "").trim()
-        return if (raw.equals("null", ignoreCase = true)) "" else raw
+        return if (raw.equals("null", ignoreCase = true)) "" else decodeHtmlEntities(raw).trim()
     }
 
     private fun formatExceptionDetail(e: Exception): String = when (e) {
@@ -303,19 +306,15 @@ class MultiSourceFetcher(
         if (title.equals("series", true) || title.equals("comics", true) ||
             title.equals("home", true) || title.equals("unknown", true) ||
             title.equals("untitled", true) || title.equals("manga", true) ||
-            title.equals("manhwa", true)
+            title.equals("manhwa", true) || title.equals("read more", true) ||
+            title.equals("view all", true) || title.equals("see all", true) ||
+            title.equals("login", true) || title.equals("register", true)
         ) return false
         if (junkChapterTitleRx.containsMatchIn(title)) return false
         if (relativeTimestampTitleRx.containsMatchIn(title)) return false
 
         val url = draft.sourceUrl.trim()
         if (url.isNotBlank() && chapterUrlRx.containsMatchIn(url)) return false
-
-        val cover = draft.coverUrl.trim()
-        if (!cover.startsWith("https://", ignoreCase = true) &&
-            !cover.startsWith("http://", ignoreCase = true)
-        ) return false
-        if (junkCoverHintRx.containsMatchIn(cover)) return false
 
         return true
     }
@@ -325,7 +324,10 @@ class MultiSourceFetcher(
         var rejected = 0
         for (item in items) {
             if (isValidSeriesDraft(item)) {
-                valid.add(item)
+                val sanitizedCover = item.coverUrl.trim().takeUnless {
+                    it.isNotBlank() && junkCoverHintRx.containsMatchIn(it)
+                }.orEmpty()
+                valid.add(if (sanitizedCover == item.coverUrl) item else item.copy(coverUrl = sanitizedCover))
             } else {
                 rejected++
             }
@@ -334,7 +336,7 @@ class MultiSourceFetcher(
     }
 
     private fun withRejectedSuffix(baseMessage: String, rejectedCount: Int): String =
-        if (rejectedCount > 0) "$baseMessage · $rejectedCount item sampah/tanpa cover ditolak." else baseMessage
+        if (rejectedCount > 0) "$baseMessage · $rejectedCount item sampah/chapter ditolak." else baseMessage
 
     private fun resolveMediaCoverUrl(rawThumb: String, baseUrl: String): String {
         val trimmed = rawThumb.trim()
@@ -505,7 +507,7 @@ class MultiSourceFetcher(
         sources.map { src ->
             async(Dispatchers.IO) {
                 semaphore.withPermit {
-                    withTimeoutOrNull(11_500L) {
+                    withTimeoutOrNull(24_000L) {
                         val mergedItems = linkedMapOf<String, FetchedManhwaDraft>()
                         var bestSuccess: SourceFetchResult? = null
                         var lastFailure: SourceFetchResult? = null
@@ -578,7 +580,7 @@ class MultiSourceFetcher(
                         statusMessage = "Timeout",
                         success = false,
                         endpointUrl = src.baseUrl,
-                        errorDetail = "Timeout > 11.5 detik"
+                        errorDetail = "Timeout > 24 detik"
                     )
                 }
             }
@@ -858,7 +860,7 @@ class MultiSourceFetcher(
      * 2) Common JSON REST API endpoints, WordPress REST API, and RSS feeds
      * IMPORTANT: Even when homepage HTML hits Cloudflare (403/503), we still probe API & RSS endpoints.
      */
-    private fun fetchGeneralWebsite(
+    private suspend fun fetchGeneralWebsite(
         source: ManhwaSource,
         query: String,
         targetGenre: String = "",
@@ -1109,6 +1111,36 @@ class MultiSourceFetcher(
                 }
             }
 
+            // 4. Headless WebView fallback when API & HTML yield nothing (e.g. JS-only/Cloudflare)
+            if (collected.isEmpty() && webViewSnapshotProvider != null) {
+                val webUrls = if (query.isNotBlank()) {
+                    listOf("$cleanBase/series?search=$enc", "$cleanBase/search?q=$enc", "$cleanBase/series")
+                } else {
+                    listOf("$cleanBase/series", cleanBase)
+                }.distinct()
+                val (captured, sawCfInWebView) = captureCatalogViaWebView(
+                    urlCandidates = webUrls,
+                    source = source,
+                    baseUrl = cleanBase,
+                    query = query,
+                    targetGenre = targetGenre,
+                    lightweightSearch = lightweightSearch,
+                    maxItemsPerSource = maxItemsPerSource
+                )
+                if (captured.isNotEmpty()) {
+                    captured.forEach { d ->
+                        if (collected.size < maxItemsPerSource) collected.putIfAbsent(d.normalizedKey, d)
+                    }
+                    return SourceFetchResult(
+                        source.id, source.name, collected.values.take(maxItemsPerSource),
+                        "Ditemukan ${collected.size} manhwa$genreLabel dari ${source.name}.",
+                        success = true, httpCode = 200, endpointUrl = cleanBase
+                    )
+                } else if (sawCfInWebView) {
+                    homeBlockedByCf = true
+                }
+            }
+
             val message = when {
                 homeBlockedByCf ->
                     "Diblokir proteksi Cloudflare / anti-bot (HTTP $homeCode)."
@@ -1168,8 +1200,8 @@ class MultiSourceFetcher(
             var cfUrl = ""
             val isValir = source.id.equals("src_valirscan", true) || host.contains("valirscans", true)
             val perPage = when {
-                isValir && lightweightSearch -> maxItemsPerSource.coerceIn(12, 24)
-                lightweightSearch -> maxItemsPerSource.coerceIn(10, 18)
+                isValir && lightweightSearch -> maxItemsPerSource.coerceIn(24, 40)
+                lightweightSearch -> maxItemsPerSource.coerceIn(15, 24)
                 else -> 30
             }
             val maxPages = when {
@@ -1299,13 +1331,16 @@ class MultiSourceFetcher(
                 if (gotAnyFromThisApi || collected.isNotEmpty()) break
                 if (cfCode > 0 || lastCode == 429) break
             }
-            // Fallback A: If HeanCMS JSON endpoints failed (e.g. Valirscan HTTP 404), parse web catalog HTML
+            // Fallback A: If HeanCMS JSON endpoints failed or ignored search (e.g. Valirscan HTTP 404), parse web search/catalog HTML
             if (collected.isEmpty() && cfCode == 0 && lastCode != 429) {
                 val htmlUrls = if (query.isNotBlank()) {
                     listOf(
                         "$cleanBase/series?search=$enc",
                         "$cleanBase/series?name=$enc",
+                        "$cleanBase/series?q=$enc",
+                        "$cleanBase/search?q=$enc",
                         "$cleanBase/?s=$enc",
+                        "$cleanBase/browse?search=$enc",
                         "$cleanBase/series",
                         cleanBase
                     )
@@ -1359,7 +1394,7 @@ class MultiSourceFetcher(
             // Fallback B: On-device Background WebView Interceptor (intercepts SPA JSON & rendered DOM)
             if (collected.isEmpty() && lastCode != 429 && webViewSnapshotProvider != null) {
                 val webCandidates = if (query.isNotBlank()) {
-                    listOf("$cleanBase/series?search=$enc", "$cleanBase/series", cleanBase)
+                    listOf("$cleanBase/series?search=$enc", "$cleanBase/search?q=$enc", "$cleanBase/series", cleanBase)
                 } else {
                     listOf("$cleanBase/series", cleanBase)
                 }.distinct()
@@ -1474,13 +1509,13 @@ class MultiSourceFetcher(
             var reachedEnd = false
             var totalRejectedJunk = 0
 
-            // Dedicated per-site IkenCMS JSON API order (zero generic HTML guessing).
+            // Dedicated per-site IkenCMS JSON API order (same-origin /api/posts first avoids api.* Cloudflare 403 on Vortexscan!).
             val isVortex = source.id.equals("src_vortexscan", true) || host.contains("vortexscans", true)
             val endpoints = if (isVortex) {
                 listOf(
-                    if (!host.startsWith("api.")) "https://api.$host/api/posts" else "$cleanBase/api/posts",
+                    "$cleanBase/api/posts",
                     "$cleanBase/api/query",
-                    "$cleanBase/api/posts"
+                    if (!host.startsWith("api.")) "https://api.$host/api/posts" else ""
                 )
             } else {
                 listOf(
@@ -1593,10 +1628,70 @@ class MultiSourceFetcher(
                 if (cfCode > 0 || lastCode == 429) break
             }
 
-            // Background WebView Interceptor when API fails and provider is attached (zero OkHttp /series HTML guessing)
+            // Fallback A: HTML search / catalog pages when IkenCMS API fails or returns no match
+            if (collected.isEmpty() && cfCode == 0 && lastCode != 429) {
+                val htmlUrls = if (query.isNotBlank()) {
+                    listOf(
+                        "$cleanBase/series?search=$enc",
+                        "$cleanBase/series?q=$enc",
+                        "$cleanBase/search?q=$enc",
+                        "$cleanBase/?s=$enc",
+                        "$cleanBase/series"
+                    )
+                } else {
+                    listOf(
+                        "$cleanBase/series?page=$safeStartPage",
+                        "$cleanBase/series",
+                        cleanBase
+                    )
+                }.distinct()
+                for (htmlUrl in htmlUrls) {
+                    if (collected.size >= maxItemsPerSource) break
+                    try {
+                        val resp = executeGet(htmlUrl, preferJson = false, referer = cleanBase)
+                        if (isCloudflareChallenge(resp.code, resp.body)) {
+                            cfCode = resp.code
+                            cfUrl = resp.finalUrl
+                            diagnostics.add("${htmlUrl.removePrefix(cleanBase).ifBlank { "/" }}: HTTP ${resp.code} (CF)")
+                            break
+                        }
+                        if (resp.code in 200..299 && resp.body.isNotBlank()) {
+                            val (drafts, rejectedNow) = extractDraftsFromHtmlPayload(resp.body, source, cleanBase)
+                            totalRejectedJunk += rejectedNow
+                            val filtered = filterCatalogDrafts(
+                                drafts = drafts,
+                                query = query,
+                                targetGenre = targetGenre,
+                                lightweightSearch = lightweightSearch
+                            )
+                            filtered.forEach { d ->
+                                if (collected.size < maxItemsPerSource) collected.putIfAbsent(d.normalizedKey, d)
+                            }
+                            if (collected.isNotEmpty()) {
+                                lastCode = resp.code
+                                lastUrl = resp.finalUrl
+                                pagesFetched = 1
+                                reachedEnd = true
+                                break
+                            }
+                        } else if (resp.code != 404) {
+                            diagnostics.add("${htmlUrl.removePrefix(cleanBase).ifBlank { "/" }}: HTTP ${resp.code}")
+                        }
+                    } catch (e: Exception) {
+                        diagnostics.add("html: ${e::class.java.simpleName}")
+                    }
+                }
+            }
+
+            // Fallback B: Background WebView Interceptor when API & HTML fail or render via client JS
             if (collected.isEmpty() && lastCode != 429 && webViewSnapshotProvider != null) {
+                val webCandidates = if (query.isNotBlank()) {
+                    listOf("$cleanBase/series?search=$enc", "$cleanBase/search?q=$enc", "$cleanBase/series", cleanBase)
+                } else {
+                    listOf("$cleanBase/series", cleanBase)
+                }.distinct()
                 val (captured, sawCfInWebView) = captureCatalogViaWebView(
-                    urlCandidates = listOf("$cleanBase/series", cleanBase),
+                    urlCandidates = webCandidates,
                     source = source,
                     baseUrl = cleanBase,
                     query = query,
@@ -1704,6 +1799,125 @@ class MultiSourceFetcher(
             var totalRejectedJunk = 0
             var sawCloudflare = false
             var sawRateLimit = false
+
+            // 0. Probe Asurascan's official Cloudflare-free JSON API first (returns real synopsis, chapters, ratings & covers)
+            run {
+                val apiBase = "https://asurascans.com"
+                val apiPerPage = if (lightweightSearch) maxItemsPerSource.coerceIn(10, 20) else 30
+                var apiWorked = false
+                for (offsetIdx in 0 until maxPages) {
+                    val page = safeStartPage + offsetIdx
+                    if (collected.size >= maxItemsPerSource) break
+                    if (offsetIdx > 0) Thread.sleep(250L)
+                    val apiUrl = if (query.isNotBlank()) {
+                        "$apiBase/api/series?page=$page&limit=$apiPerPage&search=$enc"
+                    } else {
+                        "$apiBase/api/series?page=$page&limit=$apiPerPage"
+                    }
+                    val apiResp = runCatching { executeGet(apiUrl, preferJson = true, referer = apiBase) }.getOrNull() ?: break
+                    val trimmed = apiResp.body.trimStart()
+                    if (apiResp.code !in 200..299 || !trimmed.startsWith("{")) {
+                        diagnostics.add("asurascans.com/api/series: HTTP ${apiResp.code}")
+                        break
+                    }
+                    val root = runCatching { JSONObject(trimmed) }.getOrNull() ?: break
+                    val dataArr = root.optJSONArray("data") ?: break
+                    if (dataArr.length() == 0) {
+                        reachedEnd = true
+                        break
+                    }
+                    val rawDrafts = mutableListOf<FetchedManhwaDraft>()
+                    for (i in 0 until dataArr.length()) {
+                        val obj = dataArr.optJSONObject(i) ?: continue
+                        val slug = cleanAsuraSlug(optCleanString(obj, "slug"))
+                        val title = optCleanString(obj, "title")
+                        if (slug.isBlank() || title.isBlank()) continue
+                        val coverUrl = resolveMediaCoverUrl(optCleanString(obj, "cover_url").ifBlank { optCleanString(obj, "cover") }, apiBase)
+                        val seriesType = optCleanString(obj, "type").lowercase()
+                        val desc = cleanSynopsisText(optCleanString(obj, "description").ifBlank { optCleanString(obj, "synopsis") }).take(1600)
+                        val tags = buildList {
+                            val gArr = obj.optJSONArray("genres") ?: obj.optJSONArray("tags") ?: JSONArray()
+                            for (g in 0 until gArr.length()) {
+                                val elem = gArr.opt(g)
+                                val label = when (elem) {
+                                    is JSONObject -> optCleanString(elem, "name")
+                                    is String -> elem.trim()
+                                    else -> ""
+                                }
+                                if (label.isNotBlank()) add(label)
+                            }
+                        }
+                        val seriesUrl = "$apiBase/comics/$slug"
+                        if (isNovelEntry(title, seriesUrl, tags, seriesType, extraContext = desc)) continue
+                        val chapCount = obj.optLong("chapter_count", obj.optLong("chapterCount", 0L)).coerceAtLeast(0L)
+                        val status = when (optCleanString(obj, "status").lowercase()) {
+                            "ongoing" -> ManhwaStatus.ONGOING
+                            "completed" -> ManhwaStatus.COMPLETED
+                            "hiatus" -> ManhwaStatus.HIATUS
+                            else -> ManhwaStatus.UNKNOWN
+                        }
+                        val updatedMs = parseIsoTimestamp(
+                            optCleanString(obj, "updated_at").ifBlank { optCleanString(obj, "latest_chapter_at") }
+                        ).takeIf { it > 0L } ?: System.currentTimeMillis()
+                        val latestLabel = if (chapCount > 0L) "Bab $chapCount" else ""
+                        rawDrafts.add(
+                            FetchedManhwaDraft(
+                                externalId = slug,
+                                title = title,
+                                normalizedKey = normalizeTitleKey(title),
+                                synopsis = desc,
+                                coverUrl = coverUrl,
+                                author = optCleanString(obj, "author"),
+                                status = status,
+                                rating = obj.optDouble("rating", 0.0).takeIf { !it.isNaN() } ?: 0.0,
+                                totalChapters = chapCount,
+                                rawTags = tags.take(20),
+                                sourceId = source.id,
+                                sourceName = source.name,
+                                sourceUrl = seriesUrl,
+                                lastUpdatedMillis = updatedMs,
+                                latestChapterLabel = latestLabel,
+                                recentChaptersSummary = if (latestLabel.isNotBlank()) "$latestLabel::$updatedMs" else ""
+                            )
+                        )
+                    }
+                    val (cleanSeries, rejectedNow) = applySeriesQualityGate(rawDrafts)
+                    totalRejectedJunk += rejectedNow
+                    val filtered = cleanSeries
+                        .filter { lightweightSearch || query.isBlank() || it.title.contains(query, ignoreCase = true) }
+                        .filter { matchesTargetGenre(it, targetGenre) }
+                    if (cleanSeries.isNotEmpty()) {
+                        apiWorked = true
+                        pagesFetched++
+                        lastCode = apiResp.code
+                        lastUrl = apiResp.finalUrl
+                        filtered.forEach { d ->
+                            if (collected.size < maxItemsPerSource) collected.putIfAbsent(d.normalizedKey, d)
+                        }
+                    }
+                    if (dataArr.length() < apiPerPage) {
+                        reachedEnd = true
+                        break
+                    }
+                }
+                if (apiWorked && collected.isNotEmpty()) {
+                    val out = collected.values.toList()
+                    val junkSuffix = if (totalRejectedJunk > 0) " · $totalRejectedJunk item sampah/tanpa cover ditolak." else ""
+                    return SourceFetchResult(
+                        sourceId = source.id,
+                        sourceName = source.name,
+                        items = out,
+                        statusMessage = "Berhasil: ${out.size} komik$genreLabel (API).$junkSuffix",
+                        success = true,
+                        httpCode = lastCode,
+                        endpointUrl = lastUrl,
+                        startPage = safeStartPage,
+                        nextPageSuggestion = if (reachedEnd) safeStartPage else safeStartPage + pagesFetched.coerceAtLeast(1),
+                        reachedEnd = reachedEnd,
+                        rejectedJunkCount = totalRejectedJunk
+                    )
+                }
+            }
 
             for (cleanBase in baseCandidates) {
                 var baseSucceeded = false
@@ -2043,8 +2257,8 @@ class MultiSourceFetcher(
                 if (isNovelEntry(title, "$baseUrl/series/$slug", extraContext = chunk)) return@forEach
 
                 seen.add(normKey)
-                val coverMatch = Regex(""""(?:thumbnail|featuredImage|cover|image|poster)"\s*:\s*"(https?://[^"]+\.(?:jpg|jpeg|png|webp)[^"]*)"""").find(chunk)
-                val coverUrl = coverMatch?.groupValues?.getOrNull(1).orEmpty()
+                val coverMatch = Regex(""""(?:thumbnail|featuredImage|featured_image|cover_image|coverImage|cover_url|coverUrl|cover|image|img|poster|thumb)"\s*:\s*"([^"]+)"""").find(chunk)
+                val coverUrl = resolveMediaCoverUrl(coverMatch?.groupValues?.getOrNull(1).orEmpty(), baseUrl)
 
                 out.add(
                     FetchedManhwaDraft(
@@ -2175,8 +2389,12 @@ class MultiSourceFetcher(
                 """<a\b[^>]*href=["']([^"']*?(?:/series/|/manga/|/manhwa/|/webtoon/|/comic/|/comics/|/title/|/read/)[^"'?#]+)["'][^>]*>(.*?)</a>""",
                 setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
             )
+            val dataImgRx = Regex(
+                """<img\b[^>]*?(?:data-src|data-lazy-src)=["']([^"']+)["'][^>]*>""",
+                RegexOption.IGNORE_CASE
+            )
             val imgRx = Regex(
-                """<img\b[^>]*?(?:data-src|data-lazy-src|src)=["']([^"']+)["'][^>]*>""",
+                """<img\b[^>]*?\bsrc=["']([^"']+)["'][^>]*>""",
                 RegexOption.IGNORE_CASE
             )
             val srcsetRx = Regex("""(?:data-srcset|srcset)=["']([^"'\s,]+)""", RegexOption.IGNORE_CASE)
@@ -2197,9 +2415,9 @@ class MultiSourceFetcher(
                 if (chapterUrlRx.containsMatchIn(fullHref)) {
                     return@forEach
                 }
-                val imgMatch = imgRx.find(inner)
-                val rawCoverBeforeProxy = imgMatch?.groupValues?.getOrNull(1)
+                val rawCoverBeforeProxy = dataImgRx.find(inner)?.groupValues?.getOrNull(1)
                     ?: srcsetRx.find(inner)?.groupValues?.getOrNull(1)
+                    ?: imgRx.find(inner)?.groupValues?.getOrNull(1)
                     ?: ""
                 val rawCover = if (rawCoverBeforeProxy.contains("/_next/image", ignoreCase = true) && rawCoverBeforeProxy.contains("url=")) {
                     val encCover = rawCoverBeforeProxy.substringAfter("url=").substringBefore("&")
@@ -2208,14 +2426,17 @@ class MultiSourceFetcher(
                 } else {
                     rawCoverBeforeProxy
                 }
-                val coverUrl = when {
+                val resolvedCover = when {
+                    rawCover.startsWith("data:", ignoreCase = true) -> ""
                     rawCover.startsWith("http") -> rawCover
                     rawCover.startsWith("//") -> "https:$rawCover"
                     rawCover.startsWith("/") -> "$baseUrl$rawCover"
                     else -> ""
                 }
-                if (coverUrl.isBlank() || junkCoverHintRx.containsMatchIn(coverUrl)) {
-                    return@forEach
+                val coverUrl = if (resolvedCover.isNotBlank() && junkCoverHintRx.containsMatchIn(resolvedCover)) {
+                    ""
+                } else {
+                    resolvedCover
                 }
                 val rawTitle = altRx.find(inner)?.groupValues?.getOrNull(1)
                     ?: titleAttrRx.find(m.value)?.groupValues?.getOrNull(1)
@@ -2223,7 +2444,11 @@ class MultiSourceFetcher(
                 val title = cleanSynopsisText(rawTitle).lineSequence().firstOrNull()?.trim().orEmpty()
                 val normKey = normalizeTitleKey(title)
                 if (title.length < 3 || title.length > 100 || normKey in seen) return@forEach
-                if (title.equals("series", true) || title.equals("comics", true) || title.equals("home", true)) {
+                if (title.equals("series", true) || title.equals("comics", true) ||
+                    title.equals("home", true) || title.equals("read more", true) ||
+                    title.equals("view all", true) || title.equals("see all", true) ||
+                    title.equals("unknown", true) || title.equals("untitled", true)
+                ) {
                     return@forEach
                 }
                 if (junkChapterTitleRx.containsMatchIn(title) || relativeTimestampTitleRx.containsMatchIn(title)) {
@@ -2369,8 +2594,16 @@ class MultiSourceFetcher(
                 .ifBlank { optCleanString(obj, "id") }
             val thumb = optCleanString(obj, "thumbnail")
                 .ifBlank { optCleanString(obj, "featuredImage") }
+                .ifBlank { optCleanString(obj, "featured_image") }
                 .ifBlank { optCleanString(obj, "cover") }
+                .ifBlank { optCleanString(obj, "cover_image") }
+                .ifBlank { optCleanString(obj, "coverImage") }
+                .ifBlank { optCleanString(obj, "cover_url") }
+                .ifBlank { optCleanString(obj, "coverUrl") }
                 .ifBlank { optCleanString(obj, "poster") }
+                .ifBlank { optCleanString(obj, "image") }
+                .ifBlank { optCleanString(obj, "img") }
+                .ifBlank { optCleanString(obj, "thumb") }
             val coverUrl = resolveMediaCoverUrl(thumb, baseUrl)
             val desc = cleanSynopsisText(
                 optCleanString(obj, "description")
@@ -2386,7 +2619,13 @@ class MultiSourceFetcher(
                     is String -> if (item.isNotBlank() && !item.equals("null", true)) rawTags.add(item)
                 }
             }
-            val fullUrl = if (slug.isNotBlank()) "$baseUrl/series/$slug" else baseUrl
+            val rawSeriesUrl = optCleanString(obj, "url").ifBlank { optCleanString(obj, "series_url") }
+            val fullUrl = when {
+                rawSeriesUrl.startsWith("http", true) -> rawSeriesUrl
+                rawSeriesUrl.startsWith("/") -> "$baseUrl$rawSeriesUrl"
+                slug.isNotBlank() -> "$baseUrl/series/$slug"
+                else -> baseUrl
+            }
             if (isNovelEntry(title, fullUrl, rawTags, seriesType, extraContext = desc)) continue
             val status = when (optCleanString(obj, "status").ifBlank { optCleanString(obj, "seriesStatus") }.lowercase()) {
                 "ongoing" -> ManhwaStatus.ONGOING
@@ -2824,11 +3063,17 @@ class MultiSourceFetcher(
             ) {
                 if (num < 0.0 || num > 20000.0) return
                 val numDisplay = if (num % 1.0 == 0.0) num.toInt().toString() else num.toString()
-                val cleanTitle = rawTitle.trim().take(90)
+                val (cleanedSubtitle, parsedRelMs) = cleanChapterSubtitleAndTimestamp(rawTitle)
+                val cleanTitle = cleanedSubtitle.trim().take(90)
                 val finalTitle = when {
                     cleanTitle.isNotBlank() && !cleanTitle.equals("null", true) && !cleanTitle.contains("http", true) -> cleanTitle
                     preferredLanguage == "en" -> "Chapter $numDisplay"
                     else -> "Bab $numDisplay"
+                }
+                val resolvedPubMs = when {
+                    pubMs > 0L -> pubMs
+                    parsedRelMs > 0L -> parsedRelMs
+                    else -> System.currentTimeMillis()
                 }
                 val id = rawId.trim().takeIf { it.isNotBlank() && !it.equals("null", true) }
                     ?: "web_${manhwaId}_$numDisplay".replace(".", "_")
@@ -2841,7 +3086,7 @@ class MultiSourceFetcher(
                     externalUrl = externalUrl,
                     pageCount = 0,
                     languageCode = preferredLanguage,
-                    publishedAtMillis = if (pubMs > 0L) pubMs else System.currentTimeMillis(),
+                    publishedAtMillis = resolvedPubMs,
                     thumbnailUrl = seriesCoverUrl,
                     isLocked = lockInfo.isLocked,
                     coinPrice = lockInfo.coinPrice,
@@ -3008,6 +3253,52 @@ class MultiSourceFetcher(
             }
 
             // 1. Probe API series endpoints first (gets full seasons/chapters or seriesId)
+            if (isAsuraHost && seriesSlug.isNotBlank()) {
+                val asuraCleanSlug = cleanAsuraSlug(seriesSlug)
+                val asuraChCandidates = listOf(
+                    "https://asurascans.com/api/series/$asuraCleanSlug/chapters",
+                    "$origin/api/series/$asuraCleanSlug/chapters"
+                ).distinct()
+                for (ep in asuraChCandidates) {
+                    try {
+                        val resp = executeGet(ep, preferJson = true, referer = "https://asurascans.com/")
+                        val trimmed = resp.body.trimStart()
+                        if (resp.code in 200..299 && trimmed.startsWith("{")) {
+                            val root = JSONObject(trimmed)
+                            val arr = root.optJSONArray("data") ?: root.optJSONArray("chapters")
+                            if (arr != null && arr.length() > 0) {
+                                for (i in 0 until arr.length()) {
+                                    val ch = arr.optJSONObject(i) ?: continue
+                                    val num = optCleanString(ch, "number").toDoubleOrNull()
+                                        ?: optCleanString(ch, "chapter_number").toDoubleOrNull()
+                                        ?: continue
+                                    val numDisplay = if (num % 1.0 == 0.0) num.toInt().toString() else num.toString()
+                                    val chTitle = optCleanString(ch, "title").ifBlank { optCleanString(ch, "name") }
+                                        .replace(Regex("""^\{([^}]+)\}$"""), "($1)")
+                                        .trim()
+                                    val pubMs = parseIsoTimestamp(
+                                        optCleanString(ch, "published_at")
+                                            .ifBlank { optCleanString(ch, "created_at") }
+                                    )
+                                    val chId = optCleanString(ch, "id").takeIf { it.isNotBlank() }
+                                        ?.let { "asura_${manhwaId}_$it" } ?: ""
+                                    val lockInfo = detectChapterLock(
+                                        obj = ch,
+                                        defaultLocked = false,
+                                        dateParser = ::parseIsoTimestamp
+                                    )
+                                    val chUrl = "https://asurascans.com/comics/$asuraCleanSlug/chapter/$numDisplay"
+                                    upsertChapter(num, chId, chTitle, chUrl, pubMs, lockInfo)
+                                }
+                                if (found.isNotEmpty()) {
+                                    return@withContext found.values.sortedByDescending { it.number }.take(2000)
+                                }
+                            }
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
+            }
             if (seriesSlug.isNotBlank() && !host.contains("mangadex.org", true)) {
                 val seriesApiCandidates = listOf(
                     if (!host.startsWith("api.")) "https://api.$host/series/$seriesSlug" else "$origin/series/$seriesSlug",
@@ -3023,7 +3314,21 @@ class MultiSourceFetcher(
                         val resp = executeGet(apiUrl, preferJson = true, referer = cleanUrl)
                         val trimmed = resp.body.trimStart()
                         if (resp.code in 200..299 && trimmed.startsWith("{")) {
-                            val ok = inspectSeriesJsonObject(JSONObject(trimmed))
+                            val rootObj = JSONObject(trimmed)
+                            val postsArr = rootObj.optJSONArray("posts")
+                            val ok = if (postsArr != null && postsArr.length() > 0) {
+                                var matchedPost: JSONObject? = null
+                                for (pIdx in 0 until postsArr.length()) {
+                                    val p = postsArr.optJSONObject(pIdx) ?: continue
+                                    if (optCleanString(p, "slug").equals(seriesSlug, ignoreCase = true)) {
+                                        matchedPost = p
+                                        break
+                                    }
+                                }
+                                matchedPost?.let { inspectSeriesJsonObject(it) } ?: false
+                            } else {
+                                inspectSeriesJsonObject(rootObj)
+                            }
                             if (discoveredAsNovel) return@withContext emptyList()
                             if (ok) break
                         } else if (resp.code in 200..299 && trimmed.startsWith("[")) {
@@ -3131,10 +3436,14 @@ class MultiSourceFetcher(
                         }
                         val numStr = numRx.find(rawHref)?.groupValues?.getOrNull(1) ?: return@forEach
                         val num = numStr.toDoubleOrNull() ?: return@forEach
-                        val rawText = cleanSynopsisText(m.groupValues[2].replace(Regex("<[^>]+>"), " "))
-                            .lineSequence().firstOrNull()?.trim().orEmpty()
-                        val safeTitle = if (rawText.length in 3..70) rawText else ""
-                        upsertChapter(num, "", safeTitle, fullHref, 0L)
+                        val innerHtml = m.groupValues[2]
+                        val plainInner = decodeHtmlEntities(innerHtml.replace(Regex("<[^>]+>"), " "))
+                            .replace(Regex("""\s+"""), " ")
+                            .trim()
+                        val (cleanedTitle, relMs) = cleanChapterSubtitleAndTimestamp(plainInner)
+                        val safeTitle = if (cleanedTitle.length in 3..80) cleanedTitle else ""
+                        val htmlLock = detectHtmlChapterLock(m.value, plainInner)
+                        upsertChapter(num, "", safeTitle, fullHref, relMs, htmlLock)
                     }
 
                     // Parse escaped RSC / Next.js chapter slugs inside __next_f chunks
@@ -3171,9 +3480,13 @@ class MultiSourceFetcher(
                                     }
                                     val numStr = numRx.find(rawHref)?.groupValues?.getOrNull(1) ?: return@forEach
                                     val num = numStr.toDoubleOrNull() ?: return@forEach
-                                    val rawText = cleanSynopsisText(m.groupValues[2].replace(Regex("<[^>]+>"), " "))
-                                        .lineSequence().firstOrNull()?.trim().orEmpty()
-                                    upsertChapter(num, "", rawText.takeIf { it.length in 3..70 }.orEmpty(), fullHref, 0L)
+                                    val innerHtml = m.groupValues[2]
+                                    val plainInner = decodeHtmlEntities(innerHtml.replace(Regex("<[^>]+>"), " "))
+                                        .replace(Regex("""\s+"""), " ")
+                                        .trim()
+                                    val (cleanedTitle, relMs) = cleanChapterSubtitleAndTimestamp(plainInner)
+                                    val htmlLock = detectHtmlChapterLock(m.value, plainInner)
+                                    upsertChapter(num, "", cleanedTitle.takeIf { it.length in 3..80 }.orEmpty(), fullHref, relMs, htmlLock)
                                 }
                             }
                         }
@@ -3216,9 +3529,13 @@ class MultiSourceFetcher(
                             }
                             val numStr = numRx.find(rawHref)?.groupValues?.getOrNull(1) ?: return@forEach
                             val num = numStr.toDoubleOrNull() ?: return@forEach
-                            val rawText = cleanSynopsisText(m.groupValues[2].replace(Regex("<[^>]+>"), " "))
-                                .lineSequence().firstOrNull()?.trim().orEmpty()
-                            upsertChapter(num, "", rawText.takeIf { it.length in 3..70 }.orEmpty(), fullHref, 0L)
+                            val innerHtml = m.groupValues[2]
+                            val plainInner = decodeHtmlEntities(innerHtml.replace(Regex("<[^>]+>"), " "))
+                                .replace(Regex("""\s+"""), " ")
+                                .trim()
+                            val (cleanedTitle, relMs) = cleanChapterSubtitleAndTimestamp(plainInner)
+                            val htmlLock = detectHtmlChapterLock(m.value, plainInner)
+                            upsertChapter(num, "", cleanedTitle.takeIf { it.length in 3..80 }.orEmpty(), fullHref, relMs, htmlLock)
                         }
                     }
                 }
@@ -3400,7 +3717,8 @@ class MultiSourceFetcher(
                 }
             }
 
-            // 1. Probe HeanCMS / IkenCMS / Asura chapter JSON endpoints when URL carries seriesSlug + chapterSlug
+            // 1. Probe Asurascan / HeanCMS / IkenCMS chapter JSON endpoints when URL carries seriesSlug + chapterSlug
+            val isAsuraChapterHost = host.contains("asura", ignoreCase = true)
             val segments = uri.path.orEmpty().trim('/').split('/').filter { it.isNotBlank() }
             val (seriesSlug, chapterSlug) = when {
                 segments.size >= 4 && segments[0].lowercase() in setOf(
@@ -3412,7 +3730,51 @@ class MultiSourceFetcher(
                 segments.size == 2 -> segments[0] to segments[1]
                 else -> "" to ""
             }
-            if (seriesSlug.isNotBlank() && chapterSlug.isNotBlank() && !host.contains("mangadex.org", true)) {
+            if (isAsuraChapterHost && seriesSlug.isNotBlank() && chapterSlug.isNotBlank()) {
+                val asuraCleanSlug = cleanAsuraSlug(seriesSlug)
+                val asuraChNum = Regex("""(\d+(?:\.\d+)?)""").find(chapterSlug)?.groupValues?.getOrNull(1) ?: chapterSlug
+                val asuraApiUrl = "https://asurascans.com/api/series/$asuraCleanSlug/chapters/$asuraChNum"
+                try {
+                    val apiResp = executeGet(asuraApiUrl, preferJson = true, referer = "https://asurascans.com/")
+                    val trimmed = apiResp.body.trimStart()
+                    if (apiResp.code in 200..299 && trimmed.startsWith("{")) {
+                        val root = JSONObject(trimmed)
+                        val dataObj = root.optJSONObject("data") ?: root
+                        val accessGate = optCleanString(dataObj, "access_gate")
+                        val chapterObj = dataObj.optJSONObject("chapter") ?: dataObj
+                        val lock = detectChapterLock(chapterObj, dateParser = ::parseIsoTimestamp)
+                        if (accessGate.isNotBlank() || lock.isLocked) {
+                            paywallDetected = true
+                            if (lock.coinPrice > detectedCoinPrice) detectedCoinPrice = lock.coinPrice
+                            if (lock.unlockAtMillis > detectedUnlockAt) detectedUnlockAt = lock.unlockAtMillis
+                            detectedLockReason = when {
+                                lock.reason.isNotBlank() -> lock.reason
+                                accessGate.contains("early", true) -> "Akses awal"
+                                accessGate.contains("premium", true) -> "Berbayar / Premium"
+                                else -> "Bab berbayar atau terkunci di situs sumber."
+                            }
+                        }
+                        val pagesArr = chapterObj.optJSONArray("pages")
+                        if (pagesArr != null) {
+                            for (i in 0 until pagesArr.length()) {
+                                val p = pagesArr.opt(i)
+                                when (p) {
+                                    is JSONObject -> optCleanString(p, "url").ifBlank { optCleanString(p, "imageUrl") }.let { acceptUrl(it, "https://asurascans.com") }
+                                    is String -> acceptUrl(p, "https://asurascans.com")
+                                }
+                            }
+                        }
+                        if (imageUrls.size >= 1) {
+                            // Clear paywall flag if API explicitly gave us the full unlocked pages with empty gate
+                            if (accessGate.isBlank() && !lock.isLocked) {
+                                paywallDetected = false
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            if (imageUrls.size < 3 && seriesSlug.isNotBlank() && chapterSlug.isNotBlank() && !host.contains("mangadex.org", true)) {
                 val chapterJsonEndpoints = listOf(
                     if (!host.startsWith("api.")) "https://api.$host/chapter/$seriesSlug/$chapterSlug" else "$origin/chapter/$seriesSlug/$chapterSlug",
                     "$origin/api/chapter/$seriesSlug/$chapterSlug",
@@ -3481,12 +3843,13 @@ class MultiSourceFetcher(
                     val html = resp.body
                     val unescaped = html.replace("\\\"", "\"").replace("\\/", "/").replace("&amp;", "&")
                     val (sanitizedHtml, _) = sanitizeReaderHtml(html)
-                    val sanitizedUnescaped = sanitizedHtml.replace("\\\"", "\"").replace("\\/", "/").replace("&amp;", "&")
+                    val visibleReaderText = stripScriptsAndStyles(sanitizedHtml)
+                        .replace("\\\"", "\"").replace("\\/", "/").replace("&amp;", "&")
 
-                    if (hasPaywallSignal(sanitizedUnescaped)) {
+                    if (hasPaywallSignal(visibleReaderText, visibleOnly = true)) {
                         paywallDetected = true
                         if (detectedLockReason.isBlank()) detectedLockReason = "Bab berbayar atau terkunci (memerlukan koin/akses awal)."
-                        val priceMatch = Regex("""(?:price|coin_price|coinPrice|coins?)\D{0,10}(\d{1,4})""", RegexOption.IGNORE_CASE).find(sanitizedUnescaped)
+                        val priceMatch = Regex("""(?:price|coin_price|coinPrice|coins?)\D{0,10}(\d{1,4})""", RegexOption.IGNORE_CASE).find(visibleReaderText)
                         val parsedPrice = priceMatch?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
                         if (parsedPrice in 1..999 && detectedCoinPrice == 0) {
                             detectedCoinPrice = parsedPrice
@@ -3509,9 +3872,34 @@ class MultiSourceFetcher(
                     // 2b. Balanced JSON image array extraction inside Next.js __next_f RSC chunks
                     extractBalancedJsonArraysAfterKeys(
                         unescaped = unescaped,
-                        keys = setOf("images", "pages", "files", "chapter_images", "chapterImages", "chapter_data", "panels")
+                        keys = setOf("images", "pages", "files", "chapter_images", "chapterImages", "chapter_data", "panels", "initialPages", "chapterPages")
                     ).forEach { jsonArrLiteral ->
                         runCatching { extractImagesFromJsonNode(JSONArray(jsonArrLiteral), mediaBase) }
+                    }
+
+                    // 2b-ii. HeanCMS / Valirscan RSC direct page objects (e.g. {"pageNumber":4,"kind":"CONTENT","isRedacted":false,"imageUrl":"https://media.valirscans.org/..."})
+                    if (imageUrls.size < 5 && (unescaped.contains("\"imageUrl\"", ignoreCase = true) || unescaped.contains("\"kind\":\"CONTENT\"", ignoreCase = true))) {
+                        val contentObjRx = Regex(
+                            """\{[^{}]{0,400}"kind"\s*:\s*"CONTENT"[^{}]{0,400}"imageUrl"\s*:\s*"(https?://[^"]+)"[^{}]{0,120}\}""",
+                            RegexOption.IGNORE_CASE
+                        )
+                        contentObjRx.findAll(unescaped).forEach { m ->
+                            if (!m.value.contains("\"isRedacted\":true", ignoreCase = true)) {
+                                acceptUrl(m.groupValues[1], mediaBase)
+                            }
+                        }
+                        if (imageUrls.size < 5) {
+                            val pageImgRx = Regex(
+                                """"imageUrl"\s*:\s*"(https?://[^"]+\.(?:webp|jpg|jpeg|png|avif)(?:\?[^"]*)?)"""",
+                                RegexOption.IGNORE_CASE
+                            )
+                            pageImgRx.findAll(unescaped).forEach { m ->
+                                val urlVal = m.groupValues[1]
+                                if (!coverOrThumbNoiseRx.containsMatchIn(urlVal)) {
+                                    acceptUrl(urlVal, mediaBase)
+                                }
+                            }
+                        }
                     }
 
                     // If structured Next.js JSON already provided reader panels, skip noisy HTML fallback
@@ -3603,7 +3991,8 @@ class MultiSourceFetcher(
                         if (imageUrls.isEmpty() && snap.renderedHtml.isNotBlank()) {
                             val (sanitizedDom, strippedDomNoise) = sanitizeReaderHtml(snap.renderedHtml)
                             filteredNoiseCount += strippedDomNoise
-                            if (hasPaywallSignal(sanitizedDom)) {
+                            val visibleDomText = stripScriptsAndStyles(sanitizedDom)
+                            if (hasPaywallSignal(visibleDomText, visibleOnly = true)) {
                                 paywallDetected = true
                                 if (detectedLockReason.isBlank()) {
                                     detectedLockReason = "Bab berbayar atau terkunci (memerlukan koin/akses awal)."
@@ -3830,11 +4219,70 @@ class MultiSourceFetcher(
             }
         }
 
+        // 1b. Asurascan official Cloudflare-free JSON API (exact title, synopsis, cover, chapter_count)
+        if (normalizedHost.contains("asura")) {
+            val asuraSlug = cleanAsuraSlug(seriesSlug)
+            val slugTitleHint = asuraSlug.replace('-', ' ').trim()
+            runCatching {
+                val searchUrl = "https://asurascans.com/api/series?page=1&limit=10&search=${URLEncoder.encode(slugTitleHint, "UTF-8")}"
+                val resp = executeGet(searchUrl, preferJson = true, referer = "https://asurascans.com/")
+                val trimmed = resp.body.trimStart()
+                if (resp.code in 200..299 && trimmed.startsWith("{")) {
+                    val dataArr = JSONObject(trimmed).optJSONArray("data")
+                    if (dataArr != null) {
+                        var bestObj: JSONObject? = null
+                        for (i in 0 until dataArr.length()) {
+                            val obj = dataArr.optJSONObject(i) ?: continue
+                            val itemSlug = cleanAsuraSlug(optCleanString(obj, "slug"))
+                            if (itemSlug.equals(asuraSlug, ignoreCase = true)) {
+                                bestObj = obj
+                                break
+                            }
+                        }
+                        if (bestObj != null) {
+                            val title = optCleanString(bestObj, "title")
+                            val desc = cleanSynopsisText(optCleanString(bestObj, "description").ifBlank { optCleanString(bestObj, "synopsis") }).take(1600)
+                            val cover = resolveMediaCoverUrl(optCleanString(bestObj, "cover_url").ifBlank { optCleanString(bestObj, "cover") }, "https://asurascans.com")
+                            val chCount = bestObj.optLong("chapter_count", 0L).coerceAtLeast(0L)
+                            val rating = bestObj.optDouble("rating", 0.0).takeIf { !it.isNaN() } ?: 0.0
+                            val status = when (optCleanString(bestObj, "status").lowercase()) {
+                                "ongoing" -> ManhwaStatus.ONGOING
+                                "completed" -> ManhwaStatus.COMPLETED
+                                "hiatus" -> ManhwaStatus.HIATUS
+                                else -> ManhwaStatus.UNKNOWN
+                            }
+                            if (title.isNotBlank()) {
+                                return@withContext Result.success(
+                                    FetchedManhwaDraft(
+                                        externalId = asuraSlug,
+                                        title = title,
+                                        normalizedKey = normalizeTitleKey(title),
+                                        synopsis = desc,
+                                        coverUrl = cover,
+                                        author = optCleanString(bestObj, "author"),
+                                        status = status,
+                                        rating = rating,
+                                        totalChapters = chCount,
+                                        rawTags = emptyList(),
+                                        sourceId = matchedSource.id,
+                                        sourceName = matchedSource.name,
+                                        sourceUrl = "https://asurascans.com/comics/$asuraSlug",
+                                        lastUpdatedMillis = System.currentTimeMillis()
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // 2. Scanlation JSON API endpoints (HeanCMS / IkenCMS)
         var cfDetected = false
+        var bestApiDraft: FetchedManhwaDraft? = null
         val apiCandidates = listOf(
-            if (!normalizedHost.startsWith("api.")) "https://api.$normalizedHost/series/$seriesSlug" else "$origin/series/$seriesSlug",
             "$origin/api/series/$seriesSlug",
+            if (!normalizedHost.startsWith("api.")) "https://api.$normalizedHost/series/$seriesSlug" else "$origin/series/$seriesSlug",
             if (!normalizedHost.startsWith("api.")) "https://api.$normalizedHost/api/series/$seriesSlug" else "",
             "$origin/api/posts?slug=$seriesSlug",
             if (!normalizedHost.startsWith("api.")) "https://api.$normalizedHost/api/posts?slug=$seriesSlug" else "",
@@ -3867,20 +4315,22 @@ class MultiSourceFetcher(
                     val drafts = parseGenericJsonArray(arr, matchedSource, origin)
                     val picked = drafts.firstOrNull {
                         it.externalId.equals(seriesSlug, true) || it.sourceUrl.contains(seriesSlug, true)
-                    } ?: drafts.firstOrNull()
+                    } ?: if (drafts.size == 1) drafts.firstOrNull() else null
                     if (picked != null && picked.title.isNotBlank()) {
-                        return@withContext Result.success(
-                            picked.copy(
-                                sourceUrl = picked.sourceUrl.ifBlank { cleanUrl },
-                                externalId = picked.externalId.ifBlank { seriesSlug }
-                            )
+                        val normalizedPicked = picked.copy(
+                            sourceUrl = picked.sourceUrl.ifBlank { cleanUrl },
+                            externalId = picked.externalId.ifBlank { seriesSlug }
                         )
+                        if (cleanSynopsisText(normalizedPicked.synopsis).isNotBlank()) {
+                            return@withContext Result.success(normalizedPicked)
+                        }
+                        if (bestApiDraft == null) bestApiDraft = normalizedPicked
                     }
                 }
             }
         }
 
-        // 3. Fallback: direct series HTML OpenGraph metadata (if not Cloudflare-blocked)
+        // 3. Fallback (or synopsis enrichment): direct series HTML OpenGraph metadata (if not Cloudflare-blocked)
         if (!cfDetected) {
             val htmlResp = runCatching { executeGet(cleanUrl, preferJson = false, referer = origin) }.getOrNull()
             if (htmlResp != null) {
@@ -3889,10 +4339,18 @@ class MultiSourceFetcher(
                 } else if (htmlResp.code in 200..299 && htmlResp.body.isNotBlank()) {
                     val draft = parseSeriesMetadataFromHtml(htmlResp.body, cleanUrl, matchedSource)
                     if (draft != null) {
-                        return@withContext Result.success(draft)
+                        val merged = bestApiDraft?.copy(
+                            synopsis = cleanSynopsisText(bestApiDraft.synopsis).ifBlank { draft.synopsis },
+                            coverUrl = bestApiDraft.coverUrl.ifBlank { draft.coverUrl }
+                        ) ?: draft
+                        return@withContext Result.success(merged)
                     }
                 }
             }
+        }
+
+        if (bestApiDraft != null) {
+            return@withContext Result.success(bestApiDraft)
         }
 
         if (cfDetected) {
@@ -3937,7 +4395,7 @@ class MultiSourceFetcher(
                 Regex("""<title[^>]*>(.*?)</title>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
                     .find(html)?.groupValues?.getOrNull(1)?.let(::cleanSynopsisText).orEmpty()
             }
-        val cleanedTitle = ogTitle
+        val cleanedTitle = decodeHtmlEntities(ogTitle)
             .replace(Regex("""\s*[-|–—]\s*(?:read\s+online|valir\s*scans?|lua\s*comic|nyx\s*scans?|vortex\s*scans?|asura\s*scans?).*$""", RegexOption.IGNORE_CASE), "")
             .replace(Regex("""^read\s+""", RegexOption.IGNORE_CASE), "")
             .trim()
@@ -3946,9 +4404,37 @@ class MultiSourceFetcher(
         }
         val rawCover = metaContent("og:image").ifBlank { metaContent("twitter:image") }
         val coverUrl = resolveMediaCoverUrl(rawCover, origin)
-        val desc = metaContent("og:description")
+        val rawMetaDesc = metaContent("og:description")
+            .ifBlank { metaContent("twitter:description") }
             .ifBlank { metaContent("description") }
-            .take(1600)
+        val jsonDesc = run {
+            val unesc = html.replace("\\\"", "\"").replace("\\/", "/").replace("\\n", "\n")
+            val candidates = Regex(""""(?:synopsis|description|summary|postContent)"\s*:\s*"([^"]{35,2500})"""", RegexOption.IGNORE_CASE)
+                .findAll(unesc)
+                .map { cleanSynopsisText(it.groupValues[1]) }
+                .filter { it.length >= 35 && !isGenericSiteSlogan(it) }
+                .toList()
+            candidates.maxByOrNull { it.length }.orEmpty()
+        }
+        val htmlBodyDesc = run {
+            val bodyPatterns = listOf(
+                Regex("""<div[^>]*itemprop=["']description["'][^>]*>([\s\S]{35,2500}?)</div>""", RegexOption.IGNORE_CASE),
+                Regex("""<(?:div|section|p)[^>]*class=["'][^"']*(?:synopsis|summary__content|entry-content_wrap|description-summary|series-desc)[^"']*["'][^>]*>([\s\S]{35,2500}?)</(?:div|section|p)>""", RegexOption.IGNORE_CASE),
+                Regex("""<span[^>]*class=["'][^"']*font-medium[^"']*text-sm[^"']*text-\[#A2A2A2\][^"']*["'][^>]*>([\s\S]{35,2500}?)</span>""", RegexOption.IGNORE_CASE)
+            )
+            bodyPatterns.asSequence()
+                .mapNotNull { rx -> rx.find(stripScriptsAndStyles(html))?.groupValues?.getOrNull(1) }
+                .map(::cleanSynopsisText)
+                .firstOrNull { it.length >= 35 && !isGenericSiteSlogan(it) }
+                .orEmpty()
+        }
+        val desc = when {
+            rawMetaDesc.length >= 35 && !isGenericSiteSlogan(rawMetaDesc) -> rawMetaDesc
+            jsonDesc.isNotBlank() -> jsonDesc
+            htmlBodyDesc.isNotBlank() -> htmlBodyDesc
+            !isGenericSiteSlogan(rawMetaDesc) -> rawMetaDesc
+            else -> ""
+        }.take(1600)
 
         return FetchedManhwaDraft(
             externalId = slug,
@@ -3977,12 +4463,27 @@ internal data class ChapterLockInfo(
     val explicitlyUnlocked: Boolean = false
 )
 
-internal fun hasPaywallSignal(text: String): Boolean {
+internal fun stripScriptsAndStyles(html: String): String {
+    if (html.isBlank()) return ""
+    return html
+        .replace(Regex("""<script\b[^>]*>[\s\S]*?</script>""", RegexOption.IGNORE_CASE), " ")
+        .replace(Regex("""<style\b[^>]*>[\s\S]*?</style>""", RegexOption.IGNORE_CASE), " ")
+        .replace(Regex("""<noscript\b[^>]*>[\s\S]*?</noscript>""", RegexOption.IGNORE_CASE), " ")
+}
+
+internal fun hasPaywallSignal(text: String, visibleOnly: Boolean = false): Boolean {
     if (text.isBlank()) return false
-    val rx = Regex(
-        """(?:paywall|unlock\s+(?:this\s+)?chapter|purchase\s+(?:this\s+)?chapter|buy\s+(?:with|this)\s+coins?|requires?\s+\d+\s+coins?|coins?\s+to\s+unlock|premium\s+chapter|early[-_\s]access|members?\s+only|locked\s+chapter|chapter\s+is\s+locked|"is_locked"\s*:\s*true|"isLocked"\s*:\s*true|"is_paid"\s*:\s*true|"isPaid"\s*:\s*true|"requires_coin"\s*:\s*true|"has_access"\s*:\s*false|"hasAccess"\s*:\s*false|"is_free"\s*:\s*false|"isFree"\s*:\s*false)""",
-        RegexOption.IGNORE_CASE
-    )
+    val rx = if (visibleOnly) {
+        Regex(
+            """(?:unlock\s+(?:this\s+)?chapter|purchase\s+(?:this\s+)?chapter|buy\s+(?:this\s+chapter\s+)?with\s+coins?|requires?\s+\d+\s+coins?|coins?\s+to\s+unlock|exclusive\s+to\s+[^.]{0,30}early[-_\s]access|chapter\s+is\s+(?:locked|exclusive|early[-_\s]access|paid)|premium\s+chapter|locked\s+chapter|early[-_\s]access\s+members?|paywall-banner|class="[^"]*paywall[^"]*")""",
+            RegexOption.IGNORE_CASE
+        )
+    } else {
+        Regex(
+            """(?:paywall|unlock\s+(?:this\s+)?chapter|purchase\s+(?:this\s+)?chapter|buy\s+(?:with|this)\s+coins?|requires?\s+\d+\s+coins?|coins?\s+to\s+unlock|premium\s+chapter|early[-_\s]access|members?\s+only|locked\s+chapter|chapter\s+is\s+locked|"is_locked"\s*:\s*true|"isLocked"\s*:\s*true|"is_paid"\s*:\s*true|"isPaid"\s*:\s*true|"requires_coin"\s*:\s*true|"has_access"\s*:\s*false|"hasAccess"\s*:\s*false|"is_free"\s*:\s*false|"isFree"\s*:\s*false)""",
+            RegexOption.IGNORE_CASE
+        )
+    }
     return rx.containsMatchIn(text)
 }
 
@@ -4031,6 +4532,8 @@ internal fun detectChapterLock(
     val price = optPositiveInt("price", "coin_price", "coinPrice", "coins", "cost", "unlock_price", "unlockPrice")
     val lockBool = optBool(
         "is_locked", "isLocked", "locked",
+        "is_permanently_locked", "isPermanentlyLocked",
+        "is_short_link_locked", "isShortLinkLocked",
         "is_paid", "isPaid",
         "is_premium", "isPremium",
         "early_access", "earlyAccess",
@@ -4064,6 +4567,37 @@ internal fun detectChapterLock(
         unlockAtMillis = if (futureUnlock) unlockMs else 0L,
         reason = reason
     )
+}
+
+internal fun cleanAsuraSlug(rawSlug: String): String =
+    rawSlug.trim()
+        .substringBefore('?')
+        .substringBefore('#')
+        .replace(Regex("""-[a-f0-9]{8}$""", RegexOption.IGNORE_CASE), "")
+
+internal fun detectHtmlChapterLock(anchorHtml: String, anchorText: String): ChapterLockInfo {
+    if (anchorHtml.isBlank() && anchorText.isBlank()) return ChapterLockInfo()
+    val hasLockAttr = Regex(
+        """(?:data-locked\s*=\s*["']true["']|data-paid\s*=\s*["']true["']|aria-label\s*=\s*["'][^"']*(?:lock|paid|premium|coin|early[-_\s]access)[^"']*["']|class\s*=\s*["'][^"']*\b(?:lucide-lock|fa-lock|lock-icon|chapter-locked|is-locked|premium-chapter|early-access|paid-chapter)\b[^"']*["'])""",
+        RegexOption.IGNORE_CASE
+    ).containsMatchIn(anchorHtml)
+    val hasLockSvg = anchorHtml.contains("<svg", ignoreCase = true) &&
+        Regex("""(?:lucide-lock|M7 11V7a5 5 0 0 1 10 0v4|M18 8h-1V6c0-2\.76|M12 17a2 2 0 1 0 0-4|M16\.5 10\.5V6\.75|M17 11V7A5 5 0 0 0 7 7v4)""", RegexOption.IGNORE_CASE)
+            .containsMatchIn(anchorHtml)
+    val hasLockText = Regex(
+        """\b(?:locked|early[-_\s]access|premium|paid|coins?|members?\s+only|unlock\s+in)\b""",
+        RegexOption.IGNORE_CASE
+    ).containsMatchIn(anchorText)
+    val coinPrice = Regex("""\b(\d{1,4})\s*coins?\b""", RegexOption.IGNORE_CASE)
+        .find(anchorText)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+    if (!hasLockAttr && !hasLockSvg && !hasLockText && coinPrice <= 0) return ChapterLockInfo()
+    val reason = when {
+        coinPrice > 0 -> "$coinPrice koin"
+        anchorText.contains("early", ignoreCase = true) -> "Akses awal"
+        hasLockAttr || hasLockSvg -> "Berbayar"
+        else -> "Berbayar"
+    }
+    return ChapterLockInfo(isLocked = true, coinPrice = coinPrice, reason = reason)
 }
 
 internal fun extractBalancedJsonArraysAfterKeys(

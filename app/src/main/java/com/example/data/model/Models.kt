@@ -379,7 +379,9 @@ data class ReaderPreferences(
     val continuousReading: Boolean = false,
     val autoScrollSpeedPxPerSec: Int = 180,
     val progressLinePosition: ProgressLinePosition = ProgressLinePosition.BOTTOM,
-    val readingMode: ReaderReadingMode = ReaderReadingMode.VERTICAL_SCROLL
+    val readingMode: ReaderReadingMode = ReaderReadingMode.VERTICAL_SCROLL,
+    val lowPerformanceMode: Boolean = false,
+    val reducedMotionMode: Boolean = false
 )
 
 data class BatchDownloadState(
@@ -493,14 +495,205 @@ fun computeUnreadChaptersCount(item: ManhwaItem, progress: ReadingProgress?): In
 }
 
 /**
- * Strips raw markdown links, HTML tags, "---" footers, and MangaDex official-translation
- * reference sections so descriptions stay clean, readable, and story-focused.
+ * Pure-Kotlin HTML entity decoder so titles, synopses, and chapter names never leak raw
+ * entities such as `&#x27;`, `&amp;`, `&quot;`, `&rsquo;`, or numeric `&#8217;`.
+ */
+fun decodeHtmlEntities(raw: String): String {
+    if (raw.isEmpty() || !raw.contains('&')) return raw
+    var text = raw
+    val named = listOf(
+        "&amp;" to "&",
+        "&lt;" to "<",
+        "&gt;" to ">",
+        "&quot;" to "\"",
+        "&apos;" to "'",
+        "&#39;" to "'",
+        "&#039;" to "'",
+        "&#x27;" to "'",
+        "&#X27;" to "'",
+        "&nbsp;" to " ",
+        "&rsquo;" to "'",
+        "&lsquo;" to "'",
+        "&rdquo;" to "\"",
+        "&ldquo;" to "\"",
+        "&ndash;" to "-",
+        "&mdash;" to "—",
+        "&hellip;" to "..."
+    )
+    // Run up to 2 passes to handle double-escaped entities like `&amp;#x27;`
+    repeat(2) {
+        if (!text.contains('&')) return text
+        named.forEach { (entity, replacement) ->
+            if (text.contains(entity, ignoreCase = entity != "&nbsp;")) {
+                text = text.replace(entity, replacement, ignoreCase = true)
+            }
+        }
+        text = text.replace(Regex("""&#[xX]([0-9a-fA-F]{1,6});""")) { m ->
+            val cp = m.groupValues[1].toIntOrNull(16)
+            if (cp != null && cp in 1..0x10FFFF) String(Character.toChars(cp)) else m.value
+        }
+        text = text.replace(Regex("""&#(\d{1,7});""")) { m ->
+            val cp = m.groupValues[1].toIntOrNull()
+            if (cp != null && cp in 1..0x10FFFF) String(Character.toChars(cp)) else m.value
+        }
+    }
+    return text
+}
+
+/**
+ * Returns true when text is a generic scanlation site SEO tagline rather than a real synopsis.
+ * Intentionally avoids matching short series titles like "Welcome to Demon School!".
+ */
+fun isGenericSiteSlogan(text: String): Boolean {
+    val trimmed = decodeHtmlEntities(text).trim()
+    if (trimmed.isBlank()) return false
+    val rx = Regex(
+        """^(?:read\s+(?:the\s+)?latest\s+(?:manga|manhwa|manhua|comics?|webtoons?)|""" +
+            """read\s+(?:manga|manhwa|manhua|comics?|webtoons?)(?:\s+and\s+(?:manga|manhwa|manhua|comics?|webtoons?))*\s+online(?:\s+for\s+free)?|""" +
+            """read\s+.{0,60}\s+online\s+(?:for\s+free|in\s+high\s+quality|free\s+at)|""" +
+            """discover\s+the\s+best\s+(?:manga|manhwa|manhua|comics?|webtoons?)|""" +
+            """welcome\s+to\s+(?:asura|lua|valir|nyx|vortex|our\s+(?:site|website|comic))|""" +
+            """(?:asura|lua|valir|nyx|vortex)\s*(?:scans?|comics?)\s*[-–|]\s*read\s+)""",
+        RegexOption.IGNORE_CASE
+    )
+    if (rx.containsMatchIn(trimmed)) return true
+    if (trimmed.length <= 120 &&
+        trimmed.contains("online for free", ignoreCase = true) &&
+        Regex("""\b(?:manga|manhwa|manhua|comics?|webtoons?)\b""", RegexOption.IGNORE_CASE).containsMatchIn(trimmed)
+    ) {
+        return true
+    }
+    return false
+}
+
+/**
+ * Strips trailing or standalone relative time tokens (e.g., `1 day ago`, `last week`, `yesterday`,
+ * `2 hari lalu`) from chapter titles/subtitles and parses them into approximate epoch millis.
+ * Returns `(cleanedSubtitle, parsedTimestampMillis)` where timestamp is `0L` if none matched.
+ */
+fun cleanChapterSubtitleAndTimestamp(
+    rawTitle: String,
+    nowMs: Long = System.currentTimeMillis()
+): Pair<String, Long> {
+    var text = decodeHtmlEntities(rawTitle).replace(Regex("""\s+"""), " ").trim()
+    if (text.isBlank()) return "" to 0L
+    var parsedMs = 0L
+
+    val numericRelRx = Regex(
+        """\b(\d+|an?|one)\s*(sec(?:ond)?s?|min(?:ute)?s?|h(?:ou)?rs?|days?|weeks?|mo(?:nth)?s?|y(?:ea)?rs?|detik|menit|mnt|jam|hari|minggu|bulan|bln|tahun|thn)\s*(?:ago|yang\s+lalu|lalu)\b""",
+        RegexOption.IGNORE_CASE
+    )
+    val wordRelRx = Regex(
+        """\b(just\s+now|baru\s+saja|today|hari\s+ini|yesterday|kemarin|last\s+week|minggu\s+lalu|last\s+month|bulan\s+lalu|last\s+year|tahun\s+lalu)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    val numMatch = numericRelRx.find(text)
+    if (numMatch != null) {
+        val qtyRaw = numMatch.groupValues[1].lowercase()
+        val qty = qtyRaw.toLongOrNull() ?: 1L
+        val unit = numMatch.groupValues[2].lowercase()
+        val unitMs = when {
+            unit.startsWith("sec") || unit.startsWith("detik") -> 1_000L
+            unit.startsWith("min") || unit.startsWith("menit") || unit == "mnt" -> 60_000L
+            unit.startsWith("h") && !unit.startsWith("hari") -> 3_600_000L
+            unit == "jam" -> 3_600_000L
+            unit.startsWith("d") || unit.startsWith("hari") -> 86_400_000L
+            unit.startsWith("w") || unit.startsWith("minggu") -> 7L * 86_400_000L
+            unit.startsWith("mo") || unit.startsWith("bulan") || unit == "bln" -> 30L * 86_400_000L
+            unit.startsWith("y") || unit.startsWith("tahun") || unit == "thn" -> 365L * 86_400_000L
+            else -> 0L
+        }
+        if (unitMs > 0L) {
+            parsedMs = (nowMs - qty * unitMs).coerceAtLeast(1L)
+        }
+        text = numericRelRx.replace(text, " ")
+    }
+
+    val wordMatch = wordRelRx.find(text)
+    if (wordMatch != null) {
+        if (parsedMs <= 0L) {
+            val token = wordMatch.groupValues[1].lowercase().replace(Regex("""\s+"""), " ")
+            parsedMs = when (token) {
+                "just now", "baru saja" -> nowMs
+                "today", "hari ini" -> nowMs
+                "yesterday", "kemarin" -> (nowMs - 86_400_000L).coerceAtLeast(1L)
+                "last week", "minggu lalu" -> (nowMs - 7L * 86_400_000L).coerceAtLeast(1L)
+                "last month", "bulan lalu" -> (nowMs - 30L * 86_400_000L).coerceAtLeast(1L)
+                "last year", "tahun lalu" -> (nowMs - 365L * 86_400_000L).coerceAtLeast(1L)
+                else -> 0L
+            }
+        }
+        text = wordRelRx.replace(text, " ")
+    }
+
+    // Also strip short compact date/time pills like "1d ago" / "3h ago" / "12m ago"
+    val compactRelRx = Regex("""\b(\d+)\s*([smhdwy])\s*ago\b""", RegexOption.IGNORE_CASE)
+    val compactMatch = compactRelRx.find(text)
+    if (compactMatch != null) {
+        if (parsedMs <= 0L) {
+            val qty = compactMatch.groupValues[1].toLongOrNull() ?: 1L
+            val unitMs = when (compactMatch.groupValues[2].lowercase()) {
+                "s" -> 1_000L
+                "m" -> 60_000L
+                "h" -> 3_600_000L
+                "d" -> 86_400_000L
+                "w" -> 7L * 86_400_000L
+                "y" -> 365L * 86_400_000L
+                else -> 0L
+            }
+            if (unitMs > 0L) parsedMs = (nowMs - qty * unitMs).coerceAtLeast(1L)
+        }
+        text = compactRelRx.replace(text, " ")
+    }
+
+    // Also strip bare trailing duration badges like "Chapter 48 6 days" (without "ago")
+    val bareDurationRx = Regex(
+        """\b(\d+)\s*(sec(?:ond)?s?|min(?:ute)?s?|h(?:ou)?rs?|days?|weeks?|mo(?:nth)?s?|y(?:ea)?rs?)\s*$""",
+        RegexOption.IGNORE_CASE
+    )
+    val bareMatch = bareDurationRx.find(text)
+    if (bareMatch != null) {
+        if (parsedMs <= 0L) {
+            val qty = bareMatch.groupValues[1].toLongOrNull() ?: 1L
+            val unit = bareMatch.groupValues[2].lowercase()
+            val unitMs = when {
+                unit.startsWith("sec") -> 1_000L
+                unit.startsWith("min") -> 60_000L
+                unit.startsWith("h") -> 3_600_000L
+                unit.startsWith("d") -> 86_400_000L
+                unit.startsWith("w") -> 7L * 86_400_000L
+                unit.startsWith("mo") -> 30L * 86_400_000L
+                unit.startsWith("y") -> 365L * 86_400_000L
+                else -> 0L
+            }
+            if (unitMs > 0L) parsedMs = (nowMs - qty * unitMs).coerceAtLeast(1L)
+        }
+        text = bareDurationRx.replace(text, " ").trim()
+    }
+
+    // Strip trailing "New" / "Baru" badge word when attached after chapter title/number
+    text = text.replace(Regex("""\s+(?:new|baru)\s*$""", RegexOption.IGNORE_CASE), "")
+
+    // Clean leftover separators around stripped timestamps
+    text = text
+        .replace(Regex("""\s*[-–—|·•,:]+\s*$"""), "")
+        .replace(Regex("""^\s*[-–—|·•,:]+\s*"""), "")
+        .replace(Regex("""\s{2,}"""), " ")
+        .trim()
+    return text to parsedMs
+}
+
+/**
+ * Strips raw markdown links, HTML tags, HTML entities, "---" footers, generic site slogans,
+ * and MangaDex official-translation reference sections so descriptions stay clean and story-focused.
  */
 fun cleanSynopsisText(raw: String): String {
     if (raw.isBlank() || raw.trim().equals("null", ignoreCase = true)) return ""
     var text = raw.replace("\r\n", "\n").replace("\r", "\n")
-    // Strip HTML tags first
+    // Strip HTML tags first, then decode entities (handles &#x27;, &amp;, etc.)
     text = text.replace(Regex("<[^>]*>"), " ")
+    text = decodeHtmlEntities(text)
     // Drop trailing metadata sections commonly appended on MangaDex
     val cutMarkers = listOf(
         Regex("\\n\\s*---+[\\s\\S]*$"),
@@ -527,6 +720,7 @@ fun cleanSynopsisText(raw: String): String {
         .joinToString("\n\n")
         .replace(Regex("[ \\t]{2,}"), " ")
         .trim()
+    if (isGenericSiteSlogan(text)) return ""
     return text
 }
 

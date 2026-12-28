@@ -18,14 +18,18 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -115,6 +119,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.ui.platform.testTag
@@ -236,12 +241,18 @@ fun GlobeLanguageButton(
     modifier: Modifier = Modifier
 ) {
     val label = langCode.uppercase().take(2)
+    val interactionSource = remember { MutableInteractionSource() }
+    val haptics = rememberIosHaptic()
     Box(
         modifier = modifier
             .minimumInteractiveComponentSize()
             .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(50.dp))
-            .clickable(onClick = onClick)
+            .clickable(interactionSource = interactionSource, indication = null) {
+                haptics.tick()
+                onClick()
+            }
+            .pressScale(interactionSource, pressedScale = 0.94f)
             .semantics(mergeDescendants = true) {
                 contentDescription = "Ganti bahasa aplikasi ($label)"
             }
@@ -292,13 +303,15 @@ fun EditorialTitleText(
     secondary: String? = null,
     modifier: Modifier = Modifier
 ) {
+    val cleanPrimary = remember(primary) { com.example.data.model.decodeHtmlEntities(primary) }
+    val cleanSecondary = remember(secondary) { secondary?.let { com.example.data.model.decodeHtmlEntities(it) } }
     val text = buildAnnotatedString {
         withStyle(SpanStyle(color = MaterialTheme.colorScheme.onBackground)) {
-            append(primary)
+            append(cleanPrimary)
         }
-        if (!secondary.isNullOrBlank()) {
+        if (!cleanSecondary.isNullOrBlank()) {
             withStyle(SpanStyle(color = MaterialTheme.colorScheme.onSurfaceVariant)) {
-                append(", $secondary")
+                append(", $cleanSecondary")
             }
         }
     }
@@ -373,15 +386,24 @@ fun QuickPlusButton(
     modifier: Modifier = Modifier,
     testTag: String = "quick_action_button"
 ) {
+    val reduceMotion = LocalReduceMotion.current
+    val haptics = rememberIosHaptic()
+    val interactionSource = remember { MutableInteractionSource() }
     val bgColor by animateColorAsState(
         targetValue = if (isActive) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary,
-        animationSpec = MotionTokens.snappySpring(),
+        animationSpec = MotionTokens.adaptiveSpring(reduceMotion),
         label = "quickPlusBg"
     )
     val popScale = rememberTogglePopScale(active = isActive, peakScale = 1.24f)
     IconButton(
-        onClick = onClick,
-        modifier = modifier.testTag(testTag)
+        onClick = {
+            haptics.confirm()
+            onClick()
+        },
+        interactionSource = interactionSource,
+        modifier = modifier
+            .pressScale(interactionSource, pressedScale = 0.9f)
+            .testTag(testTag)
     ) {
         Box(
             modifier = Modifier
@@ -398,8 +420,12 @@ fun QuickPlusButton(
             AnimatedContent(
                 targetState = isActive,
                 transitionSpec = {
-                    (scaleIn(MotionTokens.popSpring(), initialScale = 0.6f) + fadeIn(tween(120))) togetherWith
-                        (scaleOut(targetScale = 0.6f) + fadeOut(tween(100)))
+                    if (reduceMotion) {
+                        fadeIn(tween(MotionTokens.REDUCED_MS)) togetherWith fadeOut(tween(MotionTokens.REDUCED_MS))
+                    } else {
+                        (scaleIn(MotionTokens.iosPopSpring(), initialScale = 0.6f) + fadeIn(tween(120))) togetherWith
+                            (scaleOut(targetScale = 0.6f) + fadeOut(tween(100)))
+                    }
                 },
                 label = "quickPlusIcon"
             ) { active ->
@@ -436,6 +462,10 @@ fun FloatingBottomNavBar(
     modifier: Modifier = Modifier
 ) {
     val strings = LocalAppStrings.current
+    val reduceMotion = LocalReduceMotion.current
+    val haptics = rememberIosHaptic()
+    val selectedIndex = navTabs.indexOfFirst { currentRoute::class == it.route::class }.coerceAtLeast(0)
+
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -451,61 +481,88 @@ fun FloatingBottomNavBar(
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f)),
             modifier = Modifier.fillMaxWidth()
         ) {
-            Row(
+            BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 6.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                verticalAlignment = Alignment.CenterVertically
+                    .padding(horizontal = 6.dp, vertical = 6.dp)
             ) {
-                navTabs.forEach { tab ->
-                    val selected = currentRoute::class == tab.route::class
-                    val pillColor by animateColorAsState(
-                        targetValue = if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
-                        animationSpec = spring(),
-                        label = "navPill"
-                    )
-                    val contentColor by animateColorAsState(
-                        targetValue = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                        animationSpec = spring(),
-                        label = "navTint"
-                    )
-                    val iconScale by animateFloatAsState(
-                        targetValue = if (selected) 1.09f else 1f,
-                        animationSpec = MotionTokens.popSpring(),
-                        label = "navIconScale"
-                    )
-                    Column(
+                val tabWidth = maxWidth / navTabs.size
+                val tabWidthPx = with(LocalDensity.current) { tabWidth.toPx() }
+                val indicatorOffsetPx by animateFloatAsState(
+                    targetValue = selectedIndex * tabWidthPx,
+                    animationSpec = MotionTokens.adaptiveSpring(reduceMotion),
+                    label = "floatingNavPillX"
+                )
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(IntrinsicSize.Min)
+                ) {
+                    // Sliding capsule pill indicator
+                    Box(
                         modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp)
+                            .graphicsLayer { translationX = indicatorOffsetPx }
+                            .width(tabWidth)
+                            .fillMaxHeight()
+                            .padding(horizontal = 2.dp)
                             .clip(RoundedCornerShape(50.dp))
-                            .background(pillColor)
-                            .clickable { onNavigate(tab.route) }
-                            .padding(horizontal = 4.dp, vertical = 8.dp)
-                            .testTag(tab.tag),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
+                            .background(MaterialTheme.colorScheme.primaryContainer)
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(
-                            imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                            contentDescription = tab.labelSelector(strings),
-                            tint = contentColor,
-                            modifier = Modifier
-                                .size(22.dp)
-                                .graphicsLayer {
-                                    scaleX = iconScale
-                                    scaleY = iconScale
-                                }
-                        )
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            text = tab.labelSelector(strings),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = contentColor,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        navTabs.forEach { tab ->
+                            val selected = currentRoute::class == tab.route::class
+                            val interactionSource = remember { MutableInteractionSource() }
+                            val contentColor by animateColorAsState(
+                                targetValue = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                animationSpec = MotionTokens.adaptiveSpring(reduceMotion),
+                                label = "navTint"
+                            )
+                            val iconScale by animateFloatAsState(
+                                targetValue = if (selected && !reduceMotion) 1.09f else 1f,
+                                animationSpec = if (reduceMotion) MotionTokens.adaptiveSpring(true) else MotionTokens.iosPopSpring(),
+                                label = "navIconScale"
+                            )
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .clip(RoundedCornerShape(50.dp))
+                                    .clickable(interactionSource = interactionSource, indication = null) {
+                                        if (!selected) haptics.tick()
+                                        onNavigate(tab.route)
+                                    }
+                                    .pressScale(interactionSource, pressedScale = 0.94f)
+                                    .padding(horizontal = 4.dp, vertical = 8.dp)
+                                    .testTag(tab.tag),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center
+                            ) {
+                                Icon(
+                                    imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                    contentDescription = tab.labelSelector(strings),
+                                    tint = contentColor,
+                                    modifier = Modifier
+                                        .size(22.dp)
+                                        .graphicsLayer {
+                                            scaleX = iconScale
+                                            scaleY = iconScale
+                                        }
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = tab.labelSelector(strings),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = contentColor,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -520,6 +577,9 @@ fun ThemeQuickToggleIcon(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val reduceMotion = LocalReduceMotion.current
+    val haptics = rememberIosHaptic()
+    val interactionSource = remember { MutableInteractionSource() }
     val icon = when (themeMode) {
         ThemeScheduleMode.AUTO_SCHEDULE -> Icons.Rounded.Schedule
         ThemeScheduleMode.DARK -> Icons.Rounded.DarkMode
@@ -527,15 +587,34 @@ fun ThemeQuickToggleIcon(
         ThemeScheduleMode.SYSTEM -> if (isDarkNow) Icons.Rounded.DarkMode else Icons.Rounded.LightMode
     }
     IconButton(
-        onClick = onClick,
-        modifier = modifier.testTag("theme_quick_toggle")
+        onClick = {
+            haptics.tick()
+            onClick()
+        },
+        interactionSource = interactionSource,
+        modifier = modifier
+            .pressScale(interactionSource, pressedScale = 0.92f)
+            .testTag("theme_quick_toggle")
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = "Pengaturan tema otomatis",
-            tint = MaterialTheme.colorScheme.onBackground,
-            modifier = Modifier.size(22.dp)
-        )
+        AnimatedContent(
+            targetState = icon,
+            transitionSpec = {
+                if (reduceMotion) {
+                    fadeIn(tween(MotionTokens.REDUCED_MS)) togetherWith fadeOut(tween(MotionTokens.REDUCED_MS))
+                } else {
+                    (scaleIn(MotionTokens.iosPopSpring(), initialScale = 0.72f) + fadeIn(tween(140))) togetherWith
+                        (scaleOut(targetScale = 0.72f) + fadeOut(tween(100)))
+                }
+            },
+            label = "themeQuickToggleIcon"
+        ) { targetIcon ->
+            Icon(
+                imageVector = targetIcon,
+                contentDescription = "Pengaturan tema otomatis",
+                tint = MaterialTheme.colorScheme.onBackground,
+                modifier = Modifier.size(22.dp)
+            )
+        }
     }
 }
 
@@ -952,8 +1031,13 @@ fun DuplicateReviewSheet(
                                                 style = MaterialTheme.typography.titleSmall,
                                                 color = MaterialTheme.colorScheme.onSurface
                                             )
+                                            val chLabel = if (cand.totalChapters > 0L) {
+                                                if (strings.langCode == "en") "${cand.totalChapters} ch" else "${cand.totalChapters} bab"
+                                            } else {
+                                                if (strings.langCode == "en") "Check on open" else "Cek saat dibuka"
+                                            }
                                             Text(
-                                                "${cand.totalChapters} bab · ${formatRelativeTime(cand.lastUpdatedMillis, strings.langCode)}",
+                                                "$chLabel · ${formatRelativeTime(cand.lastUpdatedMillis, strings.langCode)}",
                                                 style = MaterialTheme.typography.bodySmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                                             )
@@ -1110,7 +1194,9 @@ fun SettingsBottomSheet(
     sources: List<ManhwaSource> = emptyList(),
     liveProbeResult: SourceDiagnosticProbeResult? = null,
     onRunLiveSourceTest: (ManhwaSource) -> Unit = {},
-    onOpenSourceWebView: (ManhwaSource) -> Unit = {}
+    onOpenSourceWebView: (ManhwaSource) -> Unit = {},
+    onLowPerformanceModeChange: (Boolean) -> Unit = {},
+    onReducedMotionModeChange: (Boolean) -> Unit = {}
 ) {
     val isEn = prefs.appLanguage == "en"
     var fontSizeInput by remember(prefs.readerFontSizeSp.toInt()) {
@@ -1233,7 +1319,7 @@ fun SettingsBottomSheet(
                         )
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text("Pagi", style = MaterialTheme.typography.bodySmall, modifier = Modifier.width(48.dp))
-                            Slider(
+                            IosSlider(
                                 value = prefs.dayStartHour.toFloat(),
                                 onValueChange = { onScheduleHoursChange(it.toInt(), prefs.nightStartHour) },
                                 valueRange = 4f..10f,
@@ -1243,7 +1329,7 @@ fun SettingsBottomSheet(
                         }
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text("Malam", style = MaterialTheme.typography.bodySmall, modifier = Modifier.width(48.dp))
-                            Slider(
+                            IosSlider(
                                 value = prefs.nightStartHour.toFloat(),
                                 onValueChange = { onScheduleHoursChange(prefs.dayStartHour, it.toInt()) },
                                 valueRange = 16f..22f,
@@ -1293,7 +1379,7 @@ fun SettingsBottomSheet(
                         .testTag("settings_font_size_input")
                 )
             }
-            Slider(
+            IosSlider(
                 value = prefs.readerFontSizeSp,
                 onValueChange = { next ->
                     fontSizeInput = next.toInt().toString()
@@ -1312,24 +1398,11 @@ fun SettingsBottomSheet(
                 text = "Latar Halaman Baca",
                 style = MaterialTheme.typography.titleSmall
             )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                ReaderSurfaceMode.entries.forEach { surface ->
-                    FilterChip(
-                        selected = prefs.readerSurfaceMode == surface,
-                        onClick = { onSurfaceModeChange(surface) },
-                        shape = RoundedCornerShape(50.dp),
-                        label = { Text(surface.label, style = MaterialTheme.typography.labelSmall, maxLines = 1) },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                            selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
-                        ),
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-            }
+            IosSegmentedPill(
+                options = ReaderSurfaceMode.entries.map { IosSegmentOption(it, it.label) },
+                selectedValue = prefs.readerSurfaceMode,
+                onSelect = onSurfaceModeChange
+            )
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.6f))
 
@@ -1403,37 +1476,16 @@ fun SettingsBottomSheet(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Button(
+                        IosMorphActionButton(
+                            label = if (isEn) "Check Now" else "Cek Update Sekarang",
+                            loadingLabel = if (isEn) "Checking..." else "Memeriksa...",
+                            phase = if (isCheckingUpdate) IosButtonPhase.LOADING else IosButtonPhase.IDLE,
+                            icon = Icons.Rounded.Refresh,
                             onClick = onCheckForUpdate,
-                            enabled = !isCheckingUpdate,
-                            shape = RoundedCornerShape(50.dp),
                             modifier = Modifier
                                 .weight(1f)
-                                .height(48.dp)
                                 .testTag("settings_check_update_button")
-                        ) {
-                            if (isCheckingUpdate) {
-                                CircularProgressIndicator(
-                                    strokeWidth = 2.dp,
-                                    color = MaterialTheme.colorScheme.onPrimary,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            } else {
-                                Icon(
-                                    imageVector = Icons.Rounded.Refresh,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = if (isCheckingUpdate) {
-                                    if (isEn) "Checking..." else "Memeriksa..."
-                                } else {
-                                    if (isEn) "Check Now" else "Cek Update Sekarang"
-                                }
-                            )
-                        }
+                        )
                     }
 
                     if (!updateStatusMessage.isNullOrBlank()) {
@@ -1960,91 +2012,128 @@ fun SettingsBottomSheet(
                 }
             }
 
-            // Collapsible "Cara Kerja Aplikasi" Guideline Card
-            var howItWorksExpanded by remember { mutableStateOf(false) }
+            // Optional Low Performance Mode toggle (disables background Headless WebView for emulators/low-RAM phones)
             Surface(
                 shape = RoundedCornerShape(18.dp),
                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 52.dp)
-                            .clickable { howItWorksExpanded = !howItWorksExpanded }
-                            .padding(horizontal = 14.dp, vertical = 10.dp)
-                            .testTag("settings_how_it_works_toggle"),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 56.dp)
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.MenuBook,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Text(
-                                text = if (isEn) "How This App Works" else "Cara Kerja Aplikasi",
-                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                        }
                         Text(
-                            text = if (howItWorksExpanded) {
-                                if (isEn) "Hide" else "Tutup"
+                            text = if (isEn) "Low Performance Mode" else "Hemat Performa",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = if (isEn) {
+                                "API only — disables background Headless WebView to keep emulators and low-RAM phones smooth."
                             } else {
-                                if (isEn) "Read" else "Lihat"
+                                "Hanya jalur API — mematikan WebView latar agar emulator dan HP RAM kecil tetap mulus."
                             },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    AnimatedVisibility(visible = howItWorksExpanded) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(start = 14.dp, end = 14.dp, bottom = 14.dp)
-                                .testTag("settings_how_it_works_panel"),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
-                            val guideItems = if (isEn) {
-                                listOf(
-                                    "Fast API + Single Headless WebView Queue" to "Titles and chapters load via fast APIs first. When a site blocks API calls or returns 404, one reusable hidden WebView queues requests sequentially while blocking images, fonts, video, and ads to keep RAM light.",
-                                    "Local-First Storage" to "Batch-fetched catalog data is stored directly on your device so browsing feels instant and saves cloud quota.",
-                                    "On-Device Smart Filtering (No Cloud AI)" to "A lightweight local scoring filter removes ads, novels, promo banners, and links from unrelated sidebar comics so chapter lists stay in order.",
-                                    "Paid Chapters Hidden & Auto Re-Checked" to "Paid or early-access chapters are hidden from your list instead of cluttering it. The app remembers when they unlock and re-checks automatically on reload or release date."
-                                )
+                    IosSwitch(
+                        checked = prefs.lowPerformanceMode,
+                        onCheckedChange = onLowPerformanceModeChange,
+                        modifier = Modifier.testTag("settings_low_perf_switch")
+                    )
+                }
+            }
+
+            // Reduced Motion Toggle Card (auto-honors Android system animator scale == 0 too)
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 56.dp)
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = if (isEn) "Reduce Motion" else "Animasi Ringan / Kurangi Gerak",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = if (isEn) {
+                                "Replaces spring slides with instant fades for low-spec phones and motion comfort."
                             } else {
-                                listOf(
-                                    "API Cepat + Antrean 1 Headless WebView" to "Judul dan bab selalu diambil lewat jalur API tercepat dulu. Bila situs menutup API atau error 404, 1 WebView tersembunyi dipakai bergantian sambil memblokir gambar, font, video, dan iklan agar RAM tetap lega.",
-                                    "Simpan Lokal Super Cepat" to "Hasil pengambilan massal (misalnya 50 judul) langsung disimpan di perangkat agar jelajah terasa instan dan hemat kuota.",
-                                    "Filter Cerdas Lokal Tanpa Kuota AI" to "Penyaring statistik ringan di perangkat otomatis membuang iklan, novel, gambar promo, dan tautan seri lain dari menu samping sehingga urutan bab tetap rapi.",
-                                    "Bab Berbayar Disembunyikan & Cek Ulang" to "Bab berbayar atau akses awal tidak dimasukkan ke daftar baca agar tidak membingungkan. Aplikasi mencatat jadwal gratisnya dan otomatis mengecek ulang saat tanggal rilis tiba atau saat kamu memuat ulang halaman detail."
-                                )
-                            }
-                            guideItems.forEachIndexed { idx, (heading, body) ->
-                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    Text(
-                                        text = "${idx + 1}. $heading",
-                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    )
-                                    Text(
-                                        text = body,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-                        }
+                                "Mengganti animasi geser pegas dengan transisi instan untuk HP ringan & kenyamanan mata."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    IosSwitch(
+                        checked = prefs.reducedMotionMode,
+                        onCheckedChange = onReducedMotionModeChange,
+                        modifier = Modifier.testTag("settings_reduced_motion_switch")
+                    )
+                }
+            }
+
+            // Collapsible "Cara Kerja Aplikasi" Guideline Card
+            var howItWorksExpanded by remember { mutableStateOf(false) }
+            IosExpandableCard(
+                title = if (isEn) "How This App Works" else "Cara Kerja Aplikasi",
+                expanded = howItWorksExpanded,
+                onToggle = { howItWorksExpanded = !howItWorksExpanded },
+                leadingIcon = Icons.AutoMirrored.Rounded.MenuBook,
+                headerTestTag = "settings_how_it_works_toggle",
+                contentTestTag = "settings_how_it_works_panel"
+            ) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+                val guideItems = if (isEn) {
+                    listOf(
+                        "Fast API + Single Headless WebView Queue" to "Titles and chapters load via fast APIs first. When a site blocks API calls or returns 404, one reusable hidden WebView queues requests sequentially while blocking images, fonts, video, and ads to keep RAM light.",
+                        "Local-First Storage" to "Batch-fetched catalog data is stored directly on your device so browsing feels instant and saves cloud quota.",
+                        "On-Device Smart Filtering (No Cloud AI)" to "A lightweight local scoring filter removes ads, novels, promo banners, and links from unrelated sidebar comics so chapter lists stay in order.",
+                        "Paid Chapters Hidden & Auto Re-Checked" to "Paid or early-access chapters are hidden from your list instead of cluttering it. The app remembers when they unlock and re-checks automatically on reload or release date."
+                    )
+                } else {
+                    listOf(
+                        "API Cepat + Antrean 1 Headless WebView" to "Judul dan bab selalu diambil lewat jalur API tercepat dulu. Bila situs menutup API atau error 404, 1 WebView tersembunyi dipakai bergantian sambil memblokir gambar, font, video, dan iklan agar RAM tetap lega.",
+                        "Simpan Lokal Super Cepat" to "Hasil pengambilan massal (misalnya 50 judul) langsung disimpan di perangkat agar jelajah terasa instan dan hemat kuota.",
+                        "Filter Cerdas Lokal Tanpa Kuota AI" to "Penyaring statistik ringan di perangkat otomatis membuang iklan, novel, gambar promo, dan tautan seri lain dari menu samping sehingga urutan bab tetap rapi.",
+                        "Bab Berbayar Disembunyikan & Cek Ulang" to "Bab berbayar atau akses awal tidak dimasukkan ke daftar baca agar tidak membingungkan. Aplikasi mencatat jadwal gratisnya dan otomatis mengecek ulang saat tanggal rilis tiba atau saat kamu memuat ulang halaman detail."
+                    )
+                }
+                guideItems.forEachIndexed { idx, (heading, body) ->
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "${idx + 1}. $heading",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = body,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
             }
@@ -2156,6 +2245,90 @@ fun DeleteAllReadingsDialog(
                     .testTag("delete_all_cancel_button")
             ) {
                 Text(if (isEn) "Cancel" else "Batal")
+            }
+        }
+    )
+}
+
+@Composable
+fun ConfirmDeleteManhwaDialog(
+    title: String,
+    isEn: Boolean = false,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val haptics = rememberIosHaptic()
+    val confirmInteraction = remember { MutableInteractionSource() }
+    val cancelInteraction = remember { MutableInteractionSource() }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(28.dp),
+        icon = {
+            Icon(
+                imageVector = Icons.Rounded.DeleteOutline,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.error,
+                modifier = Modifier.size(28.dp)
+            )
+        },
+        title = {
+            Text(
+                text = if (title.isNotBlank()) {
+                    if (isEn) "Delete \"$title\"?" else "Hapus \"$title\"?"
+                } else {
+                    if (isEn) "Delete reading?" else "Hapus bacaan?"
+                },
+                style = MaterialTheme.typography.titleLarge,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        },
+        text = {
+            Text(
+                text = if (isEn) {
+                    "Are you sure you want to delete it?"
+                } else {
+                    "Apakah kamu benar-benar ingin menghapusnya?"
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.testTag("detail_delete_confirm_message")
+            )
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    haptics.confirm()
+                    onConfirm()
+                },
+                interactionSource = confirmInteraction,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.error,
+                    contentColor = MaterialTheme.colorScheme.onError
+                ),
+                shape = RoundedCornerShape(50.dp),
+                modifier = Modifier
+                    .height(48.dp)
+                    .pressScale(confirmInteraction, pressedScale = 0.95f)
+                    .testTag("detail_delete_confirm_button")
+            ) {
+                Text(if (isEn) "Yes" else "Ya")
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = {
+                    haptics.tick()
+                    onDismiss()
+                },
+                interactionSource = cancelInteraction,
+                shape = RoundedCornerShape(50.dp),
+                modifier = Modifier
+                    .height(48.dp)
+                    .pressScale(cancelInteraction, pressedScale = 0.95f)
+                    .testTag("detail_delete_cancel_button")
+            ) {
+                Text(if (isEn) "No" else "Tidak")
             }
         }
     )

@@ -11,6 +11,8 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.click
+import androidx.compose.ui.test.swipeLeft
+import androidx.compose.ui.test.swipeRight
 import com.example.core.AppStrings
 import com.example.core.FirebaseInitStatus
 import com.example.core.LocalAppStrings
@@ -87,28 +89,46 @@ class ReaderPolishAndDeckUiTest {
     }
 
     @Test
-    fun continueReadingDeck_multipleItems_rendersStackedDeckAndAdvances() {
+    fun continueReadingDeck_multipleItems_rendersCenteredCarouselWithoutNextButton_andSwipesBidirectionally() {
         val items = listOf(
             ReadingProgress(manhwaId = "m1", manhwaTitle = "Series One", chapterTitle = "Chapter 10", lastPageIndex = 1, totalPages = 10),
             ReadingProgress(manhwaId = "m2", manhwaTitle = "Series Two", chapterTitle = "Chapter 22", lastPageIndex = 2, totalPages = 12),
             ReadingProgress(manhwaId = "m3", manhwaTitle = "Series Three", chapterTitle = "Chapter 5", lastPageIndex = 0, totalPages = 8)
         )
+        var resumedId = ""
         composeRule.setContent {
             HalamanTheme(darkTheme = true) {
                 ContinueReadingDeck(
                     progressList = items,
                     sourceNameFor = { "Luacomic" },
                     langCode = "id",
-                    onResume = {}
+                    onResume = { resumedId = it.manhwaId }
                 )
             }
         }
         composeRule.onNodeWithTag("continue_stacked_deck").assertIsDisplayed()
+        composeRule.onNodeWithTag("continue_pager").assertIsDisplayed()
+        composeRule.onNodeWithTag("continue_deck_indicator_row").assertIsDisplayed()
+        composeRule.onNodeWithTag("continue_deck_next_button").assertDoesNotExist()
         composeRule.onNodeWithText("1/3").assertIsDisplayed()
-        composeRule.onNodeWithTag("continue_deck_next_button").performClick()
-        composeRule.mainClock.advanceTimeBy(400L)
+
+        // Tap active centered card to resume
+        composeRule.onNodeWithTag("continue_card_m1").performClick()
+        assertEquals("m1", resumedId)
+
+        // Natural swipe left across centered card advances to 2/3
+        composeRule.onNodeWithTag("continue_pager").performTouchInput {
+            swipeLeft(startX = width * 0.82f, endX = width * 0.12f, durationMillis = 100L)
+        }
         composeRule.waitForIdle()
         composeRule.onNodeWithText("2/3").assertIsDisplayed()
+
+        // Natural swipe right across centered card returns to 1/3
+        composeRule.onNodeWithTag("continue_pager").performTouchInput {
+            swipeRight(startX = width * 0.18f, endX = width * 0.88f, durationMillis = 100L)
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("1/3").assertIsDisplayed()
     }
 
     @Test

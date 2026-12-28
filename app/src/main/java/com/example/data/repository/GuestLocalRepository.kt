@@ -292,6 +292,30 @@ class GuestLocalRepository(
         Result.failure(e)
     }
 
+    suspend fun updateManhwaDetailMetadata(
+        manhwaId: String,
+        synopsis: String? = null,
+        totalChapters: Long? = null
+    ): Result<Unit> = try {
+        val existing = guestDao.getManhwa(manhwaId)
+        if (existing != null) {
+            val nextSyn = synopsis?.trim().takeIf { !it.isNullOrBlank() } ?: existing.synopsis
+            val nextCh = totalChapters?.takeIf { it > 0L && it >= existing.totalChapters } ?: existing.totalChapters
+            if (nextSyn != existing.synopsis || nextCh != existing.totalChapters) {
+                guestDao.upsertManhwa(
+                    existing.copy(
+                        synopsis = nextSyn,
+                        totalChapters = nextCh,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+            }
+        }
+        Result.success(Unit)
+    } catch (e: Exception) {
+        Result.failure(e)
+    }
+
     suspend fun addPageBookmark(
         manhwa: ManhwaItem,
         chapterId: String,

@@ -149,7 +149,8 @@ object WebViewRequestFilter {
  * resets to about:blank between URLs, and destroys the WebView once the queue completes.
  */
 class AndroidHeadlessWebViewProvider(
-    context: Context
+    context: Context,
+    private val isLowPerformanceEnabled: () -> Boolean = { false }
 ) : WebViewSnapshotProvider {
     private val appContext = context.applicationContext
 
@@ -244,7 +245,7 @@ class AndroidHeadlessWebViewProvider(
         val validUrls = urls.filter {
             it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)
         }
-        if (validUrls.isEmpty()) return emptyList()
+        if (validUrls.isEmpty() || isLowPerformanceEnabled()) return emptyList()
 
         return captureMutex.withLock {
             withContext(Dispatchers.Main.immediate) {
@@ -258,7 +259,9 @@ class AndroidHeadlessWebViewProvider(
                 try {
                     val created = WebView(appContext).apply {
                         visibility = View.GONE
-                        layout(0, 0, 1080, 1920)
+                        layout(0, 0, 1, 1) // Lightweight 1x1 offscreen surface to avoid software framebuffer lag
+                        onResume()
+                        resumeTimers()
                         settings.javaScriptEnabled = true
                         settings.domStorageEnabled = true
                         settings.loadsImagesAutomatically = false
@@ -355,9 +358,14 @@ class AndroidHeadlessWebViewProvider(
                             snapshot
                         }
 
-                        // Clear DOM/memory between queued items while keeping the single WebView warm
+                        // Clear DOM, navigation history, and form buffers between queued items while keeping the single WebView warm
                         created.stopLoading()
                         created.loadUrl("about:blank")
+                        created.clearHistory()
+                        created.clearFormData()
+                        if ((index + 1) % 10 == 0) {
+                            created.clearCache(false)
+                        }
 
                         if (snap != null) {
                             results.add(snap)
@@ -379,6 +387,11 @@ class AndroidHeadlessWebViewProvider(
                     webView?.apply {
                         stopLoading()
                         loadUrl("about:blank")
+                        clearHistory()
+                        clearFormData()
+                        onPause()
+                        pauseTimers()
+                        removeAllViews()
                         destroy()
                     }
                 }

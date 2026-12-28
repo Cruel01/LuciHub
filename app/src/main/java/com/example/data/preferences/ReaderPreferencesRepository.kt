@@ -40,6 +40,8 @@ class ReaderPreferencesRepository(private val context: Context) {
         val AUTO_SCROLL_SPEED = intPreferencesKey("auto_scroll_speed_px_per_sec")
         val PROGRESS_LINE_POSITION = stringPreferencesKey("progress_line_position")
         val READER_READING_MODE = stringPreferencesKey("reader_reading_mode")
+        val LOW_PERFORMANCE_MODE = booleanPreferencesKey("low_performance_mode")
+        val REDUCED_MOTION_MODE = booleanPreferencesKey("reduced_motion_mode")
     }
 
     private val searchHistorySep = "|||"
@@ -76,7 +78,9 @@ class ReaderPreferencesRepository(private val context: Context) {
             continuousReading = prefs[Keys.CONTINUOUS_READING] ?: false,
             autoScrollSpeedPxPerSec = (prefs[Keys.AUTO_SCROLL_SPEED] ?: 180).coerceIn(60, 420),
             progressLinePosition = ProgressLinePosition.fromRaw(prefs[Keys.PROGRESS_LINE_POSITION]),
-            readingMode = ReaderReadingMode.fromRaw(prefs[Keys.READER_READING_MODE])
+            readingMode = ReaderReadingMode.fromRaw(prefs[Keys.READER_READING_MODE]),
+            lowPerformanceMode = prefs[Keys.LOW_PERFORMANCE_MODE] ?: false,
+            reducedMotionMode = prefs[Keys.REDUCED_MOTION_MODE] ?: false
         )
     }
 
@@ -121,6 +125,14 @@ class ReaderPreferencesRepository(private val context: Context) {
         context.halamanDataStore.edit { it[Keys.READER_READING_MODE] = mode.name }
     }
 
+    suspend fun setLowPerformanceMode(enabled: Boolean) {
+        context.halamanDataStore.edit { it[Keys.LOW_PERFORMANCE_MODE] = enabled }
+    }
+
+    suspend fun setReducedMotionMode(enabled: Boolean) {
+        context.halamanDataStore.edit { it[Keys.REDUCED_MOTION_MODE] = enabled }
+    }
+
     suspend fun applyBackupPreferences(prefs: ReaderPreferences) {
         val safeLang = if (prefs.appLanguage.equals("en", ignoreCase = true)) "en" else "id"
         context.halamanDataStore.edit {
@@ -135,6 +147,8 @@ class ReaderPreferencesRepository(private val context: Context) {
             it[Keys.AUTO_SCROLL_SPEED] = prefs.autoScrollSpeedPxPerSec.coerceIn(60, 420)
             it[Keys.PROGRESS_LINE_POSITION] = prefs.progressLinePosition.name
             it[Keys.READER_READING_MODE] = prefs.readingMode.name
+            it[Keys.LOW_PERFORMANCE_MODE] = prefs.lowPerformanceMode
+            it[Keys.REDUCED_MOTION_MODE] = prefs.reducedMotionMode
         }
     }
 

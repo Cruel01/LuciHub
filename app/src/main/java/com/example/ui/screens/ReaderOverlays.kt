@@ -15,6 +15,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -100,6 +101,10 @@ import com.example.data.model.ChapterSummary
 import com.example.data.model.ProgressLinePosition
 import com.example.data.model.ReaderPreferences
 import com.example.data.model.ReaderReadingMode
+import com.example.ui.components.IosSlider
+import com.example.ui.components.IosSwitch
+import com.example.ui.components.pressScale
+import com.example.ui.components.rememberIosHaptic
 
 private const val READER_WEBVIEW_USER_AGENT = NetworkImageLoader.CHROME_MOBILE_UA
 
@@ -461,7 +466,7 @@ internal fun ReaderSettingsSheet(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        Switch(
+                        IosSwitch(
                             checked = prefs.continuousReading,
                             onCheckedChange = onToggleContinuousReading,
                             modifier = Modifier.testTag("reader_continuous_switch")
@@ -497,15 +502,20 @@ internal fun ReaderSettingsSheet(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
+                            val autoScrollInteraction = remember { MutableInteractionSource() }
+                            val haptics = rememberIosHaptic()
                             Button(
                                 onClick = {
+                                    haptics.confirm()
                                     onToggleAutoScroll()
                                     if (!isAutoScrolling) onDismiss()
                                 },
+                                interactionSource = autoScrollInteraction,
                                 shape = RoundedCornerShape(50.dp),
                                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
                                 modifier = Modifier
                                     .heightIn(min = 48.dp)
+                                    .pressScale(autoScrollInteraction, pressedScale = 0.95f)
                                     .testTag("reader_settings_autoscroll_button")
                             ) {
                                 Icon(
@@ -528,7 +538,7 @@ internal fun ReaderSettingsSheet(
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
-                            Slider(
+                            IosSlider(
                                 value = prefs.autoScrollSpeedPxPerSec.toFloat(),
                                 onValueChange = { onAutoScrollSpeedChange(it.toInt()) },
                                 valueRange = 60f..420f,

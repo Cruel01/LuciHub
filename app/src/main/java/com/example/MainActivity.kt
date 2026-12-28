@@ -65,10 +65,12 @@ import com.example.ui.components.BulkGetResultDialog
 import com.example.ui.components.DuplicateReviewSheet
 import com.example.ui.components.FetchConfirmationDialog
 import com.example.ui.components.FloatingBottomNavBar
+import com.example.ui.components.LocalReduceMotion
 import com.example.ui.components.MotionTokens
 import com.example.ui.components.SettingsBottomSheet
 import com.example.ui.components.SourceVerificationWebViewDialog
 import com.example.ui.components.UpdateAvailableDialog
+import com.example.ui.components.isSystemReduceMotionEnabled
 import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.DetailScreen
 import com.example.ui.screens.ExplorerScreen
@@ -221,6 +223,8 @@ private fun HalamanAuthenticatedApp(
     val state by vm.uiState.collectAsStateWithLifecycle()
     val detailChapters by vm.detailChapters.collectAsStateWithLifecycle()
     val detailResume by vm.detailResume.collectAsStateWithLifecycle()
+    val hydratedSynopsis by vm.hydratedDetailSynopsis.collectAsStateWithLifecycle()
+    val detailSynopsisLoading by vm.detailSynopsisLoading.collectAsStateWithLifecycle()
     val readerState by vm.readerState.collectAsStateWithLifecycle()
     val lastSyncDiagnostics by vm.lastSyncDiagnostics.collectAsStateWithLifecycle()
     val liveProbeResult by vm.liveProbeResult.collectAsStateWithLifecycle()
@@ -355,8 +359,14 @@ private fun HalamanAuthenticatedApp(
         BackHandler { currentRoute = ScreenRoute.Home }
     }
 
+    val systemReduceMotion = remember(context) { isSystemReduceMotionEnabled(context) }
+    val reduceMotion = systemReduceMotion || state.preferences.reducedMotionMode
+
     HalamanTheme(darkTheme = isDarkNow) {
-        CompositionLocalProvider(LocalAppStrings provides AppStrings.forCode(state.preferences.appLanguage)) {
+        CompositionLocalProvider(
+            LocalAppStrings provides AppStrings.forCode(state.preferences.appLanguage),
+            LocalReduceMotion provides reduceMotion
+        ) {
             Scaffold(
                 contentWindowInsets = WindowInsets(0),
                 snackbarHost = {
@@ -382,13 +392,13 @@ private fun HalamanAuthenticatedApp(
                             val fromTab = tabOrder(initialState)
                             val toTab = tabOrder(targetState)
                             if (fromTab >= 0 && toTab >= 0 && fromTab != toTab) {
-                                MotionTokens.tabTransition(forward = toTab > fromTab)
+                                MotionTokens.tabTransition(forward = toTab > fromTab, reduceMotion = reduceMotion)
                             } else if (targetState is ScreenRoute.Detail || targetState is ScreenRoute.Reader) {
-                                MotionTokens.modalEnterTransition() togetherWith fadeOut(tween(MotionTokens.INSTANT_MS))
+                                MotionTokens.iosPushTransition(reduceMotion = reduceMotion)
                             } else if (initialState is ScreenRoute.Detail || initialState is ScreenRoute.Reader) {
-                                fadeIn(tween(MotionTokens.QUICK_MS)) togetherWith MotionTokens.modalExitTransition()
+                                MotionTokens.iosPopTransition(reduceMotion = reduceMotion)
                             } else {
-                                fadeIn(tween(MotionTokens.INSTANT_MS)) togetherWith fadeOut(tween(MotionTokens.INSTANT_MS))
+                                fadeIn(tween(MotionTokens.REDUCED_MS)) togetherWith fadeOut(tween(MotionTokens.REDUCED_MS))
                             }
                         },
                         contentKey = { route ->
@@ -568,7 +578,9 @@ private fun HalamanAuthenticatedApp(
                                     batchDownload = state.batchDownload,
                                     onDownloadChaptersBatch = vm::downloadChaptersBatch,
                                     onCancelBatchDownload = vm::cancelBatchDownload,
-                                    onUpdateReadingStatus = vm::updateReadingStatus
+                                    onUpdateReadingStatus = vm::updateReadingStatus,
+                                    hydratedSynopsis = hydratedSynopsis,
+                                    synopsisLoading = detailSynopsisLoading
                                 )
                             }
                         }
@@ -600,8 +612,16 @@ private fun HalamanAuthenticatedApp(
 
                     AnimatedVisibility(
                         visible = showNavBar,
-                        enter = slideInVertically(tween(MotionTokens.QUICK_MS)) { it } + fadeIn(tween(MotionTokens.QUICK_MS)),
-                        exit = slideOutVertically(tween(MotionTokens.INSTANT_MS)) { it } + fadeOut(tween(MotionTokens.INSTANT_MS)),
+                        enter = if (reduceMotion) {
+                            fadeIn(tween(MotionTokens.REDUCED_MS))
+                        } else {
+                            slideInVertically(MotionTokens.iosFluidSpring()) { it } + fadeIn(tween(MotionTokens.QUICK_MS))
+                        },
+                        exit = if (reduceMotion) {
+                            fadeOut(tween(MotionTokens.REDUCED_MS))
+                        } else {
+                            slideOutVertically(MotionTokens.iosSpring()) { it } + fadeOut(tween(MotionTokens.INSTANT_MS))
+                        },
                         modifier = Modifier.align(Alignment.BottomCenter)
                     ) {
                         FloatingBottomNavBar(
@@ -650,7 +670,9 @@ private fun HalamanAuthenticatedApp(
                     sources = state.sources,
                     liveProbeResult = liveProbeResult,
                     onRunLiveSourceTest = vm::runLiveSourceDiagnostic,
-                    onOpenSourceWebView = { src -> probeWebViewSource = src }
+                    onOpenSourceWebView = { src -> probeWebViewSource = src },
+                    onLowPerformanceModeChange = vm::setLowPerformanceMode,
+                    onReducedMotionModeChange = vm::setReducedMotionMode
                 )
             }
 

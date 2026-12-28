@@ -9,8 +9,10 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -121,8 +123,11 @@ import androidx.compose.material.icons.rounded.Link
 import androidx.compose.foundation.layout.heightIn
 import com.example.core.WebViewCookieBridge
 import com.example.ui.components.ImportSeriesByUrlDialog
+import com.example.ui.components.IosSwitch
 import com.example.ui.components.SourceBadgePill
 import com.example.ui.components.SourceVerificationWebViewDialog
+import com.example.ui.components.pressScale
+import com.example.ui.components.rememberIosHaptic
 import com.example.ui.components.staggeredEntrance
 import com.example.viewmodel.HalamanUiState
 
@@ -443,6 +448,8 @@ fun ExplorerScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         // Compact Filter pill button with animated active badge
+                        val filterBtnInteraction = remember { MutableInteractionSource() }
+                        val haptics = rememberIosHaptic()
                         Surface(
                             shape = RoundedCornerShape(50.dp),
                             color = if (activeFilterCount > 0) MaterialTheme.colorScheme.primaryContainer
@@ -454,8 +461,15 @@ fun ExplorerScreen(
                             ),
                             modifier = Modifier
                                 .height(48.dp)
+                                .pressScale(filterBtnInteraction, pressedScale = 0.95f)
                                 .clip(RoundedCornerShape(50.dp))
-                                .clickable { showFilterSheet = true }
+                                .clickable(
+                                    interactionSource = filterBtnInteraction,
+                                    indication = LocalIndication.current
+                                ) {
+                                    haptics.tick()
+                                    showFilterSheet = true
+                                }
                                 .testTag("open_filter_grid_button")
                         ) {
                             Row(
@@ -1013,7 +1027,7 @@ fun ExplorerScreen(
                             )
                         }
                     }
-                } else {
+                } else if (filteredLibrary.isEmpty()) {
                     item {
                         Surface(
                             shape = RoundedCornerShape(20.dp),
@@ -1025,54 +1039,18 @@ fun ExplorerScreen(
                         ) {
                             Column(
                                 modifier = Modifier.padding(16.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
                                 Text(
-                                    text = "Belum ditemukan di 6 situs scanlation",
-                                    style = MaterialTheme.typography.titleSmall
+                                    text = "Belum ditemukan hasil untuk \"${state.searchQuery.trim()}\"",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface
                                 )
-                                state.smartSearchStatuses.forEach { st ->
-                                    val matchingSrc = sortedSources.firstOrNull {
-                                        it.name.equals(st.sourceName, ignoreCase = true)
-                                    }
-                                    val canVerify = !st.success && matchingSrc != null &&
-                                        !matchingSrc.baseUrl.contains("api.mangadex.org", ignoreCase = true)
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        Text(
-                                            text = "${st.sourceName}: ${if (st.success) "0 hasil" else st.message}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = if (st.success) MaterialTheme.colorScheme.onSurfaceVariant
-                                            else MaterialTheme.colorScheme.error,
-                                            maxLines = 2,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        if (canVerify && matchingSrc != null) {
-                                            TextButton(
-                                                onClick = {
-                                                    webViewVerifyTarget = Triple(
-                                                        matchingSrc.name,
-                                                        matchingSrc.baseUrl,
-                                                        true
-                                                    )
-                                                },
-                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                                                modifier = Modifier
-                                                    .heightIn(min = 48.dp)
-                                                    .testTag("smart_status_verify_${matchingSrc.id}")
-                                            ) {
-                                                Text(
-                                                    text = "Verifikasi",
-                                                    style = MaterialTheme.typography.labelSmall
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = "Coba kata kunci lain atau masukkan tautan seri langsung.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                                 OutlinedButton(
                                     onClick = {
                                         importInitialUrl = ""
@@ -2135,7 +2113,7 @@ private fun ManageSourcesSheet(
                                 )
                             }
                         }
-                        Switch(
+                        IosSwitch(
                             checked = src.enabled,
                             onCheckedChange = { onToggleEnabled(src, it) },
                             modifier = Modifier.testTag("source_switch_${src.id}")

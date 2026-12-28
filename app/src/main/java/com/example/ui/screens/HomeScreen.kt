@@ -1,8 +1,10 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -72,6 +74,8 @@ import com.example.data.model.ReadingProgress
 import com.example.ui.components.ContinueReadingDeck
 import com.example.ui.components.FloatingTopBarSurface
 import com.example.ui.components.GlobeLanguageButton
+import com.example.ui.components.IosButtonPhase
+import com.example.ui.components.IosMorphActionButton
 import com.example.ui.components.LucielleBrandAvatar
 import com.example.ui.components.ManhwaCoverImage
 import com.example.ui.components.QuickPlusButton
@@ -79,6 +83,8 @@ import com.example.ui.components.SourceBadgePill
 import com.example.ui.components.ThemeQuickToggleIcon
 import com.example.ui.components.TrendingHeroBanner
 import com.example.ui.components.formatDurationIndonesian
+import com.example.ui.components.pressScale
+import com.example.ui.components.rememberIosHaptic
 import com.example.ui.components.staggeredEntrance
 import com.example.viewmodel.HalamanUiState
 
@@ -370,19 +376,14 @@ fun HomeScreen(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
-                            Button(
+                            IosMorphActionButton(
+                                label = strings.syncAllSources,
+                                loadingLabel = strings.syncingLabel,
+                                phase = if (state.isSyncingSources) IosButtonPhase.LOADING else IosButtonPhase.IDLE,
+                                icon = Icons.Rounded.Sync,
                                 onClick = onSyncSources,
-                                enabled = !state.isSyncingSources,
-                                shape = RoundedCornerShape(50.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
-                                modifier = Modifier
-                                    .height(48.dp)
-                                    .testTag("home_empty_sync_button")
-                            ) {
-                                Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(if (state.isSyncingSources) strings.syncingLabel else strings.syncAllSources)
-                            }
+                                modifier = Modifier.testTag("home_empty_sync_button")
+                            )
                         }
                     }
                 }
@@ -420,14 +421,23 @@ fun HomeScreen(
                                 val count = state.library.count { item ->
                                     item.effectiveGenres().any { it.equals(tile.name, ignoreCase = true) }
                                 }
+                                val tileInteraction = remember { MutableInteractionSource() }
+                                val haptics = rememberIosHaptic()
                                 Surface(
                                     shape = RoundedCornerShape(20.dp),
                                     color = MaterialTheme.colorScheme.surfaceVariant,
                                     modifier = Modifier
                                         .weight(1f)
                                         .height(86.dp)
+                                        .pressScale(tileInteraction, pressedScale = 0.96f)
                                         .clip(RoundedCornerShape(20.dp))
-                                        .clickable { onGenreClick(tile.name) }
+                                        .clickable(
+                                            interactionSource = tileInteraction,
+                                            indication = LocalIndication.current
+                                        ) {
+                                            haptics.tick()
+                                            onGenreClick(tile.name)
+                                        }
                                         .testTag("genre_tile_${tile.name.lowercase().replace(" ", "_")}")
                                 ) {
                                     Column(
@@ -512,9 +522,17 @@ fun HomeScreen(
                         isDarkNow = isDarkNow,
                         onClick = onQuickThemeTap
                     )
+                    val settingsInteraction = remember { MutableInteractionSource() }
+                    val haptics = rememberIosHaptic()
                     IconButton(
-                        onClick = onOpenSettings,
-                        modifier = Modifier.testTag("home_settings_button")
+                        onClick = {
+                            haptics.tick()
+                            onOpenSettings()
+                        },
+                        interactionSource = settingsInteraction,
+                        modifier = Modifier
+                            .pressScale(settingsInteraction, pressedScale = 0.92f)
+                            .testTag("home_settings_button")
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Settings,
@@ -540,14 +558,23 @@ private fun LatestUpdateStoreCard(
     val sourceName = item.sourceNames.firstOrNull() ?: "LuciHub"
     val recentChapters = item.parsedRecentChapters()
     val updatedMs = item.effectiveUpdatedMillis()
+    val interactionSource = remember { MutableInteractionSource() }
+    val haptics = rememberIosHaptic()
 
     Surface(
         shape = RoundedCornerShape(22.dp),
         color = MaterialTheme.colorScheme.surfaceVariant,
         modifier = modifier
             .fillMaxWidth()
+            .pressScale(interactionSource, pressedScale = 0.975f)
             .clip(RoundedCornerShape(22.dp))
-            .clickable { onOpen() }
+            .clickable(
+                interactionSource = interactionSource,
+                indication = LocalIndication.current
+            ) {
+                haptics.tick()
+                onOpen()
+            }
     ) {
         Row(
             modifier = Modifier.padding(12.dp),
@@ -691,11 +718,20 @@ private fun CompactManhwaCard(
     modifier: Modifier = Modifier
 ) {
     val srcName = item.sourceNames.firstOrNull().orEmpty()
+    val interactionSource = remember { MutableInteractionSource() }
+    val haptics = rememberIosHaptic()
     Column(
         modifier = modifier
             .width(138.dp)
+            .pressScale(interactionSource, pressedScale = 0.96f)
             .clip(RoundedCornerShape(18.dp))
-            .clickable { onOpen() }
+            .clickable(
+                interactionSource = interactionSource,
+                indication = LocalIndication.current
+            ) {
+                haptics.tick()
+                onOpen()
+            }
             .testTag("home_manhwa_card_${item.id}")
     ) {
         Box(
@@ -780,13 +816,22 @@ private fun RecommendationCard(
     onOpen: () -> Unit,
     onQuickBookmark: () -> Unit
 ) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val haptics = rememberIosHaptic()
     Surface(
         shape = RoundedCornerShape(22.dp),
         color = MaterialTheme.colorScheme.surfaceVariant,
         modifier = Modifier
             .width(256.dp)
+            .pressScale(interactionSource, pressedScale = 0.97f)
             .clip(RoundedCornerShape(22.dp))
-            .clickable { onOpen() }
+            .clickable(
+                interactionSource = interactionSource,
+                indication = LocalIndication.current
+            ) {
+                haptics.tick()
+                onOpen()
+            }
     ) {
         Row(
             modifier = Modifier.padding(12.dp),

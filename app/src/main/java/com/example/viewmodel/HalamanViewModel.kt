@@ -37,6 +37,7 @@ import com.example.data.model.SourceDiagnosticProbeResult
 import com.example.data.model.SourceStatusSummary
 import com.example.data.model.ThemeScheduleMode
 import com.example.data.model.UserProfile
+import com.example.data.model.cleanSynopsisText
 import com.example.data.model.curatedBuiltInSources
 import com.example.BuildConfig
 import com.example.data.network.AppUpdateInfo
@@ -58,6 +59,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -184,6 +186,16 @@ class HalamanViewModel(
     private val _detailResume = MutableStateFlow<LocalResumeEntity?>(null)
     val detailResume: StateFlow<LocalResumeEntity?> = _detailResume.asStateFlow()
 
+    private val _detailSynopsisLoading = MutableStateFlow(false)
+    val detailSynopsisLoading: StateFlow<Boolean> = _detailSynopsisLoading.asStateFlow()
+
+    private val _hydratedDetailSynopsis = MutableStateFlow("")
+    val hydratedDetailSynopsis: StateFlow<String> = _hydratedDetailSynopsis.asStateFlow()
+
+    private var detailLoadJob: Job? = null
+    private var detailSynopsisJob: Job? = null
+    private var activeDetailManhwaId: String = ""
+
     private val _readerState = MutableStateFlow(ReaderSessionState())
     val readerState: StateFlow<ReaderSessionState> = _readerState.asStateFlow()
 
@@ -212,7 +224,9 @@ class HalamanViewModel(
     private val recsFlow = FlowSafe(repository.observeRecommendations(uid), emptyList())
     private val sessionsFlow = FlowSafe(repository.observeSessions(uid), emptyList())
     private val offlineFlow = repository.observeOfflineChapters()
-    private val prefsFlow = prefsRepository.preferencesFlow
+    private val prefsFlow = prefsRepository.preferencesFlow.onEach { prefs ->
+        HalamanRepository.lowPerformanceModeEnabled = prefs.lowPerformanceMode
+    }
 
     private data class CoreCloudData(
         val profile: UserProfile?,
@@ -456,6 +470,13 @@ class HalamanViewModel(
     }
     fun setReadingMode(mode: ReaderReadingMode) {
         viewModelScope.launch { prefsRepository.setReadingMode(mode) }
+    }
+    fun setLowPerformanceMode(enabled: Boolean) {
+        HalamanRepository.lowPerformanceModeEnabled = enabled
+        viewModelScope.launch { prefsRepository.setLowPerformanceMode(enabled) }
+    }
+    fun setReducedMotionMode(enabled: Boolean) {
+        viewModelScope.launch { prefsRepository.setReducedMotionMode(enabled) }
     }
     fun resetReaderSettings() {
         viewModelScope.launch { prefsRepository.resetReaderSettings() }
@@ -1035,14 +1056,54 @@ class HalamanViewModel(
 
     // --- Detail & Offline Download ---
     fun loadDetail(manhwa: ManhwaItem) {
-        viewModelScope.launch {
-            _detailChaptersLoading.value = true
-            _detailResume.value = repository.getLocalResumePosition(manhwa.id)
-            _detailChapters.value = repository.loadChaptersForManhwa(
+        // Cancel in-flight loads and IMMEDIATELY clear stale chapters/resume from previous title
+        detailLoadJob?.cancel()
+        detailSynopsisJob?.cancel()
+        activeDetailManhwaId = manhwa.id
+        _detailChapters.value = emptyList()
+        _detailResume.value = null
+        _detailChaptersLoading.value = true
+        _hydratedDetailSynopsis.value = cleanSynopsisText(manhwa.synopsis)
+        _detailSynopsisLoading.value = false
+
+        detailLoadJob = viewModelScope.launch {
+            val resume = repository.getLocalResumePosition(manhwa.id)
+            if (activeDetailManhwaId == manhwa.id) {
+                _detailResume.value = resume
+            }
+            val chapters = repository.loadChaptersForManhwa(
                 manhwa = manhwa,
                 preferredLanguage = uiState.value.preferences.appLanguage
             )
-            _detailChaptersLoading.value = false
+            if (activeDetailManhwaId == manhwa.id) {
+                _detailChapters.value = chapters
+                _detailChaptersLoading.value = false
+                // Persist real chapter count back into Room so cards no longer show "0 bab" / "Cek saat dibuka"
+                if (chapters.isNotEmpty() && chapters.size.toLong() > manhwa.totalChapters) {
+                    repository.updateManhwaDetailMetadata(
+                        manhwaId = manhwa.id,
+                        totalChapters = chapters.size.toLong()
+                    )
+                }
+            }
+        }
+
+        // Lazily fetch & cache synopsis once if missing (Valirscan, Asurascan, Nyxscan, Vortexscan, MangaDex)
+        if (cleanSynopsisText(manhwa.synopsis).isBlank()) {
+            _detailSynopsisLoading.value = true
+            detailSynopsisJob = viewModelScope.launch {
+                val fetched = repository.fetchSynopsisForManhwa(manhwa, uiState.value.sources)
+                if (activeDetailManhwaId == manhwa.id) {
+                    if (fetched.isNotBlank()) {
+                        _hydratedDetailSynopsis.value = fetched
+                        repository.updateManhwaDetailMetadata(
+                            manhwaId = manhwa.id,
+                            synopsis = fetched
+                        )
+                    }
+                    _detailSynopsisLoading.value = false
+                }
+            }
         }
     }
 

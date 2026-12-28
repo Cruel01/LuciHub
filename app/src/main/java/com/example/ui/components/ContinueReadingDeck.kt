@@ -2,7 +2,6 @@ package com.example.ui.components
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -11,10 +10,10 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -26,12 +25,13 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -41,32 +41,27 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.model.ReadingProgress
 import kotlinx.coroutines.launch
-import kotlin.math.abs
+import kotlin.math.absoluteValue
 
 /**
  * Adaptive Continue Reading section:
  * - Single item: renders a full-width editorial featured card with zero dead space.
- * - Multiple items (2+): renders an interactive playing-card stacked deck with 1:1
- *   horizontal swipe physics, dynamic back-card reveal, indicator dots, and an
- *   accessible "Berikutnya" button.
+ * - Multiple items (2+): renders a centered HorizontalPager carousel where adjacent cards
+ *   peek subtly as silhouettes on both edges, supporting natural left/right swipe with
+ *   centered indicator dots and page count below.
  */
 @Composable
 fun ContinueReadingDeck(
@@ -99,14 +94,12 @@ fun ContinueReadingDeck(
                     .padding(horizontal = 18.dp)
             )
         } else {
-            StackedContinueCardDeck(
+            CenteredPeekingContinueCarousel(
                 items = capped,
                 sourceNameFor = sourceNameFor,
                 langCode = langCode,
                 onResume = onResume,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 18.dp)
+                modifier = Modifier.fillMaxWidth()
             )
         }
     }
@@ -284,7 +277,7 @@ private fun FullWidthContinueCard(
 }
 
 @Composable
-private fun StackedContinueCardDeck(
+private fun CenteredPeekingContinueCarousel(
     items: List<ReadingProgress>,
     sourceNameFor: (String) -> String,
     langCode: String,
@@ -292,192 +285,100 @@ private fun StackedContinueCardDeck(
     modifier: Modifier = Modifier
 ) {
     val scope = rememberCoroutineScope()
-    var topIndex by remember(items.size) { mutableIntStateOf(0) }
-    val dragX = remember { Animatable(0f) }
-    var cardWidthPx by remember { mutableIntStateOf(900) }
-    val visibleDepth = items.size.coerceAtMost(3)
-
-    val advanceCard: (Float) -> Unit = { direction ->
-        scope.launch {
-            val targetX = (cardWidthPx.coerceAtLeast(360) * 1.15f) * direction
-            dragX.animateTo(
-                targetValue = targetX,
-                animationSpec = tween(durationMillis = 190)
-            )
-            topIndex = (topIndex + 1) % items.size
-            dragX.snapTo(0f)
-        }
-    }
+    val pagerState = rememberPagerState(initialPage = 0, pageCount = { items.size })
 
     Column(
         modifier = modifier.testTag("continue_stacked_deck"),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(166.dp)
-                .onSizeChanged { if (it.width > 0) cardWidthPx = it.width }
-                .padding(end = 18.dp, bottom = 10.dp)
-        ) {
-            val dragFraction = (abs(dragX.value) / (cardWidthPx * 0.45f).coerceAtLeast(1f)).coerceIn(0f, 1f)
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val horizontalInset = if (maxWidth > 540.dp) {
+                ((maxWidth - 460.dp) / 2f).coerceAtLeast(40.dp)
+            } else {
+                38.dp
+            }
+            HorizontalPager(
+                state = pagerState,
+                contentPadding = PaddingValues(horizontal = horizontalInset),
+                pageSpacing = 10.dp,
+                beyondViewportPageCount = 1,
+                key = { idx -> items[idx].manhwaId },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(156.dp)
+                    .testTag("continue_pager")
+            ) { page ->
+                val prog = items[page]
+                val pageOffset = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction)
+                    .absoluteValue
+                    .coerceIn(0f, 1f)
+                val smoothScale = 1f - 0.085f * pageOffset
+                val smoothAlpha = (1f - 0.36f * pageOffset).coerceIn(0.62f, 1f)
+                val isCentered = page == pagerState.currentPage
 
-            // Draw back-to-front so front card sits crisp on top
-            for (depth in (visibleDepth - 1) downTo 0) {
-                val itemIdx = (topIndex + depth) % items.size
-                val prog = items[itemIdx]
-                val isFront = depth == 0
-
-                key(prog.manhwaId) {
-                    val baseOffsetX = depth * 12f
-                    val baseOffsetY = depth * 6f
-                    val baseScale = 1f - depth * 0.045f
-                    val baseRotation = depth * 1.9f
-                    val baseAlpha = (1f - depth * 0.14f).coerceAtLeast(0.65f)
-
-                    val smoothOffsetX = if (isFront) dragX.value else {
-                        (baseOffsetX - dragFraction * 12f) * (cardWidthPx / 360f).coerceIn(0.85f, 1.3f)
-                    }
-                    val smoothOffsetY = if (isFront) 0f else {
-                        (baseOffsetY - dragFraction * 6f) * (cardWidthPx / 360f).coerceIn(0.85f, 1.3f)
-                    }
-                    val smoothScale = if (isFront) 1f else baseScale + dragFraction * 0.045f
-                    val smoothRotation = if (isFront) {
-                        (dragX.value / cardWidthPx.coerceAtLeast(1)) * 10f
-                    } else {
-                        baseRotation - dragFraction * 1.9f
-                    }
-                    val smoothAlpha = if (isFront) {
-                        (1f - dragFraction * 0.22f).coerceIn(0.75f, 1f)
-                    } else {
-                        (baseAlpha + dragFraction * 0.14f).coerceIn(0.65f, 1f)
-                    }
-
-                    val cardModifier = Modifier
+                DeckCardFace(
+                    progress = prog,
+                    sourceName = sourceNameFor(prog.manhwaId),
+                    langCode = langCode,
+                    isFront = isCentered,
+                    onClick = {
+                        if (isCentered) {
+                            onResume(prog)
+                        } else {
+                            scope.launch { pagerState.animateScrollToPage(page) }
+                        }
+                    },
+                    modifier = Modifier
                         .fillMaxSize()
                         .graphicsLayer {
-                            translationX = smoothOffsetX
-                            translationY = smoothOffsetY
                             scaleX = smoothScale
                             scaleY = smoothScale
-                            rotationZ = smoothRotation
                             alpha = smoothAlpha
                         }
-                        .then(
-                            if (isFront) {
-                                Modifier.pointerInput(items.size, topIndex) {
-                                    detectHorizontalDragGestures(
-                                        onHorizontalDrag = { _, delta ->
-                                            scope.launch {
-                                                dragX.snapTo(dragX.value + delta)
-                                            }
-                                        },
-                                        onDragEnd = {
-                                            val threshold = cardWidthPx * 0.26f
-                                            when {
-                                                dragX.value > threshold -> advanceCard(1f)
-                                                dragX.value < -threshold -> advanceCard(-1f)
-                                                else -> scope.launch {
-                                                    dragX.animateTo(0f, MotionTokens.expressiveSpring())
-                                                }
-                                            }
-                                        },
-                                        onDragCancel = {
-                                            scope.launch {
-                                                dragX.animateTo(0f, MotionTokens.expressiveSpring())
-                                            }
-                                        }
-                                    )
-                                }
-                            } else {
-                                Modifier
-                            }
-                        )
-
-                    DeckCardFace(
-                        progress = prog,
-                        sourceName = sourceNameFor(prog.manhwaId),
-                        langCode = langCode,
-                        isFront = isFront,
-                        onClick = {
-                            if (isFront) onResume(prog) else advanceCard(-1f)
-                        },
-                        modifier = cardModifier
-                    )
-                }
+                )
             }
         }
 
-        // Compact dot indicators + accessible Next card button
+        // Centered dot indicators + page count (e.g. 1/2)
         Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("continue_deck_indicator_row"),
+            horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                items.forEachIndexed { idx, _ ->
-                    val active = idx == topIndex
-                    val dotWidth by animateDpAsState(
-                        targetValue = if (active) 20.dp else 6.dp,
-                        animationSpec = MotionTokens.snappySpring(),
-                        label = "deckDotWidth"
-                    )
-                    val dotColor by animateColorAsState(
-                        targetValue = if (active) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.outline.copy(alpha = 0.55f)
-                        },
-                        animationSpec = tween(MotionTokens.QUICK_MS),
-                        label = "deckDotColor"
-                    )
-                    Box(
-                        modifier = Modifier
-                            .height(6.dp)
-                            .width(dotWidth)
-                            .clip(CircleShape)
-                            .background(dotColor)
-                    )
-                }
-                Spacer(modifier = Modifier.width(4.dp))
-                Text(
-                    text = "${topIndex + 1}/${items.size}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+            items.forEachIndexed { idx, _ ->
+                val active = idx == pagerState.currentPage
+                val dotWidth by animateDpAsState(
+                    targetValue = if (active) 20.dp else 6.dp,
+                    animationSpec = MotionTokens.snappySpring(),
+                    label = "deckDotWidth"
+                )
+                val dotColor by animateColorAsState(
+                    targetValue = if (active) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.outline.copy(alpha = 0.55f)
+                    },
+                    animationSpec = tween(MotionTokens.QUICK_MS),
+                    label = "deckDotColor"
+                )
+                Box(
+                    modifier = Modifier
+                        .padding(horizontal = 3.dp)
+                        .height(6.dp)
+                        .width(dotWidth)
+                        .clip(CircleShape)
+                        .background(dotColor)
                 )
             }
-
-            Surface(
-                shape = RoundedCornerShape(50.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
-                modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .clip(RoundedCornerShape(50.dp))
-                    .clickable { advanceCard(-1f) }
-                    .testTag("continue_deck_next_button")
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Text(
-                        text = if (langCode == "en") "Next" else "Berikutnya",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    Icon(
-                        imageVector = Icons.Rounded.SkipNext,
-                        contentDescription = if (langCode == "en") "Next card" else "Kartu berikutnya",
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-            }
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = "${pagerState.currentPage + 1}/${items.size}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
     }
 }
@@ -492,6 +393,8 @@ private fun DeckCardFace(
     modifier: Modifier = Modifier
 ) {
     val percent = (progress.percentComplete / 100.0).toFloat().coerceIn(0f, 1f)
+    val interactionSource = remember { MutableInteractionSource() }
+    val haptics = rememberIosHaptic()
     Surface(
         shape = RoundedCornerShape(24.dp),
         color = MaterialTheme.colorScheme.surfaceVariant,
@@ -505,8 +408,15 @@ private fun DeckCardFace(
         ),
         shadowElevation = if (isFront) 6.dp else 2.dp,
         modifier = modifier
+            .pressScale(interactionSource, pressedScale = 0.975f)
             .clip(RoundedCornerShape(24.dp))
-            .clickable(onClick = onClick)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = androidx.compose.material3.ripple()
+            ) {
+                haptics.tick()
+                onClick()
+            }
             .testTag(if (isFront) "continue_card_${progress.manhwaId}" else "continue_deck_back_${progress.manhwaId}")
     ) {
         Row(

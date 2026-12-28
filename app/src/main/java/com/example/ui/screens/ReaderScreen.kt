@@ -10,6 +10,7 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
@@ -118,8 +119,12 @@ import com.example.data.model.ChapterSummary
 import com.example.data.model.ProgressLinePosition
 import com.example.data.model.ReaderPreferences
 import com.example.data.model.ReaderReadingMode
+import com.example.ui.components.IosSlider
+import com.example.ui.components.LocalReduceMotion
 import com.example.ui.components.MotionTokens
 import com.example.ui.components.formatDurationIndonesian
+import com.example.ui.components.pressScale
+import com.example.ui.components.rememberIosHaptic
 import com.example.viewmodel.ReaderSessionState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -1359,10 +1364,14 @@ fun ReaderScreen(
         }
 
         // Floating Top Capsule
+        val reduceMotion = LocalReduceMotion.current
+        val readerHaptics = rememberIosHaptic()
+        val readerBackInteraction = remember { MutableInteractionSource() }
+        val readerBookmarkInteraction = remember { MutableInteractionSource() }
         AnimatedVisibility(
             visible = controlsVisible,
-            enter = MotionTokens.readerOverlayEnterTop(),
-            exit = MotionTokens.readerOverlayExitTop(),
+            enter = MotionTokens.readerOverlayEnterTop(reduceMotion),
+            exit = MotionTokens.readerOverlayExitTop(reduceMotion),
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .fillMaxWidth()
@@ -1384,13 +1393,17 @@ fun ReaderScreen(
                 ) {
                     IconButton(
                         onClick = {
+                            readerHaptics.tick()
                             if (!exitSaved) {
                                 exitSaved = true
                                 currentOnExitAndSave(false)
                             }
                             onBack()
                         },
-                        modifier = Modifier.testTag("reader_back_button")
+                        interactionSource = readerBackInteraction,
+                        modifier = Modifier
+                            .pressScale(readerBackInteraction, pressedScale = 0.9f)
+                            .testTag("reader_back_button")
                     ) {
                         Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Kembali")
                     }
@@ -1427,8 +1440,14 @@ fun ReaderScreen(
                         }
                     }
                     IconButton(
-                        onClick = { showBookmarkDialog = true },
-                        modifier = Modifier.testTag("reader_bookmark_page_button")
+                        onClick = {
+                            readerHaptics.confirm()
+                            showBookmarkDialog = true
+                        },
+                        interactionSource = readerBookmarkInteraction,
+                        modifier = Modifier
+                            .pressScale(readerBookmarkInteraction, pressedScale = 0.9f)
+                            .testTag("reader_bookmark_page_button")
                     ) {
                         Icon(
                             Icons.Rounded.BookmarkAdd,
@@ -1443,8 +1462,8 @@ fun ReaderScreen(
         // Redesigned Horizontal Floating Bottom Capsule (no theme/font controls)
         AnimatedVisibility(
             visible = controlsVisible,
-            enter = MotionTokens.readerOverlayEnterBottom(),
-            exit = MotionTokens.readerOverlayExitBottom(),
+            enter = MotionTokens.readerOverlayEnterBottom(reduceMotion),
+            exit = MotionTokens.readerOverlayExitBottom(reduceMotion),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
@@ -1474,7 +1493,7 @@ fun ReaderScreen(
                             maxLines = 1,
                             modifier = Modifier.widthIn(min = 50.dp)
                         )
-                        Slider(
+                        IosSlider(
                             value = readerState.currentPageIndex.toFloat(),
                             onValueChange = { target ->
                                 val idx = target.toInt().coerceIn(0, (totalPages - 1).coerceAtLeast(0))
@@ -1499,15 +1518,24 @@ fun ReaderScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        val prevChInteraction = remember { MutableInteractionSource() }
+                        val nextChInteraction = remember { MutableInteractionSource() }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             IconButton(
-                                onClick = { if (prevChapter != null) onSwitchChapter(prevChapter) },
+                                onClick = {
+                                    if (prevChapter != null) {
+                                        readerHaptics.tick()
+                                        onSwitchChapter(prevChapter)
+                                    }
+                                },
                                 enabled = prevChapter != null,
+                                interactionSource = prevChInteraction,
                                 modifier = Modifier
                                     .size(48.dp)
+                                    .pressScale(prevChInteraction, pressedScale = 0.9f)
                                     .clip(CircleShape)
                                     .background(
                                         if (prevChapter != null) MaterialTheme.colorScheme.surfaceVariant
@@ -1526,10 +1554,17 @@ fun ReaderScreen(
                                 )
                             }
                             IconButton(
-                                onClick = { if (nextChapter != null) onSwitchChapter(nextChapter) },
+                                onClick = {
+                                    if (nextChapter != null) {
+                                        readerHaptics.tick()
+                                        onSwitchChapter(nextChapter)
+                                    }
+                                },
                                 enabled = nextChapter != null,
+                                interactionSource = nextChInteraction,
                                 modifier = Modifier
                                     .size(48.dp)
+                                    .pressScale(nextChInteraction, pressedScale = 0.9f)
                                     .clip(CircleShape)
                                     .background(
                                         if (nextChapter != null) MaterialTheme.colorScheme.surfaceVariant

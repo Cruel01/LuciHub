@@ -12,9 +12,11 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -94,6 +96,9 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -108,11 +113,22 @@ import com.example.data.model.BatchDownloadState
 import com.example.data.model.ChapterSummary
 import com.example.data.model.ManhwaItem
 import com.example.data.model.ReadingShelfStatus
+import com.example.data.model.cleanChapterSubtitleAndTimestamp
 import com.example.data.model.cleanSynopsisText
+import com.example.data.model.decodeHtmlEntities
+import com.example.ui.components.ConfirmDeleteManhwaDialog
+import com.example.ui.components.CoverGalleryInspector
 import com.example.ui.components.EditorialTitleText
+import com.example.ui.components.IosButtonPhase
+import com.example.ui.components.IosMorphActionButton
+import com.example.ui.components.IosSegmentOption
+import com.example.ui.components.IosSegmentedPill
+import com.example.ui.components.LocalReduceMotion
 import com.example.ui.components.ManhwaCoverImage
 import com.example.ui.components.MotionTokens
 import com.example.ui.components.SourceBadgePill
+import com.example.ui.components.pressScale
+import com.example.ui.components.rememberIosHaptic
 import com.example.ui.components.rememberTogglePopScale
 import kotlinx.coroutines.launch
 
@@ -136,7 +152,9 @@ fun DetailScreen(
     batchDownload: BatchDownloadState = BatchDownloadState(),
     onDownloadChaptersBatch: (ManhwaItem, List<ChapterSummary>) -> Unit = { _, _ -> },
     onCancelBatchDownload: () -> Unit = {},
-    onUpdateReadingStatus: (ManhwaItem, ReadingShelfStatus) -> Unit = { _, _ -> }
+    onUpdateReadingStatus: (ManhwaItem, ReadingShelfStatus) -> Unit = { _, _ -> },
+    hydratedSynopsis: String = "",
+    synopsisLoading: Boolean = false
 ) {
     BackHandler { onBack() }
     LaunchedEffect(manhwa.id) { onLoadDetail(manhwa) }
@@ -148,6 +166,8 @@ fun DetailScreen(
 
     var showRawTagsDialog by remember { mutableStateOf(false) }
     var expandSynopsis by remember { mutableStateOf(false) }
+    var showDeleteConfirmDialog by remember { mutableStateOf(false) }
+    var showCoverInspector by remember { mutableStateOf(false) }
 
     // Chapter list & batch download controls
     var chapterQuery by remember { mutableStateOf("") }
@@ -158,8 +178,8 @@ fun DetailScreen(
     var batchSelectMode by remember(manhwa.id) { mutableStateOf(false) }
     var selectedChapterIds by remember(manhwa.id) { mutableStateOf(setOf<String>()) }
 
-    val cleanedSynopsis = remember(manhwa.synopsis) {
-        cleanSynopsisText(manhwa.synopsis)
+    val cleanedSynopsis = remember(manhwa.synopsis, hydratedSynopsis) {
+        cleanSynopsisText(hydratedSynopsis).ifBlank { cleanSynopsisText(manhwa.synopsis) }
     }
 
     val filteredChapters = remember(chapters, chapterQuery, sortNewest) {
@@ -241,6 +261,9 @@ fun DetailScreen(
                             animationSpec = tween(MotionTokens.EMPHASIZED_MS, easing = FastOutSlowInEasing)
                         )
                     }
+                    val heroInteraction = remember { MutableInteractionSource() }
+                    val heroHaptics = rememberIosHaptic()
+                    val cleanTitle = remember(manhwa.title) { decodeHtmlEntities(manhwa.title) }
                     Box(
                         modifier = Modifier
                             .padding(top = 74.dp, bottom = 22.dp)
@@ -252,11 +275,29 @@ fun DetailScreen(
                                 scaleY = s
                                 alpha = v
                             }
+                            .pressScale(heroInteraction, pressedScale = 0.96f)
                             .shadow(14.dp, RoundedCornerShape(22.dp))
+                            .clip(RoundedCornerShape(22.dp))
+                            .clickable(
+                                interactionSource = heroInteraction,
+                                indication = LocalIndication.current,
+                                role = Role.Button
+                            ) {
+                                heroHaptics.tick()
+                                showCoverInspector = true
+                            }
+                            .semantics {
+                                contentDescription = if (isEn) {
+                                    "Inspect cover image for $cleanTitle"
+                                } else {
+                                    "Perbesar ilustrasi sampul $cleanTitle"
+                                }
+                            }
+                            .testTag("detail_hero_cover")
                     ) {
                         ManhwaCoverImage(
                             coverUrl = manhwa.coverUrl,
-                            contentDescription = manhwa.title,
+                            contentDescription = cleanTitle,
                             modifier = Modifier.fillMaxSize(),
                             cornerRadius = 22
                         )
@@ -366,10 +407,11 @@ fun DetailScreen(
                         }
                     }
 
-                    // Clean synopsis with expandable toggle
-                    val displaySynopsis = cleanedSynopsis.ifBlank {
-                        if (isEn) "No synopsis available for this title."
-                        else "Belum ada sinopsis untuk judul ini."
+                    // Clean synopsis with expandable toggle & automatic lazy-load indicator
+                    val displaySynopsis = when {
+                        cleanedSynopsis.isNotBlank() -> cleanedSynopsis
+                        synopsisLoading -> if (isEn) "Loading synopsis..." else "Memuat sinopsis..."
+                        else -> if (isEn) "No synopsis available for this title." else "Belum ada sinopsis untuk judul ini."
                     }
                     Column(
                         modifier = Modifier
@@ -589,26 +631,20 @@ fun DetailScreen(
                                     )
                                 }
                                 Spacer(modifier = Modifier.weight(1f))
-                                Button(
+                                IosMorphActionButton(
+                                    label = if (isEn) "Download (${selectedChapterIds.size})" else "Unduh (${selectedChapterIds.size})",
+                                    phase = if (batchDownload.active) IosButtonPhase.LOADING else IosButtonPhase.IDLE,
+                                    loadingLabel = if (isEn) "Downloading..." else "Mengunduh...",
+                                    icon = Icons.Rounded.Download,
+                                    enabled = selectedChapterIds.isNotEmpty(),
                                     onClick = {
                                         val chosen = chapters.filter { it.id in selectedChapterIds && !it.offlineSaved && !it.isLocked }
                                         onDownloadChaptersBatch(manhwa, chosen)
                                         batchSelectMode = false
                                         selectedChapterIds = emptySet()
                                     },
-                                    enabled = selectedChapterIds.isNotEmpty(),
-                                    shape = RoundedCornerShape(50.dp),
-                                    modifier = Modifier
-                                        .height(48.dp)
-                                        .testTag("detail_batch_download_start")
-                                ) {
-                                    Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text(
-                                        if (isEn) "Download (${selectedChapterIds.size})" else "Unduh (${selectedChapterIds.size})",
-                                        maxLines = 1
-                                    )
-                                }
+                                    modifier = Modifier.testTag("detail_batch_download_start")
+                                )
                             }
                         }
                     }
@@ -683,36 +719,31 @@ fun DetailScreen(
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
                             text = "${strings.itemsPerPage}:",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        PAGE_SIZE_OPTIONS.forEach { sizeOption ->
-                            val selected = safePageSize == sizeOption
-                            Surface(
-                                shape = RoundedCornerShape(50.dp),
-                                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
-                                modifier = Modifier
-                                    .minimumInteractiveComponentSize()
-                                    .clip(RoundedCornerShape(50.dp))
-                                    .clickable {
-                                        onPageSizeChange(sizeOption)
-                                        currentPage = 1
-                                    }
-                                    .testTag("page_size_$sizeOption")
-                            ) {
-                                Text(
-                                    text = "$sizeOption",
-                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                    color = if (selected) Color.White else MaterialTheme.colorScheme.onSurface,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        IosSegmentedPill(
+                            options = PAGE_SIZE_OPTIONS.map { sizeOption ->
+                                IosSegmentOption(
+                                    value = sizeOption,
+                                    label = "$sizeOption",
+                                    testTag = "page_size_$sizeOption"
                                 )
-                            }
-                        }
-                        Spacer(modifier = Modifier.weight(1f))
+                            },
+                            selectedValue = safePageSize,
+                            onSelect = { sizeOption ->
+                                onPageSizeChange(sizeOption)
+                                currentPage = 1
+                            },
+                            indicatorColor = MaterialTheme.colorScheme.primary,
+                            selectedTextColor = Color.White,
+                            unselectedTextColor = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.weight(1f)
+                        )
                         if (totalPages > 1) {
                             Text(
                                 text = "${if (isEn) "Page" else "Hal"} $currentPage/$totalPages",
@@ -826,6 +857,12 @@ fun DetailScreen(
         }
 
         // PINNED Floating Top Bar outside LazyColumn so bright covers never obscure controls
+        val reduceMotion = LocalReduceMotion.current
+        val detailHaptics = rememberIosHaptic()
+        val backInteraction = remember { MutableInteractionSource() }
+        val reloadInteraction = remember { MutableInteractionSource() }
+        val deleteInteraction = remember { MutableInteractionSource() }
+        val favInteraction = remember { MutableInteractionSource() }
         Row(
             modifier = Modifier
                 .align(Alignment.TopCenter)
@@ -840,10 +877,15 @@ fun DetailScreen(
                 color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
                 shadowElevation = 6.dp,
                 tonalElevation = 4.dp,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)),
+                modifier = Modifier.pressScale(backInteraction, pressedScale = 0.9f)
             ) {
                 IconButton(
-                    onClick = onBack,
+                    onClick = {
+                        detailHaptics.tick()
+                        onBack()
+                    },
+                    interactionSource = backInteraction,
                     modifier = Modifier.testTag("detail_back_button")
                 ) {
                     Icon(
@@ -860,11 +902,16 @@ fun DetailScreen(
                     color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
                     shadowElevation = 6.dp,
                     tonalElevation = 4.dp,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)),
+                    modifier = Modifier.pressScale(reloadInteraction, pressedScale = 0.9f)
                 ) {
                     IconButton(
-                        onClick = { onLoadDetail(manhwa) },
+                        onClick = {
+                            detailHaptics.tick()
+                            onLoadDetail(manhwa)
+                        },
                         enabled = !chaptersLoading,
+                        interactionSource = reloadInteraction,
                         modifier = Modifier
                             .size(48.dp)
                             .testTag("detail_reload_button")
@@ -889,13 +936,15 @@ fun DetailScreen(
                     color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
                     shadowElevation = 6.dp,
                     tonalElevation = 4.dp,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)),
+                    modifier = Modifier.pressScale(deleteInteraction, pressedScale = 0.9f)
                 ) {
                     IconButton(
                         onClick = {
-                            onDeleteManhwa(manhwa.id)
-                            onBack()
+                            detailHaptics.tick()
+                            showDeleteConfirmDialog = true
                         },
+                        interactionSource = deleteInteraction,
                         modifier = Modifier.testTag("detail_delete_button")
                     ) {
                         Icon(
@@ -910,18 +959,27 @@ fun DetailScreen(
                     color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
                     shadowElevation = 6.dp,
                     tonalElevation = 4.dp,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)),
+                    modifier = Modifier.pressScale(favInteraction, pressedScale = 0.9f)
                 ) {
                     val favPopScale = rememberTogglePopScale(active = manhwa.favorite, peakScale = 1.28f)
                     IconButton(
-                        onClick = { onToggleFavorite(manhwa) },
+                        onClick = {
+                            detailHaptics.confirm()
+                            onToggleFavorite(manhwa)
+                        },
+                        interactionSource = favInteraction,
                         modifier = Modifier.testTag("detail_favorite_button")
                     ) {
                         AnimatedContent(
                             targetState = manhwa.favorite,
                             transitionSpec = {
-                                (scaleIn(MotionTokens.popSpring(), initialScale = 0.65f) + fadeIn(tween(110))) togetherWith
-                                    (scaleOut(targetScale = 0.65f) + fadeOut(tween(90)))
+                                if (reduceMotion) {
+                                    fadeIn(tween(MotionTokens.REDUCED_MS)) togetherWith fadeOut(tween(MotionTokens.REDUCED_MS))
+                                } else {
+                                    (scaleIn(MotionTokens.iosPopSpring(), initialScale = 0.65f) + fadeIn(tween(110))) togetherWith
+                                        (scaleOut(targetScale = 0.65f) + fadeOut(tween(90)))
+                                }
                             },
                             label = "detailFavoriteIcon",
                             modifier = Modifier.graphicsLayer {
@@ -948,13 +1006,19 @@ fun DetailScreen(
                 .windowInsetsPadding(WindowInsets.navigationBars)
                 .padding(horizontal = 20.dp, vertical = 14.dp)
         ) {
+            val readCtaInteraction = remember { MutableInteractionSource() }
             Button(
-                onClick = { onStartOrResumeReader(manhwa, resumePos?.chapterId) },
+                onClick = {
+                    detailHaptics.confirm()
+                    onStartOrResumeReader(manhwa, resumePos?.chapterId)
+                },
+                interactionSource = readCtaInteraction,
                 shape = RoundedCornerShape(50.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(58.dp)
+                    .pressScale(readCtaInteraction, pressedScale = 0.965f)
                     .shadow(10.dp, RoundedCornerShape(50.dp))
                     .testTag("detail_read_cta")
             ) {
@@ -1033,6 +1097,29 @@ fun DetailScreen(
             }
         )
     }
+
+    if (showDeleteConfirmDialog) {
+        ConfirmDeleteManhwaDialog(
+            title = decodeHtmlEntities(manhwa.title),
+            isEn = isEn,
+            onConfirm = {
+                showDeleteConfirmDialog = false
+                onDeleteManhwa(manhwa.id)
+                onBack()
+            },
+            onDismiss = { showDeleteConfirmDialog = false }
+        )
+    }
+
+    if (showCoverInspector) {
+        CoverGalleryInspector(
+            coverUrl = manhwa.coverUrl,
+            title = decodeHtmlEntities(manhwa.title),
+            sourceUrl = manhwa.sourceUrls.firstOrNull().orEmpty(),
+            isEn = isEn,
+            onDismiss = { showCoverInspector = false }
+        )
+    }
 }
 
 @Composable
@@ -1049,8 +1136,11 @@ private fun LuaComicChapterRow(
 ) {
     val numText = formatChapterNumber(chapter.number)
     val mainLabel = if (isEn) "Chapter $numText" else "Bab $numText"
-    val cleanSubtitle = remember(chapter.title, numText) {
-        val t = chapter.title.trim()
+    val (parsedSubtitleText, parsedSubtitleTs) = remember(chapter.title) {
+        cleanChapterSubtitleAndTimestamp(chapter.title)
+    }
+    val cleanSubtitle = remember(parsedSubtitleText, numText) {
+        val t = decodeHtmlEntities(parsedSubtitleText).trim()
         when {
             t.isBlank() || t.equals("null", ignoreCase = true) -> null
             t.equals("Chapter $numText", ignoreCase = true) -> null
@@ -1062,8 +1152,15 @@ private fun LuaComicChapterRow(
                 .ifBlank { null }
         }
     }
-    val relTime = remember(chapter.publishedAtMillis, isEn) {
-        formatRelativeTime(chapter.publishedAtMillis, if (isEn) "en" else "id")
+    val effectivePublishedMs = remember(chapter.publishedAtMillis, parsedSubtitleTs) {
+        val now = System.currentTimeMillis()
+        when {
+            parsedSubtitleTs > 0L && (chapter.publishedAtMillis <= 0L || (now - chapter.publishedAtMillis) < 120_000L) -> parsedSubtitleTs
+            else -> chapter.publishedAtMillis
+        }
+    }
+    val relTime = remember(effectivePublishedMs, isEn) {
+        formatRelativeTime(effectivePublishedMs, if (isEn) "en" else "id")
     }
     val unlockDateShort = remember(chapter.unlockAtMillis, isEn) {
         if (chapter.unlockAtMillis > System.currentTimeMillis()) {

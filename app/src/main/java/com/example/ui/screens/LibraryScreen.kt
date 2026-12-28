@@ -2,9 +2,11 @@ package com.example.ui.screens
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -61,11 +63,16 @@ import com.example.ui.components.DeleteAllReadingsDialog
 import com.example.ui.components.EditorialTitleText
 import com.example.ui.components.FloatingTopBarSurface
 import com.example.ui.components.GlobeLanguageButton
+import com.example.ui.components.IosSegmentOption
+import com.example.ui.components.IosSegmentedPill
+import com.example.ui.components.LocalReduceMotion
 import com.example.ui.components.ManhwaCoverImage
 import com.example.ui.components.MotionTokens
 import com.example.ui.components.SourceBadgePill
 import com.example.ui.components.UnreadChaptersBadge
 import com.example.ui.components.formatDurationIndonesian
+import com.example.ui.components.pressScale
+import com.example.ui.components.rememberIosHaptic
 import com.example.ui.components.staggeredEntrance
 import com.example.viewmodel.HalamanUiState
 
@@ -157,33 +164,27 @@ fun LibraryScreen(
             }
         }
 
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 18.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            LibraryTab.entries.forEach { tab ->
+        val tabOptions = remember(strings) {
+            LibraryTab.entries.map { tab ->
                 val lbl = when (tab) {
                     LibraryTab.FAVORITES -> strings.tabFavorites
                     LibraryTab.PAGES -> strings.tabPages
                     LibraryTab.OFFLINE -> strings.tabOffline
                     LibraryTab.HISTORY -> strings.tabHistory
                 }
-                FilterChip(
-                    selected = activeTab == tab,
-                    onClick = { activeTab = tab },
-                    shape = RoundedCornerShape(50.dp),
-                    label = { Text(lbl, style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false) },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                        selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
-                    ),
-                    modifier = Modifier.testTag("library_tab_${tab.name.lowercase()}")
+                IosSegmentOption(
+                    value = tab,
+                    label = lbl,
+                    testTag = "library_tab_${tab.name.lowercase()}"
                 )
             }
         }
+        IosSegmentedPill(
+            options = tabOptions,
+            selectedValue = activeTab,
+            onSelect = { activeTab = it },
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 6.dp)
+        )
 
         if (activeTab == LibraryTab.FAVORITES && allShelvedBooks.isNotEmpty()) {
             Row(
@@ -231,10 +232,14 @@ fun LibraryScreen(
 
         Spacer(modifier = Modifier.height(6.dp))
 
+        val reduceMotion = LocalReduceMotion.current
         AnimatedContent(
             targetState = activeTab,
             transitionSpec = {
-                MotionTokens.tabTransition(forward = targetState.ordinal >= initialState.ordinal)
+                MotionTokens.tabTransition(
+                    forward = targetState.ordinal >= initialState.ordinal,
+                    reduceMotion = reduceMotion
+                )
             },
             label = "libraryTabContent",
             modifier = Modifier.weight(1f)
@@ -258,14 +263,23 @@ fun LibraryScreen(
                     when (currentTab) {
                         LibraryTab.FAVORITES -> {
                             itemsIndexed(favoriteBooks, key = { _, it -> it.id }) { idx, item ->
+                                val cardInteraction = remember { MutableInteractionSource() }
+                                val haptics = rememberIosHaptic()
                                 Surface(
                                     shape = RoundedCornerShape(18.dp),
                                     color = MaterialTheme.colorScheme.surfaceVariant,
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .staggeredEntrance(index = idx, key = "lib_fav_${item.id}")
+                                        .pressScale(cardInteraction, pressedScale = 0.975f)
                                         .clip(RoundedCornerShape(18.dp))
-                                        .clickable { onOpenDetail(item.id) }
+                                        .clickable(
+                                            interactionSource = cardInteraction,
+                                            indication = LocalIndication.current
+                                        ) {
+                                            haptics.tick()
+                                            onOpenDetail(item.id)
+                                        }
                                 ) {
                                 Row(
                                     modifier = Modifier.padding(12.dp),
@@ -297,8 +311,13 @@ fun LibraryScreen(
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                                         ) {
+                                            val chapterBadgeText = if (item.totalChapters > 0L) {
+                                                if (isEn) "${item.totalChapters} ch" else "${item.totalChapters} bab"
+                                            } else {
+                                                if (isEn) "Check on open" else "Cek saat dibuka"
+                                            }
                                             Text(
-                                                "${item.totalChapters} bab · ${item.sourceNames.firstOrNull() ?: "Manual"}",
+                                                "$chapterBadgeText · ${item.sourceNames.firstOrNull() ?: "Manual"}",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = MaterialTheme.colorScheme.primary
                                             )

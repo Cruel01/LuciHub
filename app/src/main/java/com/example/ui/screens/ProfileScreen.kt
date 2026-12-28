@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -76,6 +77,8 @@ import com.example.ui.components.FloatingTopBarSurface
 import com.example.ui.components.GlobeLanguageButton
 import com.example.ui.components.LucielleBrandAvatar
 import com.example.ui.components.formatDurationIndonesian
+import com.example.ui.components.pressScale
+import com.example.ui.components.rememberIosHaptic
 import com.example.viewmodel.HalamanUiState
 
 private val genreChartPalette = listOf(
@@ -340,13 +343,20 @@ fun ProfileScreen(
                             color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.88f)
                         )
 
+                        val haptics = rememberIosHaptic()
                         if (missingConfig) {
+                            val retryInteraction = remember { MutableInteractionSource() }
                             OutlinedButton(
-                                onClick = onRetryFirebaseInit,
+                                onClick = {
+                                    haptics.tick()
+                                    onRetryFirebaseInit()
+                                },
+                                interactionSource = retryInteraction,
                                 shape = RoundedCornerShape(50.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .heightIn(min = 48.dp)
+                                    .pressScale(retryInteraction, pressedScale = 0.96f)
                                     .testTag("profile_retry_firebase_button")
                             ) {
                                 Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -354,12 +364,18 @@ fun ProfileScreen(
                                 Text(if (isEn) "Retry Firebase" else "Coba Ulang Firebase")
                             }
                         } else if (isGuest) {
+                            val signInInteraction = remember { MutableInteractionSource() }
                             Button(
-                                onClick = onSignInWithGoogle,
+                                onClick = {
+                                    haptics.confirm()
+                                    onSignInWithGoogle()
+                                },
+                                interactionSource = signInInteraction,
                                 shape = RoundedCornerShape(50.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .heightIn(min = 48.dp)
+                                    .pressScale(signInInteraction, pressedScale = 0.96f)
                                     .testTag("profile_google_sign_in_button")
                             ) {
                                 Icon(
@@ -371,12 +387,18 @@ fun ProfileScreen(
                                 Text(if (isEn) "Sign in with Google" else "Masuk dengan Google")
                             }
                         } else {
+                            val syncInteraction = remember { MutableInteractionSource() }
                             OutlinedButton(
-                                onClick = onSyncCloudNow,
+                                onClick = {
+                                    haptics.confirm()
+                                    onSyncCloudNow()
+                                },
+                                interactionSource = syncInteraction,
                                 shape = RoundedCornerShape(50.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .heightIn(min = 48.dp)
+                                    .pressScale(syncInteraction, pressedScale = 0.96f)
                                     .testTag("profile_sync_cloud_button")
                             ) {
                                 Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -390,12 +412,19 @@ fun ProfileScreen(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
+                            val exportInteraction = remember { MutableInteractionSource() }
+                            val importInteraction = remember { MutableInteractionSource() }
                             OutlinedButton(
-                                onClick = onExportBackup,
+                                onClick = {
+                                    haptics.tick()
+                                    onExportBackup()
+                                },
+                                interactionSource = exportInteraction,
                                 shape = RoundedCornerShape(50.dp),
                                 modifier = Modifier
                                     .weight(1f)
                                     .heightIn(min = 48.dp)
+                                    .pressScale(exportInteraction, pressedScale = 0.96f)
                                     .testTag("profile_export_backup_button")
                             ) {
                                 Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -403,11 +432,16 @@ fun ProfileScreen(
                                 Text(if (isEn) "Backup JSON" else "Ekspor JSON", maxLines = 1)
                             }
                             OutlinedButton(
-                                onClick = onImportBackup,
+                                onClick = {
+                                    haptics.tick()
+                                    onImportBackup()
+                                },
+                                interactionSource = importInteraction,
                                 shape = RoundedCornerShape(50.dp),
                                 modifier = Modifier
                                     .weight(1f)
                                     .heightIn(min = 48.dp)
+                                    .pressScale(importInteraction, pressedScale = 0.96f)
                                     .testTag("profile_import_backup_button")
                             ) {
                                 Icon(Icons.Rounded.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
