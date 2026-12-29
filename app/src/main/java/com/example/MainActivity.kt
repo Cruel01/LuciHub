@@ -331,7 +331,8 @@ private fun HalamanAuthenticatedApp(
                                         vm.setThemeMode(next)
                                     },
                                     onToggleLanguage = vm::toggleAppLanguage,
-                                    onOpenExplorer = { navigateToTab(ScreenRoute.Explorer) }
+                                    onOpenExplorer = { navigateToTab(ScreenRoute.Explorer) },
+                                    onOpenProfile = { navigateToTab(ScreenRoute.Profile) }
                                 )
 
                                 1 -> ExplorerScreen(
@@ -485,7 +486,8 @@ private fun HalamanAuthenticatedApp(
                                             synopsisLoading = detailSynopsisLoading,
                                             onReloadDetail = { vm.loadDetail(it, forceRefresh = true) },
                                             cachedAtMillis = detailChaptersCachedAt,
-                                            chapterStatus = detailChapterStatus
+                                            chapterStatus = detailChapterStatus,
+                                            onCoverLoadFailed = vm::onDetailCoverLoadFailed
                                         )
                                     }
                                 }

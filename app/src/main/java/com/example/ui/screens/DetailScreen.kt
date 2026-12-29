@@ -164,7 +164,8 @@ fun DetailScreen(
     synopsisLoading: Boolean = false,
     onReloadDetail: (ManhwaItem) -> Unit = onLoadDetail,
     cachedAtMillis: Long = 0L,
-    chapterStatus: DetailChapterStatusState = DetailChapterStatusState()
+    chapterStatus: DetailChapterStatusState = DetailChapterStatusState(),
+    onCoverLoadFailed: (ManhwaItem, com.example.core.ImageFailureKind) -> Unit = { _, _ -> }
 ) {
     BackHandler { onBack() }
     LaunchedEffect(manhwa.id) { onLoadDetail(manhwa) }
@@ -316,34 +317,51 @@ fun DetailScreen(
                             contentDescription = cleanTitle,
                             modifier = Modifier.fillMaxSize(),
                             cornerRadius = 22,
-                            refererUrl = effectiveCoverReferer
+                            refererUrl = effectiveCoverReferer,
+                            onCoverLoadFailed = { _, kind ->
+                                onCoverLoadFailed(manhwa, kind)
+                            }
                         )
-                        manhwa.sourceNames.firstOrNull()?.let { src ->
-                            SourceBadgePill(
-                                sourceName = src,
-                                modifier = Modifier
-                                    .align(Alignment.TopEnd)
-                                    .padding(8.dp)
-                            )
-                        }
                     }
 
-                    // Bottom-right status & rating pill
-                    Surface(
-                        shape = RoundedCornerShape(50.dp),
-                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)),
+                    // Bottom overlay row: Source badge (left) and rating/status pill (right)
+                    Row(
                         modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(end = 20.dp, bottom = 14.dp)
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = if (manhwa.rating > 0) "★ %.1f · %s".format(manhwa.rating, manhwa.statusEnum().label)
-                            else manhwa.statusEnum().label,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                        )
+                        val firstSource = manhwa.sourceNames.firstOrNull().orEmpty()
+                        if (firstSource.isNotBlank()) {
+                            SourceBadgePill(
+                                sourceName = firstSource,
+                                modifier = Modifier
+                                    .weight(1f, fill = false)
+                                    .padding(end = 8.dp)
+                                    .testTag("detail_source_badge")
+                            )
+                        } else {
+                            Spacer(modifier = Modifier.width(1.dp))
+                        }
+
+                        Surface(
+                            shape = RoundedCornerShape(50.dp),
+                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)),
+                            modifier = Modifier.testTag("detail_rating_status_pill")
+                        ) {
+                            Text(
+                                text = if (manhwa.rating > 0) "★ %.1f · %s".format(manhwa.rating, manhwa.statusEnum().label)
+                                else manhwa.statusEnum().label,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            )
+                        }
                     }
                 }
             }

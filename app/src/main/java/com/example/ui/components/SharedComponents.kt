@@ -334,14 +334,28 @@ fun ManhwaCoverImage(
     contentDescription: String,
     modifier: Modifier = Modifier,
     cornerRadius: Int = 18,
-    refererUrl: String = ""
+    refererUrl: String = "",
+    onCoverLoadFailed: ((failedUrl: String, kind: com.example.core.ImageFailureKind) -> Unit)? = null
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
     if (!com.example.core.NetworkImageLoader.isInstalled()) {
         com.example.core.NetworkImageLoader.ensureInstalled(context)
     }
-    var showFallback by remember(coverUrl, refererUrl) { mutableStateOf(coverUrl.isBlank()) }
-    var loadedSuccess by remember(coverUrl, refererUrl) { mutableStateOf(false) }
+    val normalizedCoverUrl = remember(coverUrl, refererUrl) {
+        com.example.core.NetworkImageLoader.normalizeImageUrl(coverUrl, refererUrl)
+    }
+    var currentTier by remember(normalizedCoverUrl, refererUrl) {
+        mutableStateOf(com.example.core.CoverHeaderTier.SOURCE_REFERER_AND_ORIGIN)
+    }
+    var showFallback by remember(normalizedCoverUrl, refererUrl) {
+        mutableStateOf(normalizedCoverUrl.isBlank())
+    }
+    var loadedSuccess by remember(normalizedCoverUrl, refererUrl) {
+        mutableStateOf(false)
+    }
+    var failureReported by remember(normalizedCoverUrl, refererUrl) {
+        mutableStateOf(false)
+    }
 
     Box(
         modifier = modifier
@@ -349,13 +363,14 @@ fun ManhwaCoverImage(
             .background(MaterialTheme.colorScheme.surfaceVariant),
         contentAlignment = Alignment.Center
     ) {
-        if (coverUrl.isNotBlank() && !showFallback) {
-            val request = remember(coverUrl, refererUrl) {
+        if (normalizedCoverUrl.isNotBlank() && !showFallback) {
+            val request = remember(normalizedCoverUrl, refererUrl, currentTier) {
                 com.example.core.NetworkImageLoader.buildImageRequest(
                     context = context,
-                    imageUrl = coverUrl,
+                    imageUrl = normalizedCoverUrl,
                     sourceOrChapterUrl = refererUrl,
-                    preferCompactRgb565 = true
+                    preferCompactRgb565 = true,
+                    headerTier = currentTier
                 )
             }
             if (!loadedSuccess) {
@@ -371,7 +386,21 @@ fun ManhwaCoverImage(
                 contentDescription = contentDescription,
                 contentScale = ContentScale.Crop,
                 onSuccess = { loadedSuccess = true },
-                onError = { showFallback = true },
+                onError = { errState ->
+                    val kind = com.example.core.NetworkImageLoader.classifyImageFailure(
+                        errState.result.throwable
+                    )
+                    val nextTier = com.example.core.NetworkImageLoader.nextRetryTier(currentTier, kind)
+                    if (nextTier != null) {
+                        currentTier = nextTier
+                    } else {
+                        showFallback = true
+                        if (!failureReported) {
+                            failureReported = true
+                            onCoverLoadFailed?.invoke(normalizedCoverUrl, kind)
+                        }
+                    }
+                },
                 modifier = Modifier.fillMaxSize()
             )
         } else {

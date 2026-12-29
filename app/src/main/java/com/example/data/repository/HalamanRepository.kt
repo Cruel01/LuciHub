@@ -641,16 +641,44 @@ class HalamanRepository(
     suspend fun updateManhwaDetailMetadata(
         manhwaId: String,
         synopsis: String? = null,
-        totalChapters: Long? = null
+        totalChapters: Long? = null,
+        coverUrl: String? = null,
+        coverRefererUrl: String? = null,
+        status: ManhwaStatus? = null,
+        allowReplaceCover: Boolean = false
     ): Result<Unit> {
-        if (isGuest) return guestLocal.updateManhwaDetailMetadata(manhwaId, synopsis, totalChapters)
+        if (isGuest) {
+            return guestLocal.updateManhwaDetailMetadata(
+                manhwaId = manhwaId,
+                synopsis = synopsis,
+                totalChapters = totalChapters,
+                coverUrl = coverUrl,
+                coverRefererUrl = coverRefererUrl,
+                status = status,
+                allowReplaceCover = allowReplaceCover
+            )
+        }
         val uid = try { requireUserId() } catch (e: Exception) { return Result.failure(e) }
         val ref = db.collection("users").document(uid).collection("library").document(manhwaId)
-        val updates = mutableMapOf<String, Any>("updatedAt" to FieldValue.serverTimestamp())
+        val updates = mutableMapOf<String, Any>()
         val cleanSyn = synopsis?.trim().takeIf { !it.isNullOrBlank() }
         if (cleanSyn != null) updates["synopsis"] = cleanSyn.take(1600)
         if (totalChapters != null && totalChapters > 0L) updates["totalChapters"] = totalChapters
-        if (updates.size <= 1) return Result.success(Unit)
+        val cleanCover = coverUrl?.trim()?.takeIf {
+            it.startsWith("https://", ignoreCase = true) || it.startsWith("http://", ignoreCase = true)
+        }
+        if (cleanCover != null) {
+            updates["coverUrl"] = cleanCover.take(600)
+            val cleanRef = coverRefererUrl?.trim()?.takeIf {
+                it.startsWith("https://", ignoreCase = true) || it.startsWith("http://", ignoreCase = true)
+            }
+            if (cleanRef != null) updates["coverRefererUrl"] = cleanRef.take(600)
+        }
+        if (status != null && status != ManhwaStatus.UNKNOWN) {
+            updates["status"] = status.name
+        }
+        if (updates.isEmpty()) return Result.success(Unit)
+        updates["updatedAt"] = FieldValue.serverTimestamp()
         return try {
             ref.update(updates).await()
             Result.success(Unit)
@@ -660,6 +688,47 @@ class HalamanRepository(
             handleFirestoreError(e, OperationType.UPDATE, ref.path)
             Result.failure(e)
         }
+    }
+
+    /**
+     * Strictly fetches metadata from the exact same source and canonical series URL.
+     * Skips MangaDex to honor official API / challenge policy.
+     */
+    suspend fun backfillManhwaSeriesMetadata(
+        manhwa: ManhwaItem,
+        sources: List<ManhwaSource>
+    ): com.example.data.network.SeriesMetadataEnrichment? {
+        val rawUrl = manhwa.sourceUrls.firstOrNull { it.startsWith("http", ignoreCase = true) }
+            ?: return null
+        val canonicalUrl = MangaRouteParser.parse(rawUrl).canonicalSeriesUrl.ifBlank { rawUrl.trim() }
+        val sourceId = manhwa.primarySourceId.ifBlank {
+            sources.firstOrNull { s ->
+                manhwa.sourceNames.any { it.equals(s.name, ignoreCase = true) }
+            }?.id.orEmpty()
+        }
+        if (sourceId.equals("src_mangadex", ignoreCase = true) || canonicalUrl.contains("mangadex.org", ignoreCase = true)) {
+            return null
+        }
+        val source = sources.firstOrNull { it.id == sourceId }
+            ?: DefaultSourcesCatalog.ALL.firstOrNull { it.id == sourceId }?.let { seed ->
+                ManhwaSource(
+                    id = seed.id,
+                    name = seed.name,
+                    baseUrl = seed.baseUrl,
+                    adapterType = seed.adapter.name,
+                    enabled = true
+                )
+            }
+            ?: ManhwaSource(
+                id = sourceId.ifBlank { "src_auto" },
+                name = manhwa.sourceNames.firstOrNull().orEmpty(),
+                baseUrl = canonicalUrl,
+                adapterType = AdapterType.AUTO_GENERAL.name,
+                enabled = true
+            )
+        return runCatching {
+            fetcher.enrichSeriesMetadata(source, canonicalUrl)
+        }.getOrNull()
     }
 
     suspend fun fetchSynopsisForManhwa(manhwa: ManhwaItem, sources: List<ManhwaSource>): String {

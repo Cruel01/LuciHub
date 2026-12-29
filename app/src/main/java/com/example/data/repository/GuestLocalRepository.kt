@@ -336,17 +336,51 @@ class GuestLocalRepository(
     suspend fun updateManhwaDetailMetadata(
         manhwaId: String,
         synopsis: String? = null,
-        totalChapters: Long? = null
+        totalChapters: Long? = null,
+        coverUrl: String? = null,
+        coverRefererUrl: String? = null,
+        status: ManhwaStatus? = null,
+        allowReplaceCover: Boolean = false
     ): Result<Unit> = try {
         val existing = guestDao.getManhwa(manhwaId)
         if (existing != null) {
             val nextSyn = synopsis?.trim().takeIf { !it.isNullOrBlank() } ?: existing.synopsis
             val nextCh = totalChapters?.takeIf { it > 0L && it >= existing.totalChapters } ?: existing.totalChapters
-            if (nextSyn != existing.synopsis || nextCh != existing.totalChapters) {
+            val validNewCover = coverUrl?.trim()?.takeIf {
+                it.startsWith("https://", ignoreCase = true) || it.startsWith("http://", ignoreCase = true)
+            }
+            val nextCover = if (validNewCover != null && (existing.coverUrl.isBlank() || allowReplaceCover)) {
+                validNewCover.take(600)
+            } else {
+                existing.coverUrl
+            }
+            val validNewRef = coverRefererUrl?.trim()?.takeIf {
+                it.startsWith("https://", ignoreCase = true) || it.startsWith("http://", ignoreCase = true)
+            }
+            val nextRef = if (validNewRef != null && (existing.coverRefererUrl.isBlank() || (allowReplaceCover && nextCover != existing.coverUrl))) {
+                validNewRef.take(600)
+            } else {
+                existing.coverRefererUrl
+            }
+            val existingStatus = ManhwaStatus.fromRaw(existing.status)
+            val nextStatus = if (status != null && status != ManhwaStatus.UNKNOWN && existingStatus == ManhwaStatus.UNKNOWN) {
+                status.name
+            } else {
+                existing.status
+            }
+            if (nextSyn != existing.synopsis ||
+                nextCh != existing.totalChapters ||
+                nextCover != existing.coverUrl ||
+                nextRef != existing.coverRefererUrl ||
+                nextStatus != existing.status
+            ) {
                 guestDao.upsertManhwa(
                     existing.copy(
                         synopsis = nextSyn,
                         totalChapters = nextCh,
+                        coverUrl = nextCover,
+                        coverRefererUrl = nextRef,
+                        status = nextStatus,
                         updatedAt = System.currentTimeMillis()
                     )
                 )

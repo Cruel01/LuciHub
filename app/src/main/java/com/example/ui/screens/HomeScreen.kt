@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -62,6 +63,9 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -117,7 +121,8 @@ fun HomeScreen(
     onOpenSettings: () -> Unit,
     onQuickThemeTap: () -> Unit,
     onToggleLanguage: () -> Unit,
-    onOpenExplorer: () -> Unit
+    onOpenExplorer: () -> Unit,
+    onOpenProfile: () -> Unit = {}
 ) {
     val strings = LocalAppStrings.current
     val libraryById = remember(state.library) { state.library.associateBy { it.id } }
@@ -491,10 +496,33 @@ fun HomeScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
+                val brandInteraction = remember { MutableInteractionSource() }
+                val brandHaptics = rememberIosHaptic()
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .pressScale(brandInteraction, pressedScale = 0.96f)
+                        .clickable(
+                            interactionSource = brandInteraction,
+                            indication = LocalIndication.current,
+                            role = Role.Button
+                        ) {
+                            brandHaptics.tick()
+                            onOpenProfile()
+                        }
+                        .semantics(mergeDescendants = true) {
+                            contentDescription = if (strings.langCode == "en") {
+                                "LuciHub, open profile"
+                            } else {
+                                "LuciHub, buka profil"
+                            }
+                        }
+                        .padding(horizontal = 4.dp, vertical = 2.dp)
+                        .testTag("home_brand_profile_button")
                 ) {
                     LucielleBrandAvatar(sizeDp = 38)
                     Column(modifier = Modifier.weight(1f)) {

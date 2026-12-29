@@ -218,6 +218,9 @@ class HalamanViewModel(
 
     private var detailLoadJob: Job? = null
     private var detailSynopsisJob: Job? = null
+    private var detailCoverJob: Job? = null
+    private val detailGenerationId = AtomicLong(0L)
+    private val coverBackfillCooldowns = LinkedHashMap<String, Long>()
     private var activeDetailManhwaId: String = ""
 
     private val _readerState = MutableStateFlow(ReaderSessionState())
@@ -1245,10 +1248,12 @@ class HalamanViewModel(
     // --- Detail & Offline Download ---
     fun loadDetail(manhwa: ManhwaItem, forceRefresh: Boolean = false) {
         val switchingTitle = activeDetailManhwaId != manhwa.id
+        val gen = detailGenerationId.incrementAndGet()
         // Cancel in-flight loads; clear previous title's stale rows only when switching titles
         // so manual Reload keeps cached chapters visible while spinning.
         detailLoadJob?.cancel()
         detailSynopsisJob?.cancel()
+        detailCoverJob?.cancel()
         activeDetailManhwaId = manhwa.id
         if (switchingTitle) {
             _detailChapters.value = emptyList()
@@ -1335,7 +1340,7 @@ class HalamanViewModel(
             _detailSynopsisLoading.value = true
             detailSynopsisJob = viewModelScope.launch {
                 val fetched = repository.fetchSynopsisForManhwa(manhwa, uiState.value.sources)
-                if (activeDetailManhwaId == manhwa.id) {
+                if (detailGenerationId.get() == gen && activeDetailManhwaId == manhwa.id) {
                     if (fetched.isNotBlank()) {
                         _hydratedDetailSynopsis.value = fetched
                         repository.updateManhwaDetailMetadata(
@@ -1344,6 +1349,100 @@ class HalamanViewModel(
                         )
                     }
                     _detailSynopsisLoading.value = false
+                }
+            }
+        }
+
+        // Automatic non-destructive cover/status backfill strictly from the same source + canonical URL
+        if (manhwa.coverUrl.isBlank() || manhwa.statusEnum() == ManhwaStatus.UNKNOWN || forceRefresh) {
+            triggerDetailCoverBackfill(
+                manhwa = manhwa,
+                generation = gen,
+                allowReplaceCover = false,
+                forceIgnoreCooldown = forceRefresh
+            )
+        }
+    }
+
+    fun onDetailCoverLoadFailed(
+        manhwa: ManhwaItem,
+        failureKind: com.example.core.ImageFailureKind
+    ) {
+        // Respect rate limits and challenge policies: never trigger backfill storms
+        if (failureKind == com.example.core.ImageFailureKind.RATE_LIMITED_429 ||
+            failureKind == com.example.core.ImageFailureKind.CHALLENGE_BLOCKED
+        ) {
+            return
+        }
+        if (activeDetailManhwaId != manhwa.id) return
+        val gen = detailGenerationId.get()
+        triggerDetailCoverBackfill(
+            manhwa = manhwa,
+            generation = gen,
+            allowReplaceCover = true,
+            forceIgnoreCooldown = false
+        )
+    }
+
+    private fun triggerDetailCoverBackfill(
+        manhwa: ManhwaItem,
+        generation: Long,
+        allowReplaceCover: Boolean,
+        forceIgnoreCooldown: Boolean
+    ) {
+        val rawUrl = manhwa.sourceUrls.firstOrNull { it.startsWith("http", ignoreCase = true) } ?: return
+        val canonical = MangaRouteParser.parse(rawUrl).canonicalSeriesUrl.ifBlank { rawUrl.trim() }
+        val identityKey = "${manhwa.primarySourceId}|${canonical.lowercase()}"
+        val now = System.currentTimeMillis()
+        val lastAttempt = synchronized(coverBackfillCooldowns) { coverBackfillCooldowns[identityKey] ?: 0L }
+        val cooldownMs = 15L * 60L * 1000L // 15 minutes per (sourceId + canonicalSeriesUrl)
+        if (!forceIgnoreCooldown && now - lastAttempt < cooldownMs) return
+        synchronized(coverBackfillCooldowns) {
+            coverBackfillCooldowns[identityKey] = now
+            while (coverBackfillCooldowns.size > 64) {
+                val oldestKey = coverBackfillCooldowns.keys.firstOrNull() ?: break
+                coverBackfillCooldowns.remove(oldestKey)
+            }
+        }
+        detailCoverJob?.cancel()
+        detailCoverJob = viewModelScope.launch {
+            val enriched = repository.backfillManhwaSeriesMetadata(manhwa, uiState.value.sources) ?: return@launch
+            // Race guard: never mutate UI/storage if user already navigated to another Detail screen
+            if (detailGenerationId.get() != generation || activeDetailManhwaId != manhwa.id) return@launch
+            val candidateCover = enriched.coverUrl?.trim()?.takeIf {
+                it.startsWith("https://", ignoreCase = true) || it.startsWith("http://", ignoreCase = true)
+            }
+            val coverToWrite = if (candidateCover != null &&
+                (manhwa.coverUrl.isBlank() || (allowReplaceCover && candidateCover != manhwa.coverUrl))
+            ) {
+                candidateCover
+            } else {
+                null
+            }
+            val refToWrite = if (coverToWrite != null) {
+                enriched.coverRefererUrl?.trim()?.takeIf { it.startsWith("http", ignoreCase = true) }
+            } else {
+                null
+            }
+            val statusToWrite = enriched.status?.takeIf {
+                it != ManhwaStatus.UNKNOWN && manhwa.statusEnum() == ManhwaStatus.UNKNOWN
+            }
+            val chaptersToWrite = enriched.totalChapters?.takeIf { it > manhwa.totalChapters }
+            val synToWrite = enriched.synopsis?.trim()?.takeIf {
+                it.isNotBlank() && cleanSynopsisText(manhwa.synopsis).isBlank()
+            }
+            if (coverToWrite != null || statusToWrite != null || chaptersToWrite != null || synToWrite != null) {
+                repository.updateManhwaDetailMetadata(
+                    manhwaId = manhwa.id,
+                    synopsis = synToWrite,
+                    totalChapters = chaptersToWrite,
+                    coverUrl = coverToWrite,
+                    coverRefererUrl = refToWrite,
+                    status = statusToWrite,
+                    allowReplaceCover = allowReplaceCover && coverToWrite != null
+                )
+                if (synToWrite != null && detailGenerationId.get() == generation && activeDetailManhwaId == manhwa.id) {
+                    _hydratedDetailSynopsis.value = synToWrite
                 }
             }
         }

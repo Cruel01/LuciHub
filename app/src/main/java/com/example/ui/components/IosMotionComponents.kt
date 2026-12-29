@@ -474,6 +474,7 @@ fun <T> IosSegmentedPill(
         modifier = modifier.fillMaxWidth()
     ) {
         BoxWithConstraints(
+            contentAlignment = Alignment.CenterStart,
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(4.dp)
@@ -489,6 +490,7 @@ fun <T> IosSegmentedPill(
 
             Box(
                 modifier = Modifier
+                    .align(Alignment.CenterStart)
                     .graphicsLayer { translationX = indicatorOffsetPx }
                     .width(segmentWidth)
                     .height(40.dp)
