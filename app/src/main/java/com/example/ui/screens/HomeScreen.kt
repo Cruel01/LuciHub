@@ -252,6 +252,9 @@ fun HomeScreen(
                             RecommendationCard(
                                 title = rec.title,
                                 coverUrl = rec.coverUrl,
+                                coverRefererUrl = rec.coverRefererUrl.ifBlank {
+                                    item?.coverRefererUrl.orEmpty().ifBlank { item?.sourceUrls?.firstOrNull().orEmpty() }
+                                },
                                 sourceName = item?.sourceNames?.firstOrNull().orEmpty(),
                                 score = rec.matchScore.toInt(),
                                 reason = rec.reason,
@@ -586,7 +589,8 @@ private fun LatestUpdateStoreCard(
                     coverUrl = item.coverUrl,
                     contentDescription = item.title,
                     modifier = Modifier.fillMaxSize(),
-                    cornerRadius = 16
+                    cornerRadius = 16,
+                    refererUrl = item.coverRefererUrl.ifBlank { item.sourceUrls.firstOrNull().orEmpty() }
                 )
                 SourceBadgePill(
                     sourceName = sourceName,
@@ -743,7 +747,8 @@ private fun CompactManhwaCard(
                 coverUrl = item.coverUrl,
                 contentDescription = item.title,
                 modifier = Modifier.fillMaxSize(),
-                cornerRadius = 18
+                cornerRadius = 18,
+                refererUrl = item.coverRefererUrl.ifBlank { item.sourceUrls.firstOrNull().orEmpty() }
             )
             if (srcName.isNotBlank()) {
                 SourceBadgePill(
@@ -809,6 +814,7 @@ private fun CompactManhwaCard(
 private fun RecommendationCard(
     title: String,
     coverUrl: String,
+    coverRefererUrl: String = "",
     sourceName: String,
     score: Int,
     reason: String,
@@ -843,7 +849,8 @@ private fun RecommendationCard(
                     coverUrl = coverUrl,
                     contentDescription = title,
                     modifier = Modifier.fillMaxSize(),
-                    cornerRadius = 14
+                    cornerRadius = 14,
+                    refererUrl = coverRefererUrl
                 )
                 if (sourceName.isNotBlank()) {
                     SourceBadgePill(

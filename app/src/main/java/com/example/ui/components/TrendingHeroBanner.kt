@@ -41,11 +41,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -222,14 +222,16 @@ private fun TrendingBannerSlide(
             .fillMaxSize()
             .clickable(onClick = onOpenDetail)
     ) {
-        // Soft blurred backdrop poster for lush editorial warmth
+        // Soft dimmed backdrop poster + layered gradient scrim (zero software blur overhead on older Android GPUs)
+        val effectiveReferer = item.coverRefererUrl.ifBlank { item.sourceUrls.firstOrNull().orEmpty() }
         ManhwaCoverImage(
             coverUrl = item.coverUrl,
             contentDescription = item.title,
             cornerRadius = 0,
+            refererUrl = effectiveReferer,
             modifier = Modifier
                 .fillMaxSize()
-                .blur(12.dp)
+                .graphicsLayer { alpha = 0.44f }
         )
         Box(
             modifier = Modifier
@@ -364,6 +366,7 @@ private fun TrendingBannerSlide(
                     coverUrl = item.coverUrl,
                     contentDescription = item.title,
                     cornerRadius = 14,
+                    refererUrl = effectiveReferer,
                     modifier = Modifier.fillMaxSize()
                 )
             }

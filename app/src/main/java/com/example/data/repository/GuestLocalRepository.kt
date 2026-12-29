@@ -35,10 +35,14 @@ import com.example.data.model.UserProfile
 import com.example.data.model.cleanSynopsisText
 import com.example.data.model.curatedBuiltInSources
 import com.example.data.model.normalizeTitleKey
+import com.example.data.network.DEFAULT_SEARCH_DISPLAY_LIMIT
+import com.example.data.network.DEFAULT_SEARCH_MAX_CANDIDATES
 import com.example.data.network.DEFAULT_WAVE_CAPACITY
+import com.example.data.network.MangaRouteParser
 import com.example.data.network.MultiSourceFetcher
 import com.example.data.preferences.ReaderPreferencesRepository
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import java.text.SimpleDateFormat
@@ -64,8 +68,14 @@ class GuestLocalRepository(
     fun observeRecommendations(): Flow<List<AiRecommendation>> = guestDao.observeRecommendations().map { list -> list.map { it.toDomain() } }
 
     suspend fun ensureInitialized(): Result<Unit> = try {
-        if (guestDao.getProfile() == null) {
-            guestDao.upsertProfile(GuestProfileEntity(displayName = "Tamu LuciHub"))
+        val existingProfile = guestDao.getProfile()
+        if (existingProfile == null) {
+            guestDao.upsertProfile(GuestProfileEntity(displayName = "Pembaca LuciHub"))
+        } else if (existingProfile.displayName.isBlank() ||
+            existingProfile.displayName.equals("Tamu LuciHub", ignoreCase = true) ||
+            existingProfile.displayName.equals("Tamu Halaman", ignoreCase = true)
+        ) {
+            guestDao.upsertProfile(existingProfile.copy(displayName = "Pembaca LuciHub"))
         }
         val existingCount = guestDao.countSources()
         if (existingCount == 0) {
@@ -230,8 +240,25 @@ class GuestLocalRepository(
         Result.failure(e)
     }
 
+    suspend fun updateDisplayName(rawName: String): Result<String> = try {
+        val cleaned = rawName.trim().replace(Regex("""\s+"""), " ").take(40)
+        if (cleaned.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Nama tidak boleh kosong."))
+        }
+        val current = guestDao.getProfile() ?: GuestProfileEntity(displayName = cleaned)
+        guestDao.upsertProfile(current.copy(displayName = cleaned))
+        Result.success(cleaned)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Result.failure(e)
+    }
+
     suspend fun deleteManhwa(manhwaId: String): Result<Unit> = try {
         guestDao.deleteManhwa(manhwaId)
+        offlineDao.deleteCachedChaptersForManhwa(manhwaId)
+        offlineDao.deleteCachedChapterPagesForManhwa(manhwaId)
+        offlineDao.clearPendingUnlockForManhwa(manhwaId)
         Result.success(Unit)
     } catch (e: Exception) {
         Result.failure(e)
@@ -242,6 +269,8 @@ class GuestLocalRepository(
         guestDao.clearAllBookmarks()
         guestDao.clearRecommendations()
         offlineDao.clearAllOfflineChapters()
+        offlineDao.clearAllCachedChapters()
+        offlineDao.clearAllCachedChapterPages()
         offlineDao.clearAllResumePositions()
         Result.success(Unit)
     } catch (e: Exception) {
@@ -256,12 +285,16 @@ class GuestLocalRepository(
         }
         val bmId = sanitizeId("title_${item.id}")
         if (newFav) {
+            val resolvedReferer = MangaRouteParser.pickBestCoverReferer(
+                item.coverUrl, item.coverRefererUrl, item.sourceUrls
+            )
             guestDao.upsertBookmark(
                 GuestBookmarkEntity(
                     id = bmId,
                     manhwaId = item.id,
                     manhwaTitle = item.title,
                     coverUrl = item.coverUrl,
+                    coverRefererUrl = resolvedReferer,
                     bookmarkType = BookmarkType.TITLE.name,
                     chapterId = "",
                     chapterNumber = 0.0,
@@ -324,12 +357,16 @@ class GuestLocalRepository(
         note: String
     ): Result<Unit> = try {
         val id = sanitizeId("pg_${manhwa.id}_${chapterId}_$pageNumber")
+        val resolvedReferer = MangaRouteParser.pickBestCoverReferer(
+            manhwa.coverUrl, manhwa.coverRefererUrl, manhwa.sourceUrls
+        )
         guestDao.upsertBookmark(
             GuestBookmarkEntity(
                 id = id,
                 manhwaId = manhwa.id,
                 manhwaTitle = manhwa.title,
                 coverUrl = manhwa.coverUrl,
+                coverRefererUrl = resolvedReferer,
                 bookmarkType = BookmarkType.PAGE.name,
                 chapterId = chapterId,
                 chapterNumber = chapterNumber,
@@ -433,6 +470,7 @@ class GuestLocalRepository(
                             synopsis = cleanSynopsisText(existing.synopsis),
                             coverUrl = existing.coverUrl,
                             author = existing.author,
+                            coverRefererUrl = existing.coverRefererUrl,
                             status = existing.statusEnum(),
                             rating = existing.rating,
                             totalChapters = existing.totalChapters,
@@ -457,6 +495,9 @@ class GuestLocalRepository(
                             synopsis = cleanSynopsisText(d.synopsis),
                             coverUrl = d.coverUrl,
                             author = d.author,
+                            coverRefererUrl = d.coverRefererUrl.ifBlank {
+                                MangaRouteParser.pickBestCoverReferer(d.coverUrl, "", listOf(d.sourceUrl))
+                            },
                             status = d.status,
                             rating = d.rating,
                             totalChapters = d.totalChapters,
@@ -482,6 +523,11 @@ class GuestLocalRepository(
                 val draft = distinctSources.first()
                 val id = sanitizeId(existing?.id ?: "mh_${draft.sourceName}_${draft.externalId.ifBlank { key }}")
                 val current = existing?.let { guestDao.getManhwa(it.id) }
+                val resolvedReferer = draft.coverRefererUrl.ifBlank {
+                    current?.coverRefererUrl.orEmpty().ifBlank {
+                        MangaRouteParser.pickBestCoverReferer(draft.coverUrl, "", listOf(draft.sourceUrl))
+                    }
+                }
                 guestDao.upsertManhwa(
                     GuestManhwaEntity(
                         id = id,
@@ -489,6 +535,7 @@ class GuestLocalRepository(
                         normalizedKey = key.take(200),
                         synopsis = cleanSynopsisText(draft.synopsis).ifBlank { current?.synopsis.orEmpty() }.take(4000),
                         coverUrl = draft.coverUrl.ifBlank { current?.coverUrl.orEmpty() }.take(600),
+                        coverRefererUrl = resolvedReferer.take(600),
                         author = draft.author.ifBlank { current?.author.orEmpty() }.take(120),
                         status = draft.status.name,
                         rating = maxOf(current?.rating ?: 0.0, draft.rating.coerceIn(0.0, 10.0)),
@@ -540,7 +587,12 @@ class GuestLocalRepository(
                     httpCode = it.httpCode,
                     endpointUrl = it.endpointUrl,
                     errorDetail = it.errorDetail,
-                    rejectedJunkCount = it.rejectedJunkCount
+                    rejectedJunkCount = it.rejectedJunkCount,
+                    fetchState = it.fetchState,
+                    failureCategory = it.failureCategory,
+                    finalUrl = it.finalUrl,
+                    contentType = it.contentType,
+                    responseSnippet = it.responseSnippet
                 )
             },
             targetGenre = targetGenre,
@@ -616,12 +668,28 @@ class GuestLocalRepository(
         sources: List<ManhwaSource>,
         query: String,
         preferredLang: String = "id"
-    ): SmartSearchOutcome {
+    ): SmartSearchOutcome = kotlinx.coroutines.coroutineScope {
         val searchTargets = curatedBuiltInSources(sources.map(::normalizeLegacySourceInMemory))
         val localCorePhrases = TitleMatchHelper.extractCoreSearchPhrases(query)
         val localRelatedThemes = TitleMatchHelper.extractLocalRelatedThemes(query)
-        val aiExpansion = aiService.expandManhwaSearchQuery(query).getOrNull()
         val queryNorm = normalizeTitleKey(query)
+
+        val aiDeferred = async {
+            kotlinx.coroutines.withTimeoutOrNull(2_600L) {
+                aiService.expandManhwaSearchQuery(query).getOrNull()
+            }
+        }
+
+        // Immediate pass across all 6 sources without blocking on Gemini AI
+        val initialResults = fetcher.searchTitlesAcrossSources(
+            sources = searchTargets,
+            query = query,
+            expandedQueries = localCorePhrases,
+            preferredLang = preferredLang,
+            limitPerSource = DEFAULT_SEARCH_DISPLAY_LIMIT
+        )
+
+        val aiExpansion = aiDeferred.await()
 
         val relatedThemes = buildList {
             aiExpansion?.relatedThemes?.let(::addAll)
@@ -631,14 +699,36 @@ class GuestLocalRepository(
             .distinctBy { normalizeTitleKey(it) }
             .take(4)
 
-        val expandedForFetch = buildList {
+        val localKeySet = (localCorePhrases + query).map(::normalizeTitleKey).toSet()
+        val aiOnlyFetchKeywords = buildList {
             aiExpansion?.coreKeywords?.let(::addAll)
-            addAll(localCorePhrases)
             aiExpansion?.primaryVariants?.let(::addAll)
-            relatedThemes.firstOrNull()?.let(::add)
         }.map { it.trim() }
-            .filter { it.length >= 3 && normalizeTitleKey(it) != queryNorm }
+            .filter { it.length >= 3 && normalizeTitleKey(it) !in localKeySet }
             .distinctBy { normalizeTitleKey(it) }
+            .take(2)
+
+        // Targeted supplemental retry ONLY on healthy 0-item sources when AI added new distinct keywords
+        val retryTargetIds = initialResults
+            .filter { it.success && it.items.isEmpty() }
+            .map { it.sourceId }
+            .toSet()
+        val results = if (aiOnlyFetchKeywords.isNotEmpty() && retryTargetIds.isNotEmpty()) {
+            val retrySources = searchTargets.filter { it.id in retryTargetIds }
+            val extraById = fetcher.searchTitlesAcrossSources(
+                sources = retrySources,
+                query = aiOnlyFetchKeywords.first(),
+                expandedQueries = aiOnlyFetchKeywords.drop(1),
+                preferredLang = preferredLang,
+                limitPerSource = DEFAULT_SEARCH_DISPLAY_LIMIT
+            ).associateBy { it.sourceId }
+            initialResults.map { res ->
+                val extra = extraById[res.sourceId]
+                if (extra != null && extra.items.isNotEmpty()) extra else res
+            }
+        } else {
+            initialResults
+        }
 
         val allScoringVariants = buildList {
             aiExpansion?.allAliases?.let(::addAll)
@@ -648,14 +738,6 @@ class GuestLocalRepository(
         }.map { it.trim() }
             .filter { it.length >= 3 }
             .distinctBy { normalizeTitleKey(it) }
-
-        val results = fetcher.searchTitlesAcrossSources(
-            sources = searchTargets,
-            query = query,
-            expandedQueries = expandedForFetch,
-            preferredLang = preferredLang,
-            limitPerSource = 20
-        )
         val statuses = results.map {
             SourceStatusSummary(
                 sourceName = it.sourceName,
@@ -665,7 +747,12 @@ class GuestLocalRepository(
                 httpCode = it.httpCode,
                 endpointUrl = it.endpointUrl,
                 errorDetail = it.errorDetail,
-                rejectedJunkCount = it.rejectedJunkCount
+                rejectedJunkCount = it.rejectedJunkCount,
+                fetchState = it.fetchState,
+                failureCategory = it.failureCategory,
+                finalUrl = it.finalUrl,
+                contentType = it.contentType,
+                responseSnippet = it.responseSnippet
             )
         }
         val allCandidates = results.filter { it.success }.flatMap { res ->
@@ -680,7 +767,7 @@ class GuestLocalRepository(
                     rawTags = d.rawTags,
                     relatedThemes = relatedThemes
                 )
-                if (match.score < 0.34) return@mapNotNull null
+                if (match.score <= 0.0) return@mapNotNull null
 
                 val savedAliases = TitleMatchHelper.mergeAltTitles(
                     d.title,
@@ -698,6 +785,9 @@ class GuestLocalRepository(
                         emptyList()
                     }
                 )
+                val resolvedReferer = d.coverRefererUrl.ifBlank {
+                    MangaRouteParser.pickBestCoverReferer(d.coverUrl, "", listOf(d.sourceUrl))
+                }
                 SmartSearchCandidate(
                     candidateId = "${d.sourceId}_${d.externalId.ifBlank { d.normalizedKey }}",
                     title = d.title,
@@ -721,22 +811,28 @@ class GuestLocalRepository(
                     matchKind = match.kind,
                     matchLabel = match.badgeLabel,
                     matchTier = match.tier,
-                    relatedThemeLabel = match.relatedThemeLabel
+                    relatedThemeLabel = match.relatedThemeLabel,
+                    coverRefererUrl = resolvedReferer
                 )
             }
         }
-        val groups = allCandidates
+        fun MatchTier.rankOrder(): Int = when (this) {
+            MatchTier.DIRECT -> 0
+            MatchTier.RELATED -> 1
+            MatchTier.OTHER_SOURCE -> 2
+        }
+        val rankedGroups = allCandidates
             .filter { it.normalizedKey.isNotBlank() }
             .groupBy { it.normalizedKey }
             .map { (key, list) ->
                 val uniqueBySource = list
                     .sortedWith(
-                        compareBy<SmartSearchCandidate> { if (it.matchTier == MatchTier.DIRECT) 0 else 1 }
+                        compareBy<SmartSearchCandidate> { it.matchTier.rankOrder() }
                             .thenByDescending { it.matchScore }
                     )
                     .distinctBy { it.sourceName.lowercase() }
                     .sortedWith(
-                        compareBy<SmartSearchCandidate> { if (it.matchTier == MatchTier.DIRECT) 0 else 1 }
+                        compareBy<SmartSearchCandidate> { it.matchTier.rankOrder() }
                             .thenByDescending { it.matchScore }
                             .thenBy { c ->
                                 DefaultSourcesCatalog.ALL.indexOfFirst {
@@ -745,7 +841,10 @@ class GuestLocalRepository(
                             }
                     )
                 val best = uniqueBySource.first()
-                val bestCover = uniqueBySource.firstOrNull { it.coverUrl.isNotBlank() }?.coverUrl.orEmpty()
+                val coverCandidate = uniqueBySource.firstOrNull { it.coverUrl.isNotBlank() }
+                val bestCover = coverCandidate?.coverUrl.orEmpty()
+                val bestCoverReferer = coverCandidate?.coverRefererUrl.orEmpty()
+                    .ifBlank { best.coverRefererUrl }
                 val genres = uniqueBySource.flatMap { it.rawTags }.distinct().take(4)
                 val mergedAlts = TitleMatchHelper.mergeAltTitles(
                     best.title,
@@ -763,15 +862,19 @@ class GuestLocalRepository(
                     matchKind = best.matchKind,
                     matchLabel = best.matchLabel,
                     matchTier = best.matchTier,
-                    relatedThemeLabel = best.relatedThemeLabel
+                    relatedThemeLabel = best.relatedThemeLabel,
+                    coverRefererUrl = bestCoverReferer
                 )
             }
             .sortedWith(
-                compareBy<SmartSearchGroup> { if (it.matchTier == MatchTier.DIRECT) 0 else 1 }
+                compareBy<SmartSearchGroup> { it.matchTier.rankOrder() }
                     .thenByDescending { it.matchScore }
                     .thenByDescending { it.candidates.size }
             )
-            .take(24)
+        val primaryAndRelated = rankedGroups.filter { it.matchTier != MatchTier.OTHER_SOURCE }.take(24)
+        val otherGroups = rankedGroups.filter { it.matchTier == MatchTier.OTHER_SOURCE }
+            .take((DEFAULT_SEARCH_MAX_CANDIDATES - primaryAndRelated.size).coerceIn(0, 12))
+        val groups = primaryAndRelated + otherGroups
 
         val displayVariants = buildList {
             aiExpansion?.coreKeywords?.firstOrNull()?.let(::add)
@@ -782,7 +885,7 @@ class GuestLocalRepository(
             .distinctBy { normalizeTitleKey(it) }
             .take(4)
 
-        return SmartSearchOutcome(
+        return@coroutineScope SmartSearchOutcome(
             groups = groups,
             statuses = statuses,
             expandedVariants = displayVariants
@@ -804,6 +907,11 @@ class GuestLocalRepository(
                 normalizedKey = candidate.normalizedKey.take(200),
                 synopsis = cleanSynopsisText(candidate.synopsis).ifBlank { existing?.synopsis.orEmpty() }.take(4000),
                 coverUrl = candidate.coverUrl.ifBlank { existing?.coverUrl.orEmpty() }.take(600),
+                coverRefererUrl = candidate.coverRefererUrl.ifBlank {
+                    existing?.coverRefererUrl.orEmpty().ifBlank {
+                        MangaRouteParser.pickBestCoverReferer(candidate.coverUrl, "", listOf(candidate.sourceUrl))
+                    }
+                }.take(600),
                 author = candidate.author.ifBlank { existing?.author.orEmpty() }.take(120),
                 status = candidate.status.name,
                 rating = maxOf(existing?.rating ?: 0.0, candidate.rating.coerceIn(0.0, 10.0)),
@@ -841,6 +949,11 @@ class GuestLocalRepository(
                 normalizedKey = candidate.normalizedKey.take(200),
                 synopsis = cleanSynopsisText(candidate.synopsis).take(4000),
                 coverUrl = candidate.coverUrl.take(600),
+                coverRefererUrl = candidate.coverRefererUrl.ifBlank {
+                    prev?.coverRefererUrl.orEmpty().ifBlank {
+                        MangaRouteParser.pickBestCoverReferer(candidate.coverUrl, "", listOf(candidate.sourceUrl))
+                    }
+                }.take(600),
                 author = candidate.author.take(120),
                 status = candidate.status.name,
                 rating = candidate.rating.coerceIn(0.0, 10.0),
@@ -895,14 +1008,20 @@ class GuestLocalRepository(
         val favs = library.filter { it.favorite }.map { it.title }
         val drafts = aiService.generateRecommendations(library, progressList, favs)
             .getOrElse { return Result.failure(it) }
+        val libById = library.associateBy { it.id }
         guestDao.clearRecommendations()
         guestDao.upsertRecommendations(
             drafts.mapIndexed { idx, draft ->
+                val matchedItem = libById[draft.manhwaId]
+                val resolvedReferer = matchedItem?.let {
+                    MangaRouteParser.pickBestCoverReferer(draft.coverUrl, it.coverRefererUrl, it.sourceUrls)
+                }.orEmpty()
                 GuestRecommendationEntity(
                     id = sanitizeId("rec_${idx}_${draft.manhwaId}"),
                     manhwaId = draft.manhwaId,
                     title = draft.title,
                     coverUrl = draft.coverUrl,
+                    coverRefererUrl = resolvedReferer,
                     matchScore = draft.matchScore.toLong(),
                     reason = draft.reason,
                     suggestedGenresCsv = GuestManhwaEntity.encodeList(draft.suggestedGenres)
@@ -988,6 +1107,7 @@ class GuestLocalRepository(
                     normalizedKey = item.normalizedKey.ifBlank { normalizeTitleKey(item.title) }.take(200),
                     synopsis = item.synopsis.take(4000),
                     coverUrl = item.coverUrl.take(600),
+                    coverRefererUrl = item.coverRefererUrl.take(600),
                     author = item.author.take(120),
                     status = item.statusEnum().name,
                     rating = item.rating.coerceIn(0.0, 10.0),
@@ -1021,6 +1141,7 @@ class GuestLocalRepository(
                     manhwaId = safeManhwaId,
                     manhwaTitle = bm.manhwaTitle.take(200),
                     coverUrl = bm.coverUrl.take(600),
+                    coverRefererUrl = bm.coverRefererUrl.take(600),
                     bookmarkType = bm.typeEnum().name,
                     chapterId = bm.chapterId.take(200),
                     chapterNumber = bm.chapterNumber.coerceAtLeast(0.0),

@@ -1,8 +1,9 @@
 package com.example.data.model
 
 enum class MatchTier(val label: String) {
-    DIRECT("Cocok dengan Kata Kunci"),
-    RELATED("Terkait Tema")
+    DIRECT("Hasil Utama"),
+    RELATED("Hasil Terkait"),
+    OTHER_SOURCE("Hasil Lainnya")
 }
 
 enum class MatchKind(val label: String) {
@@ -190,7 +191,7 @@ object TitleMatchHelper {
         val normOrig = normalizeTitleKey(originalQuery)
         val normTitle = normalizeTitleKey(candidateTitle)
         if (normOrig.isBlank() || normTitle.isBlank()) {
-            return TitleMatchScore(0.0, MatchKind.FUZZY, "", "", MatchTier.DIRECT)
+            return TitleMatchScore(0.0, MatchKind.FUZZY, "", "Dari Sumber", MatchTier.OTHER_SOURCE)
         }
 
         val lowerSyn = synopsis.lowercase()
@@ -277,7 +278,7 @@ object TitleMatchHelper {
             )
         }
 
-        // 5. Direct tag or synopsis match for the user's exact keyword/theme (even when absent from title!)
+        // 5. Direct tag match for explicit genre/theme queries (synopsis alone is NOT enough for DIRECT/RELATED!)
         val origWords = extractDistinctiveWords(originalQuery)
         if (origWords.isNotEmpty()) {
             val matchedTag = lowerTags.firstOrNull { tag ->
@@ -293,22 +294,9 @@ object TitleMatchHelper {
                     tier = MatchTier.DIRECT
                 )
             }
-            if (synopsis.isNotBlank()) {
-                val directSynHit = lowerSyn.contains(normOrig) ||
-                    origWords.all { w -> w.length >= 4 && lowerSyn.contains(w) }
-                if (directSynHit) {
-                    return TitleMatchScore(
-                        score = 0.60,
-                        kind = MatchKind.FUZZY,
-                        matchedTerm = origWords.take(2).joinToString(" "),
-                        badgeLabel = "Cocok di sinopsis",
-                        tier = MatchTier.DIRECT
-                    )
-                }
-            }
         }
 
-        // 6. Weak direct fallback using best variant or title dice similarity
+        // 6. Weak direct fallback using title/alias/variant similarity -> Hasil Terkait (not primary)
         val bestFallback = maxOf(bestVariantScore, bestAliasScore, directScore)
         if (bestFallback >= 0.34) {
             return TitleMatchScore(
@@ -316,7 +304,7 @@ object TitleMatchHelper {
                 kind = MatchKind.FUZZY,
                 matchedTerm = bestVariantTerm.ifBlank { matchedWords.joinToString(" ") }.take(28),
                 badgeLabel = "Hasil Terdekat",
-                tier = MatchTier.DIRECT
+                tier = MatchTier.RELATED
             )
         }
 
@@ -324,8 +312,7 @@ object TitleMatchHelper {
         val candidateTropeHaystack = buildString {
             append(normTitle).append(' ')
             append(altTitles.joinToString(" ") { normalizeTitleKey(it) }).append(' ')
-            append(lowerTags.joinToString(" ")).append(' ')
-            append(lowerSyn)
+            append(lowerTags.joinToString(" "))
         }
         val matchedTheme = relatedThemes
             .map { it.trim() }
@@ -346,7 +333,22 @@ object TitleMatchHelper {
             )
         }
 
-        return TitleMatchScore(bestFallback, MatchKind.FUZZY, "", "", MatchTier.DIRECT)
+        // 8. Synopsis is a supporting signal ONLY -> keeps candidate inside OTHER_SOURCE ("Hasil Lainnya")
+        val synopsisBonus = if (origWords.isNotEmpty() && synopsis.isNotBlank() &&
+            (lowerSyn.contains(normOrig) || origWords.all { w -> w.length >= 4 && lowerSyn.contains(w) })
+        ) {
+            0.08
+        } else {
+            0.0
+        }
+        val otherScore = (bestFallback + synopsisBonus).coerceIn(0.05, 0.33)
+        return TitleMatchScore(
+            score = otherScore,
+            kind = MatchKind.FUZZY,
+            matchedTerm = if (synopsisBonus > 0.0) origWords.take(2).joinToString(" ") else "",
+            badgeLabel = if (synopsisBonus > 0.0) "Sinopsis Terkait" else "Hasil Sumber",
+            tier = MatchTier.OTHER_SOURCE
+        )
     }
 
     /**

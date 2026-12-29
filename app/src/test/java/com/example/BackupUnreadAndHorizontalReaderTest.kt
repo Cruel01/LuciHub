@@ -272,15 +272,9 @@ class BackupUnreadAndHorizontalReaderTest {
     }
 
     @Test
-    fun profileScreen_surfacesMissingFirebaseStatusAndBackupButtons() {
-        var retried = false
+    fun profileScreen_surfacesLocalStorageAndBackupButtonsWithoutGoogleAuth() {
         var exported = false
         var imported = false
-        val missingState = FirebaseState(
-            status = FirebaseInitStatus.MISSING_CONFIG,
-            detail = "Resource hilang: google_app_id, project_id",
-            missingKeys = listOf("google_app_id", "project_id")
-        )
         composeRule.setContent {
             HalamanTheme(darkTheme = true) {
                 CompositionLocalProvider(LocalAppStrings provides AppStrings.ID) {
@@ -289,21 +283,21 @@ class BackupUnreadAndHorizontalReaderTest {
                         currentUid = "guest_local",
                         onOpenSettings = {},
                         isGuest = true,
-                        firebaseState = missingState,
+                        firebaseState = null,
                         appVersionLabel = "v1.0.9 (9)",
-                        onRetryFirebaseInit = { retried = true },
+                        onRetryFirebaseInit = {},
                         onExportBackup = { exported = true },
                         onImportBackup = { imported = true }
                     )
                 }
             }
         }
-        composeRule.onNodeWithTag("profile_firebase_status_card").assertIsDisplayed()
+        composeRule.onNodeWithTag("profile_local_storage_card").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("v1.0.9 (9)").assertIsDisplayed()
-        composeRule.onNodeWithTag("profile_retry_firebase_button").performScrollTo().performClick()
+        composeRule.onNodeWithTag("profile_google_sign_in_button").assertDoesNotExist()
+        composeRule.onNodeWithTag("profile_retry_firebase_button").assertDoesNotExist()
         composeRule.onNodeWithTag("profile_export_backup_button").performScrollTo().performClick()
         composeRule.onNodeWithTag("profile_import_backup_button").performScrollTo().performClick()
-        assertTrue(retried)
         assertTrue(exported)
         assertTrue(imported)
     }

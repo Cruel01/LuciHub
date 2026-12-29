@@ -46,8 +46,12 @@ object ContentQualityScorer {
         """(?:^|[/._-])(?:page[-_]?|panel[-_]?|p[-_]?)?(\d{1,4})(?:[-_]?(?:optimized|copy|v\d+))?\.(?:jpg|jpeg|png|webp|avif)(?:$|\?)""",
         RegexOption.IGNORE_CASE
     )
+    private val seriesComicSlugPathRx = Regex(
+        """/series/comic/([^/?#]+)""",
+        RegexOption.IGNORE_CASE
+    )
     private val seriesSlugPathRx = Regex(
-        """/(?:series|comic|comics|manga|manhwa|webtoon|title|read)/([^/?#]+)""",
+        """/(?:series|comic|comics|manga|manhwa|webtoon|title)/([^/?#]+)""",
         RegexOption.IGNORE_CASE
     )
     private val chapterPathRx = Regex(
@@ -61,14 +65,22 @@ object ContentQualityScorer {
      * Extracts canonical normalized slug of a series URL (stripping trailing hash fragments like Asura's `-6e0e08db`).
      */
     fun extractSeriesSlug(rawUrlOrSlug: String): String {
-        val raw = rawUrlOrSlug.trim().lowercase()
+        val raw = rawUrlOrSlug.trim()
         if (raw.isBlank()) return ""
-        val path = if (raw.startsWith("http://") || raw.startsWith("https://")) {
-            runCatching { URI(raw).path.orEmpty() }.getOrDefault(raw)
-        } else {
-            raw
+        if (raw.startsWith("http://", ignoreCase = true) || raw.startsWith("https://", ignoreCase = true)) {
+            val parsed = com.example.data.network.MangaRouteParser.parse(raw)
+            if (parsed.normalizedSeriesSlug.isNotBlank()) {
+                return parsed.normalizedSeriesSlug
+            }
         }
-        val slug = seriesSlugPathRx.find(path)?.groupValues?.getOrNull(1)
+        val lower = raw.lowercase()
+        val path = if (lower.startsWith("http://") || lower.startsWith("https://")) {
+            runCatching { URI(lower).path.orEmpty() }.getOrDefault(lower)
+        } else {
+            lower
+        }
+        val slug = seriesComicSlugPathRx.find(path)?.groupValues?.getOrNull(1)
+            ?: seriesSlugPathRx.find(path)?.groupValues?.getOrNull(1)
             ?: path.trim('/').split('/').firstOrNull { it.isNotBlank() && it != "chapter" }.orEmpty()
         return slug.trim('/').lowercase()
     }

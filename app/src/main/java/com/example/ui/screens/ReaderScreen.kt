@@ -217,6 +217,7 @@ fun ReaderScreen(
 
     val externalLink = readerState.activeChapter?.externalUrl?.takeIf { it.startsWith("http") }
         ?: readerState.manhwa?.sourceUrls?.firstOrNull()?.takeIf { it.startsWith("http") }
+        ?: readerState.manhwa?.coverRefererUrl?.takeIf { it.startsWith("http") }
         ?: ""
 
     val totalPages = readerState.pages.size.coerceAtLeast(1)

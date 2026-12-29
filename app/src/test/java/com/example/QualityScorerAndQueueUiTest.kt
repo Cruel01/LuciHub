@@ -275,7 +275,7 @@ class QualityScorerAndQueueUiTest {
 
         // Once unlocked and returning real comic pages, chapter 10 is promoted into the visible list and cleared from pending
         ch10Unlocked = true
-        val listAfterUnlock = repo.loadChaptersForManhwa(item, preferredLanguage = "id")
+        val listAfterUnlock = repo.loadChaptersForManhwa(item, preferredLanguage = "id", forceRefresh = true)
         assertEquals(10.0, listAfterUnlock.first().number, 0.001)
         assertTrue(listAfterUnlock.any { it.number == 9.0 })
         assertEquals(listAfterUnlock.map { it.number }.sortedDescending(), listAfterUnlock.map { it.number })

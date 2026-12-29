@@ -120,7 +120,6 @@ private fun FullWidthContinueCard(
             shape = RoundedCornerShape(24.dp),
             color = MaterialTheme.colorScheme.surfaceVariant,
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.28f)),
-            shadowElevation = 2.dp,
             modifier = Modifier
                 .fillMaxWidth()
                 .pressScale(interactionSource, pressedScale = 0.98f)
@@ -147,7 +146,8 @@ private fun FullWidthContinueCard(
                     coverUrl = progress.coverUrl,
                     contentDescription = progress.manhwaTitle,
                     modifier = Modifier.fillMaxSize(),
-                    cornerRadius = 16
+                    cornerRadius = 16,
+                    refererUrl = progress.coverRefererUrl
                 )
                 if (sourceName.isNotBlank()) {
                     SourceBadgePill(
@@ -434,7 +434,8 @@ private fun DeckCardFace(
                     coverUrl = progress.coverUrl,
                     contentDescription = progress.manhwaTitle,
                     modifier = Modifier.fillMaxSize(),
-                    cornerRadius = 16
+                    cornerRadius = 16,
+                    refererUrl = progress.coverRefererUrl
                 )
                 if (sourceName.isNotBlank()) {
                     SourceBadgePill(

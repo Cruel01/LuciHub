@@ -73,6 +73,17 @@ object NetworkImageLoader {
 
         return ImageLoader.Builder(context.applicationContext)
             .okHttpClient(okHttpClient)
+            .memoryCache {
+                coil.memory.MemoryCache.Builder(context.applicationContext)
+                    .maxSizePercent(0.18)
+                    .build()
+            }
+            .diskCache {
+                coil.disk.DiskCache.Builder()
+                    .directory(context.applicationContext.cacheDir.resolve("image_cache"))
+                    .maxSizeBytes(50L * 1024 * 1024)
+                    .build()
+            }
             .respectCacheHeaders(false)
             .allowHardware(false)
             .crossfade(false)
@@ -138,4 +149,13 @@ object NetworkImageLoader {
         }
         return builder.build()
     }
+
+    fun buildImageRequest(
+        context: Context,
+        cover: com.example.data.model.CoverSource
+    ): ImageRequest = buildImageRequest(
+        context = context,
+        imageUrl = cover.imageUrl,
+        sourceOrChapterUrl = cover.refererUrl
+    )
 }

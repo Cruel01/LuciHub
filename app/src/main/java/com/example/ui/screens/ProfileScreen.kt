@@ -33,6 +33,7 @@ import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.DownloadDone
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.EmojiEvents
 import androidx.compose.material.icons.rounded.LocalFireDepartment
 import androidx.compose.material.icons.rounded.NightsStay
@@ -42,16 +43,22 @@ import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.UploadFile
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -103,11 +110,18 @@ fun ProfileScreen(
     onRetryFirebaseInit: () -> Unit = {},
     onSyncCloudNow: () -> Unit = {},
     onExportBackup: () -> Unit = {},
-    onImportBackup: () -> Unit = {}
+    onImportBackup: () -> Unit = {},
+    onUpdateDisplayName: (String) -> Unit = {}
 ) {
     val strings = LocalAppStrings.current
     val isEn = strings.langCode == "en"
     val profile = state.profile
+    val currentDisplayName = profile?.displayName?.ifBlank {
+        if (isEn) "LuciHub Reader" else "Pembaca LuciHub"
+    } ?: if (isEn) "LuciHub Reader" else "Pembaca LuciHub"
+    var showEditNameDialog by remember { mutableStateOf(false) }
+    var nameDraft by remember(currentDisplayName) { mutableStateOf(currentDisplayName) }
+    var nameError by remember { mutableStateOf<String?>(null) }
     val totalSeconds = profile?.totalReadingSeconds ?: state.progressList.sumOf { it.readingSeconds }
     val chaptersRead = profile?.chaptersRead ?: 0L
     val streak = profile?.streakDays ?: 0L
@@ -182,15 +196,40 @@ fun ProfileScreen(
                                 }
                             }
                             Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = currentDisplayName,
+                                        style = MaterialTheme.typography.titleLarge,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier
+                                            .weight(1f, fill = false)
+                                            .testTag("profile_display_name")
+                                    )
+                                    IconButton(
+                                        onClick = {
+                                            nameDraft = currentDisplayName
+                                            nameError = null
+                                            showEditNameDialog = true
+                                        },
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .testTag("profile_edit_name_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Edit,
+                                            contentDescription = if (isEn) "Edit display name" else "Ubah nama profil",
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
                                 Text(
-                                    text = profile?.displayName ?: if (isEn) "LuciHub Reader" else "Pembaca LuciHub",
-                                    style = MaterialTheme.typography.titleLarge,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                Text(
-                                    text = (if (isGuest) {
-                                        if (isEn) "Guest Mode · " else "Mode Tamu · "
-                                    } else "") + "$xp XP · ${unlockedSet.size}/${AchievementCatalog.ALL.size} " +
+                                    text = "$xp XP · ${unlockedSet.size}/${AchievementCatalog.ALL.size} " +
                                         if (isEn) "badges unlocked" else "lencana terbuka",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -252,22 +291,14 @@ fun ProfileScreen(
                 }
             }
 
-            // Compact Cloud / Firebase Status & Local JSON Backup Controls
+            // Local Storage & Zero-Permission JSON Backup Controls
             item {
-                val cloudActive = !isGuest && (firebaseState == null || firebaseState.isReady)
-                val missingConfig = firebaseState != null && !firebaseState.isReady
                 Surface(
                     shape = RoundedCornerShape(24.dp),
-                    color = if (cloudActive) {
-                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f)
-                    } else if (isGuest) {
-                        MaterialTheme.colorScheme.primaryContainer
-                    } else {
-                        MaterialTheme.colorScheme.surfaceVariant
-                    },
+                    color = MaterialTheme.colorScheme.primaryContainer,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .testTag("profile_firebase_status_card")
+                        .testTag("profile_local_storage_card")
                 ) {
                     Column(
                         modifier = Modifier.padding(16.dp),
@@ -284,27 +315,16 @@ fun ProfileScreen(
                                 modifier = Modifier.weight(1f)
                             ) {
                                 Icon(
-                                    imageVector = when {
-                                        cloudActive -> Icons.Rounded.CloudDone
-                                        missingConfig -> Icons.Rounded.CloudOff
-                                        else -> Icons.Rounded.CloudSync
-                                    },
+                                    imageVector = Icons.Rounded.DownloadDone,
                                     contentDescription = null,
                                     tint = MaterialTheme.colorScheme.onPrimaryContainer
                                 )
                                 Text(
-                                    text = when {
-                                        cloudActive ->
-                                            if (isEn) "Firebase Cloud Active" else "Cloud Firebase Aktif"
-                                        firebaseState?.status == FirebaseInitStatus.MISSING_CONFIG ->
-                                            if (isEn) "Guest Mode · Missing Config" else "Mode Tamu · Konfig Hilang"
-                                        firebaseState?.status == FirebaseInitStatus.INIT_FAILED ->
-                                            if (isEn) "Guest Mode · Init Failed" else "Mode Tamu · Gagal Init"
-                                        else ->
-                                            if (isEn) "Guest Mode (Saved Locally)" else "Mode Tamu (Tersimpan Lokal)"
-                                    },
+                                    text = if (isEn) "Local Storage Active" else "Penyimpanan Lokal Aktif",
                                     style = MaterialTheme.typography.titleSmall,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                             if (appVersionLabel.isNotBlank()) {
@@ -317,96 +337,16 @@ fun ProfileScreen(
                         }
 
                         Text(
-                            text = when {
-                                missingConfig -> buildString {
-                                    if (firebaseState.detail.isNotBlank()) append(firebaseState.detail)
-                                    else append(
-                                        if (isEn) "Firebase config not found in this build."
-                                        else "Konfigurasi Firebase tidak ditemukan di build ini."
-                                    )
-                                    if (firebaseState.missingKeys.isNotEmpty() && !firebaseState.detail.contains(firebaseState.missingKeys.first())) {
-                                        append("\nResource hilang: ${firebaseState.missingKeys.joinToString(", ")}")
-                                    }
-                                }
-                                isGuest -> if (isEn) {
-                                    "Reading history, bookmarks, and progress stay safely on this device. Sign in with Google for cloud sync."
-                                } else {
-                                    "Riwayat baca, bookmark, dan progres tersimpan aman di perangkat ini. Masuk dengan Google untuk sinkronisasi cloud."
-                                }
-                                else -> if (isEn) {
-                                    "Your reading progress and favorites sync with your Google account automatically."
-                                } else {
-                                    "Progres baca dan favoritmu terhubung otomatis dengan akun Google."
-                                }
+                            text = if (isEn) {
+                                "Reading history, bookmarks, and chapters stay safely on your device. Export a JSON backup anytime to move data across phones."
+                            } else {
+                                "Riwayat baca, bookmark, dan progres tersimpan aman langsung di perangkat ini. Ekspor atau impor file JSON kapan saja untuk pindah perangkat."
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.88f)
                         )
 
                         val haptics = rememberIosHaptic()
-                        if (missingConfig) {
-                            val retryInteraction = remember { MutableInteractionSource() }
-                            OutlinedButton(
-                                onClick = {
-                                    haptics.tick()
-                                    onRetryFirebaseInit()
-                                },
-                                interactionSource = retryInteraction,
-                                shape = RoundedCornerShape(50.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 48.dp)
-                                    .pressScale(retryInteraction, pressedScale = 0.96f)
-                                    .testTag("profile_retry_firebase_button")
-                            ) {
-                                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(if (isEn) "Retry Firebase" else "Coba Ulang Firebase")
-                            }
-                        } else if (isGuest) {
-                            val signInInteraction = remember { MutableInteractionSource() }
-                            Button(
-                                onClick = {
-                                    haptics.confirm()
-                                    onSignInWithGoogle()
-                                },
-                                interactionSource = signInInteraction,
-                                shape = RoundedCornerShape(50.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 48.dp)
-                                    .pressScale(signInInteraction, pressedScale = 0.96f)
-                                    .testTag("profile_google_sign_in_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Rounded.Login,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(if (isEn) "Sign in with Google" else "Masuk dengan Google")
-                            }
-                        } else {
-                            val syncInteraction = remember { MutableInteractionSource() }
-                            OutlinedButton(
-                                onClick = {
-                                    haptics.confirm()
-                                    onSyncCloudNow()
-                                },
-                                interactionSource = syncInteraction,
-                                shape = RoundedCornerShape(50.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 48.dp)
-                                    .pressScale(syncInteraction, pressedScale = 0.96f)
-                                    .testTag("profile_sync_cloud_button")
-                            ) {
-                                Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(if (isEn) "Sync Progress Now" else "Sinkronkan Progres Sekarang")
-                            }
-                        }
-
                         // Zero-permission local JSON backup export/import
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -727,18 +667,10 @@ fun ProfileScreen(
             if (state.leaderboard.isEmpty()) {
                 item {
                     Text(
-                        text = if (isGuest) {
-                            if (isEn) {
-                                "Sign in with Google to sync reading progress and join the live community leaderboard."
-                            } else {
-                                "Masuk dengan Google untuk menyinkronkan progres bacaan dan bergabung di papan peringkat komunitas secara real-time."
-                            }
+                        text = if (isEn) {
+                            "Your reading stats, streak, and unlocked achievement badges are recorded locally on this device."
                         } else {
-                            if (isEn) {
-                                "The community leaderboard will appear automatically after readers complete their first chapter."
-                            } else {
-                                "Papan peringkat komunitas akan tampil otomatis setelah pembaca menyelesaikan bab pertama."
-                            }
+                            "Statistik baca, streak harian, dan lencana pencapaianmu tercatat langsung di perangkat ini."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -823,6 +755,67 @@ fun ProfileScreen(
                 }
             }
         }
+    }
+
+    if (showEditNameDialog) {
+        AlertDialog(
+            onDismissRequest = { showEditNameDialog = false },
+            modifier = Modifier.testTag("profile_edit_name_dialog"),
+            title = {
+                Text(if (isEn) "Edit Display Name" else "Ubah Nama Profil")
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedTextField(
+                        value = nameDraft,
+                        onValueChange = { raw ->
+                            nameDraft = raw.take(40)
+                            if (nameError != null) nameError = null
+                        },
+                        singleLine = true,
+                        label = { Text(if (isEn) "Name" else "Nama") },
+                        isError = nameError != null,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("profile_edit_name_input")
+                    )
+                    Text(
+                        text = nameError ?: "${nameDraft.trim().length}/40",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (nameError != null) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        modifier = Modifier.testTag("profile_edit_name_helper")
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val cleaned = nameDraft.trim().replace(Regex("\\s+"), " ")
+                        if (cleaned.isEmpty()) {
+                            nameError = if (isEn) "Name cannot be empty." else "Nama tidak boleh kosong."
+                        } else {
+                            onUpdateDisplayName(cleaned)
+                            showEditNameDialog = false
+                        }
+                    },
+                    modifier = Modifier.testTag("profile_edit_name_save_button")
+                ) {
+                    Text(if (isEn) "Save" else "Simpan")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showEditNameDialog = false },
+                    modifier = Modifier.testTag("profile_edit_name_cancel_button")
+                ) {
+                    Text(if (isEn) "Cancel" else "Batal")
+                }
+            }
+        )
     }
 }
 

@@ -549,10 +549,10 @@ class FrontendScanlationAuditUiTest {
         val mockWebViewProvider = WebViewSnapshotProvider { url, _ ->
             when {
                 url.startsWith("https://valirscans.org") && !url.contains("/chapter-") ->
-                    if (url.contains("/series/golden-spoon")) {
+                    if (url.contains("/series/comic/golden-spoon") || url.contains("/series/golden-spoon")) {
                         WebViewPageSnapshot(
                             finalUrl = url,
-                            renderedHtml = """<html><body><a href="/series/golden-spoon/chapter-12">Chapter 12</a></body></html>"""
+                            renderedHtml = """<html><body><a href="/series/comic/golden-spoon/chapter-12">Chapter 12</a></body></html>"""
                         )
                     } else {
                         WebViewPageSnapshot(
@@ -565,7 +565,7 @@ class FrontendScanlationAuditUiTest {
                             )
                         )
                     }
-                url.contains("golden-spoon/chapter-12") ->
+                url.contains("golden-spoon") && url.contains("chapter-12") ->
                     WebViewPageSnapshot(
                         finalUrl = url,
                         interceptedJson = listOf(
@@ -578,8 +578,12 @@ class FrontendScanlationAuditUiTest {
                 else -> null
             }
         }
-        val fetcher = buildFetcher(webViewProvider = mockWebViewProvider) {
-            MockReply("""{"message":"Not Found"}""", code = 404)
+        val fetcher = buildFetcher(webViewProvider = mockWebViewProvider) { url ->
+            if (url == "https://valirscans.org/series/comic/golden-spoon" || url == "https://valirscans.org/series/golden-spoon") {
+                MockReply("""<html><body><div id="__next">Loading chapters...</div></body></html>""", code = 200, contentType = "text/html")
+            } else {
+                MockReply("""{"message":"Not Found"}""", code = 404)
+            }
         }
         val repo = HalamanRepository(offlineDb = db, isGuest = true, fetcher = fetcher)
         val sources = allSixSources()

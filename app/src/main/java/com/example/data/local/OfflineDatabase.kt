@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
@@ -16,6 +17,7 @@ import com.example.data.model.AdapterType
 import com.example.data.model.AiRecommendation
 import com.example.data.model.BookmarkEntry
 import com.example.data.model.BookmarkType
+import com.example.data.model.ChapterSummary
 import com.example.data.model.ManhwaItem
 import com.example.data.model.ManhwaSource
 import com.example.data.model.ManhwaStatus
@@ -37,7 +39,8 @@ data class OfflineChapterEntity(
     val sourceName: String,
     val coverUrl: String,
     val pagesPayload: String,
-    val downloadedAt: Long = System.currentTimeMillis()
+    val downloadedAt: Long = System.currentTimeMillis(),
+    val coverRefererUrl: String = ""
 )
 
 @Entity(tableName = "pending_unlock_chapters")
@@ -49,6 +52,113 @@ data class PendingUnlockChapterEntity(
     val sourceName: String,
     val unlockAtMillis: Long = 0L,
     val lastCheckedAtMillis: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "cached_chapters",
+    primaryKeys = ["manhwaId", "sourceId", "canonicalSeriesUrl", "chapterId"],
+    indices = [
+        Index(value = ["manhwaId"]),
+        Index(value = ["manhwaId", "sourceId", "canonicalSeriesUrl"])
+    ]
+)
+data class CachedChapterEntity(
+    val manhwaId: String,
+    val sourceId: String,
+    val canonicalSeriesUrl: String,
+    val chapterId: String,
+    val number: Double,
+    val title: String,
+    val sourceName: String,
+    val externalUrl: String,
+    val pageCount: Int,
+    val languageCode: String,
+    val publishedAtMillis: Long,
+    val thumbnailUrl: String,
+    val isLocked: Boolean,
+    val coinPrice: Int,
+    val unlockAtMillis: Long,
+    val lockReason: String,
+    val cachedAtMillis: Long = System.currentTimeMillis()
+) {
+    fun toDomain(offlineSaved: Boolean): ChapterSummary = ChapterSummary(
+        id = chapterId,
+        manhwaId = manhwaId,
+        number = number,
+        title = title,
+        sourceName = sourceName,
+        externalUrl = externalUrl,
+        pageCount = pageCount,
+        offlineSaved = offlineSaved,
+        languageCode = languageCode,
+        publishedAtMillis = publishedAtMillis,
+        thumbnailUrl = thumbnailUrl,
+        isLocked = isLocked,
+        coinPrice = coinPrice,
+        unlockAtMillis = unlockAtMillis,
+        lockReason = lockReason
+    )
+
+    companion object {
+        fun fromDomain(
+            ch: ChapterSummary,
+            cachedAtMillis: Long,
+            sourceId: String = "",
+            canonicalSeriesUrl: String = ""
+        ): CachedChapterEntity =
+            CachedChapterEntity(
+                manhwaId = ch.manhwaId,
+                sourceId = sourceId.trim(),
+                canonicalSeriesUrl = canonicalSeriesUrl.trim().trimEnd('/'),
+                chapterId = ch.id,
+                number = ch.number,
+                title = ch.title,
+                sourceName = ch.sourceName,
+                externalUrl = ch.externalUrl,
+                pageCount = ch.pageCount,
+                languageCode = ch.languageCode,
+                publishedAtMillis = ch.publishedAtMillis,
+                thumbnailUrl = ch.thumbnailUrl,
+                isLocked = ch.isLocked,
+                coinPrice = ch.coinPrice,
+                unlockAtMillis = ch.unlockAtMillis,
+                lockReason = ch.lockReason,
+                cachedAtMillis = cachedAtMillis
+            )
+    }
+}
+
+@Entity(
+    tableName = "chapter_cache_meta",
+    primaryKeys = ["manhwaId", "sourceId", "canonicalSeriesUrl"]
+)
+data class ChapterCacheMetaEntity(
+    val manhwaId: String,
+    val sourceId: String,
+    val canonicalSeriesUrl: String,
+    val lastSuccessAtMillis: Long? = null,
+    val knownTotalChapters: Long? = null,
+    val isConfirmedComplete: Boolean = false,
+    val lastFetchState: String = "EMPTY",
+    val needsWebViewFallback: Boolean = false,
+    val lastRefreshFailed: Boolean = false
+)
+
+@Entity(
+    tableName = "cached_chapter_pages",
+    primaryKeys = ["manhwaId", "sourceId", "canonicalChapterUrl", "chapterId"],
+    indices = [
+        Index(value = ["manhwaId"]),
+        Index(value = ["manhwaId", "sourceId", "canonicalChapterUrl", "chapterId"], unique = true)
+    ]
+)
+data class CachedChapterPagesEntity(
+    val manhwaId: String,
+    val sourceId: String,
+    val canonicalChapterUrl: String,
+    val chapterId: String,
+    val pagesPayload: String,
+    val cachedAtMillis: Long = System.currentTimeMillis()
 )
 
 @Entity(tableName = "local_resume_positions")
@@ -65,7 +175,8 @@ data class LocalResumeEntity(
     val manhwaTitle: String = "",
     val coverUrl: String = "",
     val completed: Boolean = false,
-    val genresCsv: String = ""
+    val genresCsv: String = "",
+    val coverRefererUrl: String = ""
 ) {
     fun toDomain(): ReadingProgress {
         val safeTotal = totalPages.coerceAtLeast(1)
@@ -75,6 +186,7 @@ data class LocalResumeEntity(
             manhwaId = manhwaId,
             manhwaTitle = manhwaTitle.ifBlank { chapterTitle },
             coverUrl = coverUrl,
+            coverRefererUrl = coverRefererUrl,
             chapterId = chapterId,
             chapterNumber = chapterNumber,
             chapterTitle = chapterTitle,
@@ -92,7 +204,7 @@ data class LocalResumeEntity(
 @Entity(tableName = "guest_profile")
 data class GuestProfileEntity(
     @PrimaryKey val id: String = "guest_local",
-    val displayName: String = "Tamu Halaman",
+    val displayName: String = "Pembaca LuciHub",
     val totalReadingSeconds: Long = 0L,
     val chaptersRead: Long = 0L,
     val booksCompleted: Long = 0L,
@@ -159,7 +271,8 @@ data class GuestManhwaEntity(
     val latestChapterLabel: String = "",
     val recentChaptersSummary: String = "",
     val altTitlesCsv: String = "",
-    val readingStatus: String = ReadingShelfStatus.NONE.name
+    val readingStatus: String = ReadingShelfStatus.NONE.name,
+    val coverRefererUrl: String = ""
 ) {
     fun toDomain(): ManhwaItem = ManhwaItem(
         id = id,
@@ -167,6 +280,7 @@ data class GuestManhwaEntity(
         normalizedKey = normalizedKey,
         synopsis = synopsis,
         coverUrl = coverUrl,
+        coverRefererUrl = coverRefererUrl,
         author = author,
         status = ManhwaStatus.fromRaw(status).name,
         rating = rating,
@@ -203,13 +317,15 @@ data class GuestBookmarkEntity(
     val chapterNumber: Double,
     val pageNumber: Long,
     val note: String,
-    val updatedAt: Long = System.currentTimeMillis()
+    val updatedAt: Long = System.currentTimeMillis(),
+    val coverRefererUrl: String = ""
 ) {
     fun toDomain(): BookmarkEntry = BookmarkEntry(
         id = id,
         manhwaId = manhwaId,
         manhwaTitle = manhwaTitle,
         coverUrl = coverUrl,
+        coverRefererUrl = coverRefererUrl,
         bookmarkType = BookmarkType.fromRaw(bookmarkType).name,
         chapterId = chapterId,
         chapterNumber = chapterNumber,
@@ -227,13 +343,15 @@ data class GuestRecommendationEntity(
     val matchScore: Long,
     val reason: String,
     val suggestedGenresCsv: String,
-    val updatedAt: Long = System.currentTimeMillis()
+    val updatedAt: Long = System.currentTimeMillis(),
+    val coverRefererUrl: String = ""
 ) {
     fun toDomain(): AiRecommendation = AiRecommendation(
         id = id,
         manhwaId = manhwaId,
         title = title,
         coverUrl = coverUrl,
+        coverRefererUrl = coverRefererUrl,
         matchScore = matchScore,
         reason = reason,
         suggestedGenres = suggestedGenresCsv.split(LIST_SEP).filter { it.isNotBlank() }
@@ -286,6 +404,157 @@ interface OfflineDao {
 
     @Query("DELETE FROM pending_unlock_chapters WHERE manhwaId = :manhwaId")
     suspend fun clearPendingUnlockForManhwa(manhwaId: String)
+
+    @Query(
+        """
+        SELECT * FROM cached_chapters
+        WHERE manhwaId = :manhwaId AND sourceId = :sourceId AND canonicalSeriesUrl = :canonicalSeriesUrl
+        ORDER BY number DESC
+        """
+    )
+    suspend fun getCachedChaptersForSource(
+        manhwaId: String,
+        sourceId: String,
+        canonicalSeriesUrl: String
+    ): List<CachedChapterEntity>
+
+    @Query("SELECT * FROM cached_chapters WHERE manhwaId = :manhwaId ORDER BY number DESC")
+    suspend fun getCachedChaptersForManhwa(manhwaId: String): List<CachedChapterEntity>
+
+    @Query(
+        """
+        SELECT MAX(cachedAtMillis) FROM cached_chapters
+        WHERE manhwaId = :manhwaId AND sourceId = :sourceId AND canonicalSeriesUrl = :canonicalSeriesUrl
+        """
+    )
+    suspend fun getLatestChapterCacheTimeForSource(
+        manhwaId: String,
+        sourceId: String,
+        canonicalSeriesUrl: String
+    ): Long?
+
+    @Query("SELECT MAX(cachedAtMillis) FROM cached_chapters WHERE manhwaId = :manhwaId")
+    suspend fun getLatestChapterCacheTime(manhwaId: String): Long?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertCachedChapters(list: List<CachedChapterEntity>)
+
+    @Query(
+        """
+        DELETE FROM cached_chapters
+        WHERE manhwaId = :manhwaId AND sourceId = :sourceId AND canonicalSeriesUrl = :canonicalSeriesUrl
+        """
+    )
+    suspend fun deleteCachedChaptersForSource(
+        manhwaId: String,
+        sourceId: String,
+        canonicalSeriesUrl: String
+    )
+
+    @Query("DELETE FROM cached_chapters WHERE manhwaId = :manhwaId")
+    suspend fun deleteCachedChaptersForManhwa(manhwaId: String)
+
+    @Query("DELETE FROM cached_chapters")
+    suspend fun clearAllCachedChapters()
+
+    @Query(
+        """
+        SELECT * FROM chapter_cache_meta
+        WHERE manhwaId = :manhwaId AND sourceId = :sourceId AND canonicalSeriesUrl = :canonicalSeriesUrl
+        LIMIT 1
+        """
+    )
+    suspend fun getChapterCacheMeta(
+        manhwaId: String,
+        sourceId: String,
+        canonicalSeriesUrl: String
+    ): ChapterCacheMetaEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertChapterCacheMeta(meta: ChapterCacheMetaEntity)
+
+    @Query(
+        """
+        DELETE FROM chapter_cache_meta
+        WHERE manhwaId = :manhwaId AND sourceId = :sourceId AND canonicalSeriesUrl = :canonicalSeriesUrl
+        """
+    )
+    suspend fun deleteChapterCacheMetaForSource(
+        manhwaId: String,
+        sourceId: String,
+        canonicalSeriesUrl: String
+    )
+
+    @Query("DELETE FROM chapter_cache_meta WHERE manhwaId = :manhwaId")
+    suspend fun deleteChapterCacheMetaForManhwa(manhwaId: String)
+
+    @Query("DELETE FROM chapter_cache_meta")
+    suspend fun clearAllChapterCacheMeta()
+
+    @Query(
+        """
+        SELECT * FROM cached_chapter_pages
+        WHERE manhwaId = :manhwaId
+          AND sourceId = :sourceId
+          AND canonicalChapterUrl = :canonicalChapterUrl
+          AND chapterId = :chapterId
+        LIMIT 1
+        """
+    )
+    suspend fun getCachedChapterPages(
+        manhwaId: String,
+        sourceId: String,
+        canonicalChapterUrl: String,
+        chapterId: String
+    ): CachedChapterPagesEntity?
+
+    @Query(
+        """
+        SELECT * FROM cached_chapter_pages
+        WHERE manhwaId = :manhwaId AND chapterId = :chapterId
+        ORDER BY cachedAtMillis DESC
+        LIMIT 1
+        """
+    )
+    suspend fun getLegacyCachedChapterPages(
+        manhwaId: String,
+        chapterId: String
+    ): CachedChapterPagesEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertCachedChapterPages(entry: CachedChapterPagesEntity)
+
+    @Query(
+        """
+        DELETE FROM cached_chapter_pages
+        WHERE manhwaId = :manhwaId
+          AND sourceId = :sourceId
+          AND canonicalChapterUrl = :canonicalChapterUrl
+          AND chapterId = :chapterId
+        """
+    )
+    suspend fun deleteCachedChapterPagesForSource(
+        manhwaId: String,
+        sourceId: String,
+        canonicalChapterUrl: String,
+        chapterId: String
+    )
+
+    @Query("DELETE FROM cached_chapter_pages WHERE manhwaId = :manhwaId")
+    suspend fun deleteCachedChapterPagesForManhwa(manhwaId: String)
+
+    @Query("DELETE FROM cached_chapter_pages")
+    suspend fun clearAllCachedChapterPages()
+
+    @Query(
+        """
+        DELETE FROM cached_chapter_pages
+        WHERE rowid NOT IN (
+            SELECT rowid FROM cached_chapter_pages ORDER BY cachedAtMillis DESC LIMIT :keepCount
+        )
+        """
+    )
+    suspend fun pruneOldCachedChapterPages(keepCount: Int = 80)
 }
 
 @Dao
@@ -357,9 +626,12 @@ interface GuestDao {
         GuestManhwaEntity::class,
         GuestBookmarkEntity::class,
         GuestRecommendationEntity::class,
-        PendingUnlockChapterEntity::class
+        PendingUnlockChapterEntity::class,
+        CachedChapterEntity::class,
+        ChapterCacheMetaEntity::class,
+        CachedChapterPagesEntity::class
     ],
-    version = 6,
+    version = 8,
     exportSchema = false
 )
 abstract class HalamanDatabase : RoomDatabase() {
@@ -400,13 +672,168 @@ abstract class HalamanDatabase : RoomDatabase() {
             }
         }
 
+        internal val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS cached_chapters (
+                        chapterKey TEXT NOT NULL PRIMARY KEY,
+                        manhwaId TEXT NOT NULL,
+                        chapterId TEXT NOT NULL,
+                        number REAL NOT NULL,
+                        title TEXT NOT NULL,
+                        sourceName TEXT NOT NULL,
+                        externalUrl TEXT NOT NULL,
+                        pageCount INTEGER NOT NULL,
+                        languageCode TEXT NOT NULL,
+                        publishedAtMillis INTEGER NOT NULL,
+                        thumbnailUrl TEXT NOT NULL,
+                        isLocked INTEGER NOT NULL,
+                        coinPrice INTEGER NOT NULL,
+                        unlockAtMillis INTEGER NOT NULL,
+                        lockReason TEXT NOT NULL,
+                        cachedAtMillis INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_cached_chapters_manhwaId ON cached_chapters(manhwaId)")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS cached_chapter_pages (
+                        chapterKey TEXT NOT NULL PRIMARY KEY,
+                        manhwaId TEXT NOT NULL,
+                        chapterId TEXT NOT NULL,
+                        pagesPayload TEXT NOT NULL,
+                        cachedAtMillis INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_cached_chapter_pages_manhwaId ON cached_chapter_pages(manhwaId)")
+                db.execSQL(
+                    """
+                    UPDATE guest_profile
+                    SET displayName = 'Pembaca LuciHub'
+                    WHERE displayName IN ('Tamu LuciHub', 'Tamu Halaman', '')
+                    """.trimIndent()
+                )
+            }
+        }
+
+        internal val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // 1. Rebuild cached_chapters with composite PK (manhwaId, sourceId, canonicalSeriesUrl, chapterId)
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS cached_chapters_new (
+                        manhwaId TEXT NOT NULL,
+                        sourceId TEXT NOT NULL,
+                        canonicalSeriesUrl TEXT NOT NULL,
+                        chapterId TEXT NOT NULL,
+                        number REAL NOT NULL,
+                        title TEXT NOT NULL,
+                        sourceName TEXT NOT NULL,
+                        externalUrl TEXT NOT NULL,
+                        pageCount INTEGER NOT NULL,
+                        languageCode TEXT NOT NULL,
+                        publishedAtMillis INTEGER NOT NULL,
+                        thumbnailUrl TEXT NOT NULL,
+                        isLocked INTEGER NOT NULL,
+                        coinPrice INTEGER NOT NULL,
+                        unlockAtMillis INTEGER NOT NULL,
+                        lockReason TEXT NOT NULL,
+                        cachedAtMillis INTEGER NOT NULL,
+                        PRIMARY KEY (manhwaId, sourceId, canonicalSeriesUrl, chapterId)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    INSERT OR REPLACE INTO cached_chapters_new (
+                        manhwaId, sourceId, canonicalSeriesUrl, chapterId, number, title, sourceName,
+                        externalUrl, pageCount, languageCode, publishedAtMillis, thumbnailUrl,
+                        isLocked, coinPrice, unlockAtMillis, lockReason, cachedAtMillis
+                    )
+                    SELECT
+                        manhwaId, '', '', chapterId, number, title, sourceName,
+                        externalUrl, pageCount, languageCode, publishedAtMillis, thumbnailUrl,
+                        isLocked, coinPrice, unlockAtMillis, lockReason, cachedAtMillis
+                    FROM cached_chapters
+                    """.trimIndent()
+                )
+                db.execSQL("DROP TABLE cached_chapters")
+                db.execSQL("ALTER TABLE cached_chapters_new RENAME TO cached_chapters")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_cached_chapters_manhwaId ON cached_chapters(manhwaId)")
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_cached_chapters_manhwaId_sourceId_canonicalSeriesUrl " +
+                        "ON cached_chapters(manhwaId, sourceId, canonicalSeriesUrl)"
+                )
+
+                // 2. Rebuild cached_chapter_pages with composite PK (manhwaId, sourceId, canonicalChapterUrl, chapterId)
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS cached_chapter_pages_new (
+                        manhwaId TEXT NOT NULL,
+                        sourceId TEXT NOT NULL,
+                        canonicalChapterUrl TEXT NOT NULL,
+                        chapterId TEXT NOT NULL,
+                        pagesPayload TEXT NOT NULL,
+                        cachedAtMillis INTEGER NOT NULL,
+                        PRIMARY KEY (manhwaId, sourceId, canonicalChapterUrl, chapterId)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    INSERT OR REPLACE INTO cached_chapter_pages_new (
+                        manhwaId, sourceId, canonicalChapterUrl, chapterId, pagesPayload, cachedAtMillis
+                    )
+                    SELECT
+                        manhwaId, '', '', chapterId, pagesPayload, cachedAtMillis
+                    FROM cached_chapter_pages
+                    """.trimIndent()
+                )
+                db.execSQL("DROP TABLE cached_chapter_pages")
+                db.execSQL("ALTER TABLE cached_chapter_pages_new RENAME TO cached_chapter_pages")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_cached_chapter_pages_manhwaId ON cached_chapter_pages(manhwaId)")
+                db.execSQL(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS index_cached_chapter_pages_manhwaId_sourceId_canonicalChapterUrl_chapterId " +
+                        "ON cached_chapter_pages(manhwaId, sourceId, canonicalChapterUrl, chapterId)"
+                )
+
+                // 3. Create chapter_cache_meta with composite PK (manhwaId, sourceId, canonicalSeriesUrl)
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS chapter_cache_meta (
+                        manhwaId TEXT NOT NULL,
+                        sourceId TEXT NOT NULL,
+                        canonicalSeriesUrl TEXT NOT NULL,
+                        lastSuccessAtMillis INTEGER,
+                        knownTotalChapters INTEGER,
+                        isConfirmedComplete INTEGER NOT NULL,
+                        lastFetchState TEXT NOT NULL,
+                        needsWebViewFallback INTEGER NOT NULL,
+                        lastRefreshFailed INTEGER NOT NULL,
+                        PRIMARY KEY (manhwaId, sourceId, canonicalSeriesUrl)
+                    )
+                    """.trimIndent()
+                )
+
+                // 4. Add coverRefererUrl with safe empty default to ALL 5 persistent cover-storing tables
+                db.execSQL("ALTER TABLE guest_library ADD COLUMN coverRefererUrl TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE offline_chapters ADD COLUMN coverRefererUrl TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE local_resume_positions ADD COLUMN coverRefererUrl TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE guest_bookmarks ADD COLUMN coverRefererUrl TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE guest_recommendations ADD COLUMN coverRefererUrl TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         fun getInstance(context: Context): HalamanDatabase =
             INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     HalamanDatabase::class.java,
                     "halaman_offline.db"
-                ).addMigrations(MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+                ).addMigrations(MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8)
                     .fallbackToDestructiveMigration(true)
                     .build()
                     .also { INSTANCE = it }

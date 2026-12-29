@@ -158,8 +158,10 @@ class AuditAndDisplayCleanupTest {
             }
         }
 
-        // Decoded HTML entity in title
-        composeRule.onNodeWithText("A Villain's Will to Survive, 77 bab", substring = true)
+        // Decoded HTML entity in wrapping title + clean chapter count underneath
+        composeRule.onNodeWithText("A Villain's Will to Survive", substring = true)
+            .assertIsDisplayed()
+        composeRule.onNodeWithText("77 bab", substring = true)
             .assertIsDisplayed()
         // Generic slogan must NOT appear; loading indicator shows instead
         composeRule.onNodeWithText("Read manga and manhwa online for free").assertDoesNotExist()

@@ -69,6 +69,7 @@ fun CoverGalleryInspector(
     coverUrl: String,
     title: String,
     sourceUrl: String = "",
+    coverRefererUrl: String = "",
     isEn: Boolean = false,
     onDismiss: () -> Unit
 ) {
@@ -240,11 +241,12 @@ fun CoverGalleryInspector(
                         .testTag("cover_inspector_image")
                 ) {
                     if (coverUrl.isNotBlank()) {
-                        val request = remember(coverUrl, sourceUrl) {
+                        val effectiveReferer = coverRefererUrl.ifBlank { sourceUrl }
+                        val request = remember(coverUrl, effectiveReferer) {
                             NetworkImageLoader.buildImageRequest(
                                 context = context,
                                 imageUrl = coverUrl,
-                                sourceOrChapterUrl = sourceUrl
+                                sourceOrChapterUrl = effectiveReferer
                             )
                         }
                         SubcomposeAsyncImage(

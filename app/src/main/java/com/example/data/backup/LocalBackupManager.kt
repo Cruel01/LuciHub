@@ -73,6 +73,7 @@ object LocalBackupManager {
                 .put("normalizedKey", item.normalizedKey.ifBlank { normalizeTitleKey(item.title) })
                 .put("synopsis", item.synopsis)
                 .put("coverUrl", item.coverUrl)
+                .put("coverRefererUrl", item.coverRefererUrl)
                 .put("author", item.author)
                 .put("status", item.statusEnum().name)
                 .put("rating", item.rating.coerceIn(0.0, 10.0))
@@ -101,6 +102,7 @@ object LocalBackupManager {
                 .put("manhwaId", p.manhwaId)
                 .put("manhwaTitle", p.manhwaTitle)
                 .put("coverUrl", p.coverUrl)
+                .put("coverRefererUrl", p.coverRefererUrl)
                 .put("chapterId", p.chapterId)
                 .put("chapterNumber", p.chapterNumber.coerceAtLeast(0.0))
                 .put("chapterTitle", p.chapterTitle)
@@ -123,6 +125,7 @@ object LocalBackupManager {
                 .put("manhwaId", b.manhwaId)
                 .put("manhwaTitle", b.manhwaTitle)
                 .put("coverUrl", b.coverUrl)
+                .put("coverRefererUrl", b.coverRefererUrl)
                 .put("bookmarkType", b.typeEnum().name)
                 .put("chapterId", b.chapterId)
                 .put("chapterNumber", b.chapterNumber.coerceAtLeast(0.0))
@@ -185,6 +188,7 @@ object LocalBackupManager {
                             normalizedKey = obj.optString("normalizedKey").trim().ifBlank { normalizeTitleKey(title) }.take(200),
                             synopsis = obj.optString("synopsis").take(4000),
                             coverUrl = obj.optString("coverUrl").take(600),
+                            coverRefererUrl = obj.optString("coverRefererUrl").take(600),
                             author = obj.optString("author").take(120),
                             status = ManhwaStatus.fromRaw(obj.optString("status")).name,
                             rating = obj.optDouble("rating", 0.0).coerceIn(0.0, 10.0),
@@ -226,6 +230,7 @@ object LocalBackupManager {
                             manhwaId = manhwaId,
                             manhwaTitle = obj.optString("manhwaTitle").take(200),
                             coverUrl = obj.optString("coverUrl").take(600),
+                            coverRefererUrl = obj.optString("coverRefererUrl").take(600),
                             chapterId = obj.optString("chapterId").take(200),
                             chapterNumber = obj.optDouble("chapterNumber", 1.0).coerceAtLeast(0.0),
                             chapterTitle = obj.optString("chapterTitle").take(200),
@@ -255,6 +260,7 @@ object LocalBackupManager {
                             manhwaId = manhwaId,
                             manhwaTitle = obj.optString("manhwaTitle").take(200),
                             coverUrl = obj.optString("coverUrl").take(600),
+                            coverRefererUrl = obj.optString("coverRefererUrl").take(600),
                             bookmarkType = BookmarkType.fromRaw(obj.optString("bookmarkType")).name,
                             chapterId = obj.optString("chapterId").take(200),
                             chapterNumber = obj.optDouble("chapterNumber", 1.0).coerceAtLeast(0.0),

@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -106,6 +107,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -143,9 +145,11 @@ import com.example.data.model.ChapterAccessStatus
 import com.example.data.model.DefaultSourcesCatalog
 import com.example.data.model.DuplicateCandidate
 import com.example.data.model.DuplicateGroup
+import com.example.data.model.FetchFailureCategory
 import com.example.data.model.ManhwaSource
 import com.example.data.model.PendingFetchRequest
 import com.example.data.model.ReaderPreferences
+import com.example.data.model.SourceFetchState
 import com.example.data.model.ReaderSurfaceMode
 import com.example.data.model.ReloadScopeMode
 import com.example.data.model.SourceDiagnosticProbeResult
@@ -329,43 +333,45 @@ fun ManhwaCoverImage(
     coverUrl: String,
     contentDescription: String,
     modifier: Modifier = Modifier,
-    cornerRadius: Int = 18
+    cornerRadius: Int = 18,
+    refererUrl: String = ""
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
-    androidx.compose.runtime.LaunchedEffect(context) {
+    LaunchedEffect(context) {
         com.example.core.NetworkImageLoader.ensureInstalled(context)
     }
+    var showFallback by remember(coverUrl, refererUrl) { mutableStateOf(coverUrl.isBlank()) }
+    var loadedSuccess by remember(coverUrl, refererUrl) { mutableStateOf(false) }
+
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(cornerRadius.dp))
             .background(MaterialTheme.colorScheme.surfaceVariant),
         contentAlignment = Alignment.Center
     ) {
-        if (coverUrl.isNotBlank()) {
-            val request = remember(coverUrl) {
-                com.example.core.NetworkImageLoader.buildImageRequest(context, coverUrl)
+        if (coverUrl.isNotBlank() && !showFallback) {
+            val request = remember(coverUrl, refererUrl) {
+                com.example.core.NetworkImageLoader.buildImageRequest(
+                    context = context,
+                    imageUrl = coverUrl,
+                    sourceOrChapterUrl = refererUrl
+                )
             }
-            coil.compose.SubcomposeAsyncImage(
+            if (!loadedSuccess) {
+                Icon(
+                    imageVector = Icons.Rounded.AutoStories,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.45f),
+                    modifier = Modifier.size(28.dp)
+                )
+            }
+            AsyncImage(
                 model = request,
                 contentDescription = contentDescription,
                 contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize(),
-                loading = {
-                    Icon(
-                        imageVector = Icons.Rounded.AutoStories,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.45f),
-                        modifier = Modifier.size(28.dp)
-                    )
-                },
-                error = {
-                    Icon(
-                        imageVector = Icons.Rounded.AutoStories,
-                        contentDescription = contentDescription,
-                        tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.7f),
-                        modifier = Modifier.size(30.dp)
-                    )
-                }
+                onSuccess = { loadedSuccess = true },
+                onError = { showFallback = true },
+                modifier = Modifier.fillMaxSize()
             )
         } else {
             Icon(
@@ -459,12 +465,14 @@ private val navTabs = listOf(
 fun FloatingBottomNavBar(
     currentRoute: ScreenRoute,
     onNavigate: (ScreenRoute) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    selectedTabFraction: Float? = null
 ) {
     val strings = LocalAppStrings.current
     val reduceMotion = LocalReduceMotion.current
     val haptics = rememberIosHaptic()
     val selectedIndex = navTabs.indexOfFirst { currentRoute::class == it.route::class }.coerceAtLeast(0)
+    val clampedFraction = selectedTabFraction?.coerceIn(0f, (navTabs.size - 1).toFloat())
 
     Box(
         modifier = modifier
@@ -477,7 +485,7 @@ fun FloatingBottomNavBar(
             shape = RoundedCornerShape(50.dp),
             color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
             tonalElevation = 6.dp,
-            shadowElevation = 10.dp,
+            shadowElevation = 6.dp,
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f)),
             modifier = Modifier.fillMaxWidth()
         ) {
@@ -488,11 +496,16 @@ fun FloatingBottomNavBar(
             ) {
                 val tabWidth = maxWidth / navTabs.size
                 val tabWidthPx = with(LocalDensity.current) { tabWidth.toPx() }
-                val indicatorOffsetPx by animateFloatAsState(
+                val animatedOffsetPx by animateFloatAsState(
                     targetValue = selectedIndex * tabWidthPx,
                     animationSpec = MotionTokens.adaptiveSpring(reduceMotion),
                     label = "floatingNavPillX"
                 )
+                val indicatorOffsetPx = if (clampedFraction != null) {
+                    clampedFraction * tabWidthPx
+                } else {
+                    animatedOffsetPx
+                }
 
                 Box(
                     modifier = Modifier
@@ -514,8 +527,12 @@ fun FloatingBottomNavBar(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        navTabs.forEach { tab ->
-                            val selected = currentRoute::class == tab.route::class
+                        navTabs.forEachIndexed { tabIndex, tab ->
+                            val selected = if (clampedFraction != null) {
+                                kotlin.math.round(clampedFraction).toInt() == tabIndex
+                            } else {
+                                currentRoute::class == tab.route::class
+                            }
                             val interactionSource = remember { MutableInteractionSource() }
                             val contentColor by animateColorAsState(
                                 targetValue = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -703,11 +720,34 @@ fun FetchConfirmationDialog(
 
 fun friendlySourceStatusMessage(status: SourceStatusSummary, isEn: Boolean = false): String {
     if (status.success) {
-        return if (status.itemCount > 0) {
-            if (isEn) "${status.itemCount} titles found." else "${status.itemCount} judul ditemukan."
-        } else {
-            if (isEn) "No new titles available." else "Belum ada judul baru."
+        return when {
+            status.fetchState == SourceFetchState.PARTIAL && status.itemCount > 0 ->
+                if (isEn) "${status.itemCount} titles found (partial)." else "${status.itemCount} judul ditemukan (parsial)."
+            status.itemCount > 0 ->
+                if (isEn) "${status.itemCount} titles found." else "${status.itemCount} judul ditemukan."
+            else ->
+                if (isEn) "No new titles available." else "Belum ada judul baru."
         }
+    }
+    if (status.fetchState == SourceFetchState.TIMEOUT) {
+        return if (isEn) "Connection took too long." else "Koneksi ke sumber terlalu lama."
+    }
+    when (status.failureCategory) {
+        FetchFailureCategory.CLOUDFLARE_CHALLENGE ->
+            return if (isEn) "Needs browser verification first." else "Perlu verifikasi situs di browser dulu."
+        FetchFailureCategory.ACCESS_DENIED_403 ->
+            return if (isEn) "Access denied by source. Try browser verification." else "Akses ditolak sumber. Coba verifikasi di browser."
+        FetchFailureCategory.RATE_LIMITED_429 ->
+            return if (isEn) "Site is busy. Try again shortly." else "Situs sedang sibuk. Coba lagi sebentar lagi."
+        FetchFailureCategory.ENDPOINT_NOT_FOUND_404 ->
+            return if (isEn) "Catalog page not found." else "Halaman katalog sumber belum ditemukan."
+        FetchFailureCategory.SERVER_ERROR_5XX ->
+            return if (isEn) "Source server is temporarily unavailable." else "Server sumber sedang gangguan."
+        FetchFailureCategory.PAYWALLED ->
+            return if (isEn) "Content requires site login or coins." else "Konten memerlukan masuk akun atau koin di situs."
+        FetchFailureCategory.NETWORK_ERROR ->
+            return if (isEn) "Could not reach this source." else "Tidak dapat terhubung ke sumber."
+        FetchFailureCategory.NONE -> Unit
     }
     val combined = "${status.message} ${status.errorDetail}".lowercase()
     return when {
@@ -1016,7 +1056,8 @@ fun DuplicateReviewSheet(
                                                 coverUrl = cand.coverUrl,
                                                 contentDescription = cand.title,
                                                 modifier = Modifier.fillMaxSize(),
-                                                cornerRadius = 10
+                                                cornerRadius = 10,
+                                                refererUrl = cand.coverRefererUrl.ifBlank { cand.sourceUrl }
                                             )
                                             SourceBadgePill(
                                                 sourceName = cand.sourceName,
@@ -1236,24 +1277,37 @@ fun SettingsBottomSheet(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 12.dp)
                 ) {
                     Icon(Icons.Rounded.Public, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(if (isEn) "App Language" else "Bahasa Aplikasi", style = MaterialTheme.typography.titleSmall)
                         Text(
                             if (isEn) "English (auto-priority ID when set to ID)" else "Bahasa Indonesia (prioritas bab ID MangaDex)",
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
                 OutlinedButton(
                     onClick = onToggleLanguage,
                     shape = RoundedCornerShape(50.dp),
-                    modifier = Modifier.height(48.dp)
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .widthIn(min = 96.dp)
+                        .testTag("settings_language_toggle_button")
                 ) {
-                    Text(if (isEn) "EN → ID" else "ID → EN")
+                    Text(
+                        text = if (isEn) "EN → ID" else "ID → EN",
+                        maxLines = 1,
+                        softWrap = false
+                    )
                 }
             }
 
@@ -1425,7 +1479,10 @@ fun SettingsBottomSheet(
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 8.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.SystemUpdateAlt,
@@ -1435,7 +1492,9 @@ fun SettingsBottomSheet(
                             Text(
                                 text = if (isEn) "Realtime App Updates" else "Pembaruan Otomatis (GitHub)",
                                 style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.onSurface
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                         Surface(
@@ -1446,6 +1505,8 @@ fun SettingsBottomSheet(
                                 text = "v${BuildConfig.VERSION_NAME}",
                                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                                 color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                maxLines = 1,
+                                softWrap = false,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                             )
                         }
@@ -1494,111 +1555,6 @@ fun SettingsBottomSheet(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                    }
-                }
-            }
-
-            // Compact Firebase / Cloud Status & Quick Sync/Retry Card
-            if (firebaseState != null) {
-                Surface(
-                    shape = RoundedCornerShape(20.dp),
-                    color = if (firebaseState.isReady && !isGuest) {
-                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
-                    } else {
-                        MaterialTheme.colorScheme.surfaceVariant
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("settings_firebase_status_card")
-                ) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Icon(
-                                    imageVector = when {
-                                        firebaseState.isReady && !isGuest -> Icons.Rounded.CloudDone
-                                        firebaseState.isReady -> Icons.Rounded.CloudSync
-                                        else -> Icons.Rounded.CloudOff
-                                    },
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary
-                                )
-                                Text(
-                                    text = when {
-                                        firebaseState.isReady && !isGuest ->
-                                            if (isEn) "Firebase Cloud Active" else "Cloud Firebase Aktif"
-                                        firebaseState.isReady ->
-                                            if (isEn) "Guest Mode (Cloud Ready)" else "Mode Tamu (Cloud Siap)"
-                                        firebaseState.status == FirebaseInitStatus.MISSING_CONFIG ->
-                                            if (isEn) "Guest Mode (Missing Config)" else "Mode Tamu (Konfig Hilang)"
-                                        else ->
-                                            if (isEn) "Guest Mode (Init Failed)" else "Mode Tamu (Gagal Init)"
-                                    },
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                            }
-                            if (appVersionLabel.isNotBlank()) {
-                                Text(
-                                    text = appVersionLabel,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-
-                        if (!firebaseState.isReady) {
-                            val detailText = buildString {
-                                if (firebaseState.detail.isNotBlank()) append(firebaseState.detail)
-                                if (firebaseState.missingKeys.isNotEmpty() && !firebaseState.detail.contains(firebaseState.missingKeys.first())) {
-                                    if (isNotEmpty()) append("\n")
-                                    append("Resource hilang: ${firebaseState.missingKeys.joinToString(", ")}")
-                                }
-                            }
-                            if (detailText.isNotBlank()) {
-                                Text(
-                                    text = detailText,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            OutlinedButton(
-                                onClick = onRetryFirebaseInit,
-                                shape = RoundedCornerShape(50.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 48.dp)
-                                    .testTag("settings_retry_firebase_button")
-                            ) {
-                                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(if (isEn) "Retry Firebase Init" else "Coba Ulang Koneksi Firebase")
-                            }
-                        } else if (!isGuest) {
-                            OutlinedButton(
-                                onClick = onSyncCloudNow,
-                                shape = RoundedCornerShape(50.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 48.dp)
-                                    .testTag("settings_sync_cloud_button")
-                            ) {
-                                Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(if (isEn) "Sync Progress to Cloud" else "Sinkronkan Progres ke Cloud")
-                            }
-                        }
                     }
                 }
             }
@@ -1978,6 +1934,13 @@ fun SettingsBottomSheet(
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                                             )
+                                            if (st.failureCategory != FetchFailureCategory.NONE || st.fetchState != SourceFetchState.SUCCESS) {
+                                                Text(
+                                                    text = "${st.fetchState.name} · ${st.failureCategory.name}",
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
                                             if (st.rejectedJunkCount > 0) {
                                                 Text(
                                                     text = "Disaring: ${st.rejectedJunkCount}",
@@ -1994,12 +1957,39 @@ fun SettingsBottomSheet(
                                                     overflow = TextOverflow.Ellipsis
                                                 )
                                             }
+                                            if (st.finalUrl.isNotBlank() && st.finalUrl != st.endpointUrl) {
+                                                Text(
+                                                    text = "Final: ${st.finalUrl}",
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            if (st.contentType.isNotBlank()) {
+                                                Text(
+                                                    text = "Type: ${st.contentType}",
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
                                             if (st.errorDetail.isNotBlank()) {
                                                 Text(
                                                     text = st.errorDetail,
                                                     style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
                                                     color = MaterialTheme.colorScheme.error,
                                                     maxLines = 4,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            if (st.responseSnippet.isNotBlank()) {
+                                                Text(
+                                                    text = st.responseSnippet,
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 2,
                                                     overflow = TextOverflow.Ellipsis
                                                 )
                                             }
@@ -2136,50 +2126,6 @@ fun SettingsBottomSheet(
                         )
                     }
                 }
-            }
-
-            Spacer(modifier = Modifier.height(4.dp))
-
-            if (isGuest) {
-                Button(
-                    onClick = {
-                        onDismiss()
-                        onSignInWithGoogle()
-                    },
-                    shape = RoundedCornerShape(50.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(50.dp)
-                        .testTag("settings_google_sign_in_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.Login,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Masuk dengan Google")
-                }
-            }
-
-            OutlinedButton(
-                onClick = {
-                    onDismiss()
-                    onSignOut()
-                },
-                shape = RoundedCornerShape(50.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(50.dp)
-                    .testTag("sign_out_button")
-            ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Rounded.Logout,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(if (isGuest) "Keluar dari Mode Tamu" else "Keluar dari Akun Google")
             }
 
             Spacer(modifier = Modifier.height(12.dp))

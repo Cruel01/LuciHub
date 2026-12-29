@@ -291,7 +291,8 @@ fun LibraryScreen(
                                             coverUrl = item.coverUrl,
                                             contentDescription = item.title,
                                             modifier = Modifier.fillMaxSize(),
-                                            cornerRadius = 12
+                                            cornerRadius = 12,
+                                            refererUrl = item.coverRefererUrl.ifBlank { item.sourceUrls.firstOrNull().orEmpty() }
                                         )
                                         SourceBadgePill(
                                             sourceName = item.sourceNames.firstOrNull().orEmpty(),
@@ -369,7 +370,8 @@ fun LibraryScreen(
                                         coverUrl = bm.coverUrl,
                                         contentDescription = bm.manhwaTitle,
                                         modifier = Modifier.size(width = 54.dp, height = 72.dp),
-                                        cornerRadius = 12
+                                        cornerRadius = 12,
+                                        refererUrl = bm.coverRefererUrl
                                     )
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(bm.manhwaTitle, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -446,7 +448,8 @@ fun LibraryScreen(
                                         coverUrl = prog.coverUrl,
                                         contentDescription = prog.manhwaTitle,
                                         modifier = Modifier.size(width = 54.dp, height = 72.dp),
-                                        cornerRadius = 12
+                                        cornerRadius = 12,
+                                        refererUrl = prog.coverRefererUrl
                                     )
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(prog.manhwaTitle, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)

@@ -87,17 +87,23 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.ui.text.font.FontWeight
 import com.example.core.LocalAppStrings
 import com.example.core.formatRelativeTime
 import com.example.data.model.AdapterType
 import com.example.data.model.CanonicalGenres
+import com.example.data.model.FetchFailureCategory
 import com.example.data.model.ManhwaItem
 import com.example.data.model.ManhwaSource
 import com.example.data.model.ManhwaStatus
@@ -106,6 +112,8 @@ import com.example.data.model.MatchTier
 import com.example.data.model.ReloadScopeMode
 import com.example.data.model.SmartSearchCandidate
 import com.example.data.model.SmartSearchGroup
+import com.example.data.model.SourceFetchState
+import com.example.data.model.SourceStatusSummary
 import com.example.data.model.TitleMatchHelper
 import com.example.data.model.curatedBuiltInSources
 import androidx.compose.foundation.text.KeyboardActions
@@ -126,6 +134,7 @@ import com.example.ui.components.ImportSeriesByUrlDialog
 import com.example.ui.components.IosSwitch
 import com.example.ui.components.SourceBadgePill
 import com.example.ui.components.SourceVerificationWebViewDialog
+import com.example.ui.components.friendlySourceStatusMessage
 import com.example.ui.components.pressScale
 import com.example.ui.components.rememberIosHaptic
 import com.example.ui.components.staggeredEntrance
@@ -179,6 +188,7 @@ fun ExplorerScreen(
     var webViewVerifyTarget by remember { mutableStateOf<Triple<String, String, Boolean>?>(null) }
     var previewGroup by remember { mutableStateOf<SmartSearchGroup?>(null) }
     var previewInitialCandidateId by remember { mutableStateOf<String?>(null) }
+    var expandedStatusSource by remember(state.smartSearchQuery) { mutableStateOf<String?>(null) }
     val sortedSources = remember(state.sources) { curatedBuiltInSources(state.sources) }
 
     val hasLibraryItems = state.library.isNotEmpty()
@@ -232,8 +242,10 @@ fun ExplorerScreen(
         val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
         val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
         LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(top = statusTop + 84.dp, bottom = navBottom + 116.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .testTag("explorer_lazy_list"),
+            contentPadding = PaddingValues(top = statusTop + 84.dp, bottom = navBottom + 168.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             // Search bar (pill rounded)
@@ -722,6 +734,45 @@ fun ExplorerScreen(
             }
 
             if (filteredLibrary.isEmpty()) {
+                if (hasActiveSearchQuery && state.smartSearchResults.isNotEmpty()) {
+                    item {
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 18.dp, vertical = 6.dp)
+                                .testTag("explorer_compact_global_hint")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Public,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = if (strings.langCode == "en") {
+                                        "Not in local library · ${state.smartSearchResults.size} found online"
+                                    } else {
+                                        "Belum ada di pustaka lokal · ${state.smartSearchResults.size} hasil ditemukan di situs"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                    }
+                } else {
                 item {
                     Surface(
                         shape = RoundedCornerShape(24.dp),
@@ -855,6 +906,7 @@ fun ExplorerScreen(
                         }
                     }
                 }
+                }
             } else {
                 if (hasActiveSearchQuery) {
                     item {
@@ -970,9 +1022,29 @@ fun ExplorerScreen(
                         }
                     }
                 }
+                if (state.smartSearchStatuses.isNotEmpty()) {
+                    item {
+                        SearchSourceStatusesCard(
+                            statuses = state.smartSearchStatuses,
+                            sources = sortedSources,
+                            isEn = strings.langCode == "en",
+                            expandedSourceName = expandedStatusSource,
+                            onToggleExpand = { sourceName ->
+                                expandedStatusSource = if (expandedStatusSource == sourceName) null else sourceName
+                            },
+                            onOpenWebViewVerify = { sourceName, targetUrl ->
+                                webViewVerifyTarget = Triple(sourceName, targetUrl, true)
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 18.dp)
+                        )
+                    }
+                }
                 if (state.smartSearchResults.isNotEmpty()) {
                     val directGroups = state.smartSearchResults.filter { it.matchTier == MatchTier.DIRECT }
                     val relatedGroups = state.smartSearchResults.filter { it.matchTier == MatchTier.RELATED }
+                    val otherGroups = state.smartSearchResults.filter { it.matchTier == MatchTier.OTHER_SOURCE }
 
                     if (directGroups.isNotEmpty()) {
                         item {
@@ -1017,6 +1089,45 @@ fun ExplorerScreen(
                             }
                         }
                         items(relatedGroups, key = { "smart_related_${it.normalizedKey}" }) { group ->
+                            SmartSearchGroupCard(
+                                group = group,
+                                onOpenPreview = { selected ->
+                                    previewInitialCandidateId = selected?.candidateId
+                                    previewGroup = group
+                                },
+                                modifier = Modifier.padding(horizontal = 18.dp)
+                            )
+                        }
+                    }
+
+                    if (otherGroups.isNotEmpty()) {
+                        item {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 20.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                if (directGroups.isNotEmpty() || relatedGroups.isNotEmpty()) {
+                                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
+                                }
+                                SmartSearchSectionHeader(
+                                    title = if (strings.langCode == "en") {
+                                        "Other Results (${otherGroups.size})"
+                                    } else {
+                                        "Hasil Lainnya (${otherGroups.size})"
+                                    },
+                                    subtitle = if (strings.langCode == "en") {
+                                        "Additional results from sources with lower title match score"
+                                    } else {
+                                        "Hasil valid dari sumber lain dengan kecocokan judul lebih longgar"
+                                    },
+                                    accent = false,
+                                    modifier = Modifier.testTag("smart_section_other")
+                                )
+                            }
+                        }
+                        items(otherGroups, key = { "smart_other_${it.normalizedKey}" }) { group ->
                             SmartSearchGroupCard(
                                 group = group,
                                 onOpenPreview = { selected ->
@@ -1319,7 +1430,8 @@ private fun ExplorerManhwaRow(
                     coverUrl = item.coverUrl,
                     contentDescription = item.title,
                     modifier = Modifier.fillMaxSize(),
-                    cornerRadius = 14
+                    cornerRadius = 14,
+                    refererUrl = item.coverRefererUrl.ifBlank { item.sourceUrls.firstOrNull().orEmpty() }
                 )
                 SourceBadgePill(
                     sourceName = srcName,
@@ -1561,11 +1673,17 @@ private fun SmartSearchGroupCard(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.Top
             ) {
+                val groupReferer = remember(group) {
+                    group.coverRefererUrl
+                        .ifBlank { group.candidates.firstOrNull { it.coverRefererUrl.isNotBlank() }?.coverRefererUrl.orEmpty() }
+                        .ifBlank { group.candidates.firstOrNull()?.sourceUrl.orEmpty() }
+                }
                 ManhwaCoverImage(
                     coverUrl = group.coverUrl,
                     contentDescription = group.displayTitle,
                     modifier = Modifier.size(width = 66.dp, height = 94.dp),
-                    cornerRadius = 12
+                    cornerRadius = 12,
+                    refererUrl = groupReferer
                 )
                 Column(
                     modifier = Modifier.weight(1f),
@@ -1731,7 +1849,8 @@ private fun SmartSearchPreviewSheet(
                     coverUrl = selected.coverUrl.ifBlank { group.coverUrl },
                     contentDescription = selected.title,
                     modifier = Modifier.size(width = 96.dp, height = 136.dp),
-                    cornerRadius = 16
+                    cornerRadius = 16,
+                    refererUrl = selected.coverRefererUrl.ifBlank { group.coverRefererUrl }.ifBlank { selected.sourceUrl }
                 )
                 Column(
                     modifier = Modifier.weight(1f),
@@ -1745,19 +1864,19 @@ private fun SmartSearchPreviewSheet(
                     if (group.matchLabel.isNotBlank()) {
                         Surface(
                             shape = RoundedCornerShape(50.dp),
-                            color = if (group.matchTier == MatchTier.DIRECT) {
-                                MaterialTheme.colorScheme.primaryContainer
-                            } else {
-                                MaterialTheme.colorScheme.secondaryContainer
+                            color = when (group.matchTier) {
+                                MatchTier.DIRECT -> MaterialTheme.colorScheme.primaryContainer
+                                MatchTier.RELATED -> MaterialTheme.colorScheme.secondaryContainer
+                                MatchTier.OTHER_SOURCE -> MaterialTheme.colorScheme.surfaceVariant
                             }
                         ) {
                             Text(
                                 text = group.matchLabel,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (group.matchTier == MatchTier.DIRECT) {
-                                    MaterialTheme.colorScheme.onPrimaryContainer
-                                } else {
-                                    MaterialTheme.colorScheme.onSecondaryContainer
+                                color = when (group.matchTier) {
+                                    MatchTier.DIRECT -> MaterialTheme.colorScheme.onPrimaryContainer
+                                    MatchTier.RELATED -> MaterialTheme.colorScheme.onSecondaryContainer
+                                    MatchTier.OTHER_SOURCE -> MaterialTheme.colorScheme.onSurfaceVariant
                                 },
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                             )
@@ -2265,3 +2384,219 @@ private fun ManhwaCrudDialog(
         }
     )
 }
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SearchSourceStatusesCard(
+    statuses: List<SourceStatusSummary>,
+    sources: List<ManhwaSource>,
+    isEn: Boolean,
+    expandedSourceName: String?,
+    onToggleExpand: (String) -> Unit,
+    onOpenWebViewVerify: (sourceName: String, targetUrl: String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val activeStatus = statuses.firstOrNull { it.sourceName == expandedSourceName }
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.28f)),
+        modifier = modifier.testTag("smart_search_status_bar")
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = if (isEn) "Source Fetch Status (tap for details)" else "Status Fetch Sumber (ketuk untuk detail)",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                statuses.forEach { st ->
+                    val slug = st.sourceName.lowercase().replace(Regex("[^a-z0-9]+"), "_")
+                    val isSelected = expandedSourceName == st.sourceName
+                    val isBlocked = st.failureCategory == FetchFailureCategory.CLOUDFLARE_CHALLENGE ||
+                        st.failureCategory == FetchFailureCategory.ACCESS_DENIED_403 ||
+                        (!st.success && st.httpCode == 403)
+                    val chipBg = when {
+                        isSelected -> MaterialTheme.colorScheme.primaryContainer
+                        st.success && st.fetchState == SourceFetchState.PARTIAL -> MaterialTheme.colorScheme.secondaryContainer
+                        st.success -> MaterialTheme.colorScheme.surface
+                        isBlocked -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f)
+                        else -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f)
+                    }
+                    val badgeText = when {
+                        st.success && st.itemCount > 0 -> "${st.sourceName} (${st.itemCount})"
+                        st.success -> "${st.sourceName} (0)"
+                        st.httpCode > 0 -> "${st.sourceName} · ${st.httpCode}"
+                        st.fetchState == SourceFetchState.TIMEOUT -> "${st.sourceName} · Timeout"
+                        else -> "${st.sourceName} · Gagal"
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(50.dp),
+                        color = chipBg,
+                        border = BorderStroke(
+                            width = if (isSelected) 1.5.dp else 1.dp,
+                            color = if (isSelected) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+                            }
+                        ),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(50.dp))
+                            .clickable { onToggleExpand(st.sourceName) }
+                            .testTag("search_status_chip_$slug")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = when {
+                                    st.success -> Icons.Rounded.CheckCircle
+                                    isBlocked -> Icons.Rounded.WarningAmber
+                                    else -> Icons.Rounded.ErrorOutline
+                                },
+                                contentDescription = null,
+                                tint = when {
+                                    st.success -> MaterialTheme.colorScheme.tertiary
+                                    isBlocked -> MaterialTheme.colorScheme.error
+                                    else -> MaterialTheme.colorScheme.error
+                                },
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = badgeText,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Icon(
+                                imageVector = if (isSelected) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (activeStatus != null) {
+                val activeSlug = activeStatus.sourceName.lowercase().replace(Regex("[^a-z0-9]+"), "_")
+                val canOpenWebView = activeStatus.failureCategory == FetchFailureCategory.CLOUDFLARE_CHALLENGE ||
+                    activeStatus.failureCategory == FetchFailureCategory.ACCESS_DENIED_403 ||
+                    (!activeStatus.success && activeStatus.httpCode == 403)
+                val targetUrl = activeStatus.finalUrl.ifBlank { activeStatus.endpointUrl }.ifBlank {
+                    sources.firstOrNull { it.name.equals(activeStatus.sourceName, ignoreCase = true) }?.baseUrl.orEmpty()
+                }
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("search_status_detail_$activeSlug")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = activeStatus.sourceName,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = buildString {
+                                    append(activeStatus.fetchState.name)
+                                    if (activeStatus.httpCode > 0) append(" · HTTP ${activeStatus.httpCode}")
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (activeStatus.success) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                            )
+                        }
+                        Text(
+                            text = friendlySourceStatusMessage(activeStatus, isEn = isEn),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        if (activeStatus.failureCategory != FetchFailureCategory.NONE) {
+                            Text(
+                                text = "Kategori: ${activeStatus.failureCategory.name}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        val shownUrl = activeStatus.finalUrl.ifBlank { activeStatus.endpointUrl }
+                        if (shownUrl.isNotBlank()) {
+                            Text(
+                                text = "URL: $shownUrl",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (activeStatus.contentType.isNotBlank()) {
+                            Text(
+                                text = "Content-Type: ${activeStatus.contentType}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (activeStatus.errorDetail.isNotBlank()) {
+                            Text(
+                                text = activeStatus.errorDetail,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.error,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (activeStatus.responseSnippet.isNotBlank()) {
+                            Text(
+                                text = activeStatus.responseSnippet,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (canOpenWebView && targetUrl.isNotBlank()) {
+                            OutlinedButton(
+                                onClick = { onOpenWebViewVerify(activeStatus.sourceName, targetUrl) },
+                                shape = RoundedCornerShape(50.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("search_status_webview_$activeSlug")
+                            ) {
+                                Icon(Icons.Rounded.Public, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(if (isEn) "Verify in WebView" else "Verifikasi WebView")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+

@@ -16,6 +16,7 @@ import com.example.data.model.ChapterPage
 import com.example.data.model.ChapterSummary
 import com.example.data.model.DuplicateCandidate
 import com.example.data.model.DuplicateGroup
+import com.example.data.model.FetchFailureCategory
 import com.example.data.model.LeaderboardEntry
 import com.example.data.model.ManhwaItem
 import com.example.data.model.ManhwaSource
@@ -34,6 +35,7 @@ import com.example.data.model.ReadingShelfStatus
 import com.example.data.model.SmartSearchCandidate
 import com.example.data.model.SmartSearchGroup
 import com.example.data.model.SourceDiagnosticProbeResult
+import com.example.data.model.SourceFetchState
 import com.example.data.model.SourceStatusSummary
 import com.example.data.model.ThemeScheduleMode
 import com.example.data.model.UserProfile
@@ -43,6 +45,7 @@ import com.example.BuildConfig
 import com.example.data.network.AppUpdateInfo
 import com.example.data.network.DEFAULT_WAVE_CAPACITY
 import com.example.data.network.GitHubUpdateChecker
+import com.example.data.network.MangaRouteParser
 import com.example.data.preferences.ReaderPreferencesRepository
 import com.example.data.repository.HalamanRepository
 import com.google.firebase.firestore.FirebaseFirestoreException
@@ -93,6 +96,15 @@ data class ReaderSessionState(
     val detectedUnlockAtMillis: Long = 0L,
     val chapterSwitchToken: Long = 0L,
     val shouldResumeScroll: Boolean = false
+)
+
+data class DetailChapterStatusState(
+    val fetchState: SourceFetchState = SourceFetchState.SUCCESS,
+    val failureCategory: FetchFailureCategory = FetchFailureCategory.NONE,
+    val needsWebViewFallback: Boolean = false,
+    val errorMessage: String = "",
+    val isPartialWarning: Boolean = false,
+    val isStaleCacheFallback: Boolean = false
 )
 
 data class HalamanUiState(
@@ -182,6 +194,12 @@ class HalamanViewModel(
 
     private val _detailChapters = MutableStateFlow<List<ChapterSummary>>(emptyList())
     val detailChapters: StateFlow<List<ChapterSummary>> = _detailChapters.asStateFlow()
+
+    private val _detailChaptersCachedAt = MutableStateFlow(0L)
+    val detailChaptersCachedAt: StateFlow<Long> = _detailChaptersCachedAt.asStateFlow()
+
+    private val _detailChapterStatus = MutableStateFlow(DetailChapterStatusState())
+    val detailChapterStatus: StateFlow<DetailChapterStatusState> = _detailChapterStatus.asStateFlow()
 
     private val _detailResume = MutableStateFlow<LocalResumeEntity?>(null)
     val detailResume: StateFlow<LocalResumeEntity?> = _detailResume.asStateFlow()
@@ -992,7 +1010,10 @@ class HalamanViewModel(
                 matchScore = 1.0,
                 matchKind = MatchKind.EXACT,
                 matchLabel = "Link Seri",
-                matchTier = MatchTier.DIRECT
+                matchTier = MatchTier.DIRECT,
+                coverRefererUrl = draft.coverRefererUrl.ifBlank {
+                    MangaRouteParser.pickBestCoverReferer(draft.coverUrl, "", listOf(draft.sourceUrl))
+                }
             )
             val saveRes = repository.saveSingleSmartMatch(candidate)
             saveRes.onSuccess { savedId ->
@@ -1054,29 +1075,96 @@ class HalamanViewModel(
         }
     }
 
+    fun updateDisplayName(newName: String) {
+        viewModelScope.launch {
+            repository.updateDisplayName(newName)
+                .onSuccess { saved ->
+                    val isEn = uiState.value.preferences.appLanguage == "en"
+                    _messages.tryEmit(if (isEn) "Name updated to $saved." else "Nama diubah menjadi $saved.")
+                }
+                .onFailure { err ->
+                    _messages.tryEmit(err.localizedMessage ?: "Gagal menyimpan nama.")
+                }
+        }
+    }
+
     // --- Detail & Offline Download ---
-    fun loadDetail(manhwa: ManhwaItem) {
-        // Cancel in-flight loads and IMMEDIATELY clear stale chapters/resume from previous title
+    fun loadDetail(manhwa: ManhwaItem, forceRefresh: Boolean = false) {
+        val switchingTitle = activeDetailManhwaId != manhwa.id
+        // Cancel in-flight loads; clear previous title's stale rows only when switching titles
+        // so manual Reload keeps cached chapters visible while spinning.
         detailLoadJob?.cancel()
         detailSynopsisJob?.cancel()
         activeDetailManhwaId = manhwa.id
-        _detailChapters.value = emptyList()
-        _detailResume.value = null
+        if (switchingTitle) {
+            _detailChapters.value = emptyList()
+            _detailChaptersCachedAt.value = 0L
+            _detailChapterStatus.value = DetailChapterStatusState()
+            _detailResume.value = null
+            _hydratedDetailSynopsis.value = cleanSynopsisText(manhwa.synopsis)
+            _detailSynopsisLoading.value = false
+        } else if (cleanSynopsisText(manhwa.synopsis).isNotBlank() && _hydratedDetailSynopsis.value.isBlank()) {
+            _hydratedDetailSynopsis.value = cleanSynopsisText(manhwa.synopsis)
+        }
         _detailChaptersLoading.value = true
-        _hydratedDetailSynopsis.value = cleanSynopsisText(manhwa.synopsis)
-        _detailSynopsisLoading.value = false
 
         detailLoadJob = viewModelScope.launch {
             val resume = repository.getLocalResumePosition(manhwa.id)
             if (activeDetailManhwaId == manhwa.id) {
                 _detailResume.value = resume
             }
-            val chapters = repository.loadChaptersForManhwa(
+
+            // Instant local cache read: show cached chapters immediately; return early if cache is fresh.
+            if (!forceRefresh) {
+                val snapshot = repository.getCachedChaptersSnapshot(manhwa)
+                if (snapshot.chapters.isNotEmpty()) {
+                    if (activeDetailManhwaId == manhwa.id) {
+                        _detailChapters.value = snapshot.chapters
+                        _detailChaptersCachedAt.value = snapshot.cachedAtMillis
+                        if (snapshot.chapters.size.toLong() > manhwa.totalChapters) {
+                            repository.updateManhwaDetailMetadata(
+                                manhwaId = manhwa.id,
+                                totalChapters = snapshot.chapters.size.toLong()
+                            )
+                        }
+                    }
+                    if (repository.isCachedChaptersFresh(manhwa)) {
+                        if (activeDetailManhwaId == manhwa.id) {
+                            _detailChapterStatus.value = DetailChapterStatusState(
+                                fetchState = SourceFetchState.SUCCESS,
+                                needsWebViewFallback = snapshot.meta?.needsWebViewFallback == true,
+                                isPartialWarning = snapshot.meta?.lastFetchState == SourceFetchState.PARTIAL.name,
+                                isStaleCacheFallback = false
+                            )
+                            _detailChaptersLoading.value = false
+                        }
+                        return@launch
+                    }
+                }
+            }
+
+            val outcome = repository.loadChaptersForManhwaDetailed(
                 manhwa = manhwa,
-                preferredLanguage = uiState.value.preferences.appLanguage
+                preferredLanguage = uiState.value.preferences.appLanguage,
+                forceRefresh = forceRefresh
             )
             if (activeDetailManhwaId == manhwa.id) {
+                val chapters = outcome.chapters
                 _detailChapters.value = chapters
+                val updatedSnapshot = repository.getCachedChaptersSnapshot(manhwa)
+                _detailChaptersCachedAt.value = updatedSnapshot.cachedAtMillis
+                _detailChapterStatus.value = DetailChapterStatusState(
+                    fetchState = outcome.fetchState,
+                    failureCategory = outcome.failureCategory,
+                    needsWebViewFallback = outcome.needsWebViewFallback,
+                    errorMessage = outcome.errorMessage,
+                    isPartialWarning = outcome.fetchState == SourceFetchState.PARTIAL,
+                    isStaleCacheFallback = chapters.isNotEmpty() && (
+                        outcome.fetchState == SourceFetchState.FAILED ||
+                            outcome.fetchState == SourceFetchState.TIMEOUT ||
+                            outcome.fetchState == SourceFetchState.EMPTY
+                        )
+                )
                 _detailChaptersLoading.value = false
                 // Persist real chapter count back into Room so cards no longer show "0 bab" / "Cek saat dibuka"
                 if (chapters.isNotEmpty() && chapters.size.toLong() > manhwa.totalChapters) {
@@ -1089,7 +1177,7 @@ class HalamanViewModel(
         }
 
         // Lazily fetch & cache synopsis once if missing (Valirscan, Asurascan, Nyxscan, Vortexscan, MangaDex)
-        if (cleanSynopsisText(manhwa.synopsis).isBlank()) {
+        if (cleanSynopsisText(manhwa.synopsis).isBlank() && (switchingTitle || forceRefresh || _hydratedDetailSynopsis.value.isBlank())) {
             _detailSynopsisLoading.value = true
             detailSynopsisJob = viewModelScope.launch {
                 val fetched = repository.fetchSynopsisForManhwa(manhwa, uiState.value.sources)

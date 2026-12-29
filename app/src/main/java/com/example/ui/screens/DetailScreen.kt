@@ -48,14 +48,14 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
+import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.Clear
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.DownloadDone
-import androidx.compose.material.icons.rounded.Favorite
-import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.LibraryAddCheck
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Refresh
@@ -116,6 +116,11 @@ import com.example.data.model.ReadingShelfStatus
 import com.example.data.model.cleanChapterSubtitleAndTimestamp
 import com.example.data.model.cleanSynopsisText
 import com.example.data.model.decodeHtmlEntities
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.WarningAmber
+import com.example.data.model.FetchFailureCategory
+import com.example.data.model.SourceFetchState
 import com.example.ui.components.ConfirmDeleteManhwaDialog
 import com.example.ui.components.CoverGalleryInspector
 import com.example.ui.components.EditorialTitleText
@@ -127,9 +132,11 @@ import com.example.ui.components.LocalReduceMotion
 import com.example.ui.components.ManhwaCoverImage
 import com.example.ui.components.MotionTokens
 import com.example.ui.components.SourceBadgePill
+import com.example.ui.components.SourceVerificationWebViewDialog
 import com.example.ui.components.pressScale
 import com.example.ui.components.rememberIosHaptic
 import com.example.ui.components.rememberTogglePopScale
+import com.example.viewmodel.DetailChapterStatusState
 import kotlinx.coroutines.launch
 
 private val PAGE_SIZE_OPTIONS = listOf(10, 20, 30, 50)
@@ -154,7 +161,10 @@ fun DetailScreen(
     onCancelBatchDownload: () -> Unit = {},
     onUpdateReadingStatus: (ManhwaItem, ReadingShelfStatus) -> Unit = { _, _ -> },
     hydratedSynopsis: String = "",
-    synopsisLoading: Boolean = false
+    synopsisLoading: Boolean = false,
+    onReloadDetail: (ManhwaItem) -> Unit = onLoadDetail,
+    cachedAtMillis: Long = 0L,
+    chapterStatus: DetailChapterStatusState = DetailChapterStatusState()
 ) {
     BackHandler { onBack() }
     LaunchedEffect(manhwa.id) { onLoadDetail(manhwa) }
@@ -168,6 +178,10 @@ fun DetailScreen(
     var expandSynopsis by remember { mutableStateOf(false) }
     var showDeleteConfirmDialog by remember { mutableStateOf(false) }
     var showCoverInspector by remember { mutableStateOf(false) }
+    var showWebViewVerify by remember { mutableStateOf(false) }
+    val effectiveCoverReferer = remember(manhwa.coverRefererUrl, manhwa.sourceUrls) {
+        manhwa.coverRefererUrl.ifBlank { manhwa.sourceUrls.firstOrNull().orEmpty() }
+    }
 
     // Chapter list & batch download controls
     var chapterQuery by remember { mutableStateOf("") }
@@ -242,7 +256,9 @@ fun DetailScreen(
     ) {
         LazyColumn(
             state = listState,
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .testTag("detail_lazy_list"),
             contentPadding = PaddingValues(bottom = 120.dp)
         ) {
             // Item 0: Hero cover framed on soft warm cream backdrop
@@ -299,7 +315,8 @@ fun DetailScreen(
                             coverUrl = manhwa.coverUrl,
                             contentDescription = cleanTitle,
                             modifier = Modifier.fillMaxSize(),
-                            cornerRadius = 22
+                            cornerRadius = 22,
+                            refererUrl = effectiveCoverReferer
                         )
                         manhwa.sourceNames.firstOrNull()?.let { src ->
                             SourceBadgePill(
@@ -340,10 +357,26 @@ fun DetailScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     val totalChapCount = chapters.size.coerceAtLeast(manhwa.totalChapters.toInt())
-                    EditorialTitleText(
-                        primary = manhwa.title,
-                        secondary = if (isEn) "$totalChapCount ch" else "$totalChapCount bab"
-                    )
+                    val cleanHeaderTitle = remember(manhwa.title) { decodeHtmlEntities(manhwa.title) }
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = cleanHeaderTitle,
+                            style = MaterialTheme.typography.headlineMedium,
+                            color = MaterialTheme.colorScheme.onBackground,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.testTag("detail_title_text")
+                        )
+                        val countLabel = if (isEn) "$totalChapCount ch" else "$totalChapCount bab"
+                        val cacheLabel = remember(cachedAtMillis, isEn) {
+                            formatCacheTimestampLabel(cachedAtMillis, isEn)
+                        }
+                        Text(
+                            text = if (cacheLabel.isNotBlank()) "$countLabel · $cacheLabel" else countLabel,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
 
                     Text(
                         text = buildString {
@@ -649,6 +682,119 @@ fun DetailScreen(
                         }
                     }
 
+                    val showChapterStatusBanner = !chaptersLoading && (
+                        chapterStatus.isPartialWarning ||
+                            chapterStatus.isStaleCacheFallback ||
+                            chapterStatus.needsWebViewFallback ||
+                            (chapters.isEmpty() && chapterStatus.fetchState != SourceFetchState.SUCCESS)
+                        )
+                    if (showChapterStatusBanner) {
+                        val isBlocked = chapterStatus.needsWebViewFallback ||
+                            chapterStatus.failureCategory == FetchFailureCategory.CLOUDFLARE_CHALLENGE ||
+                            chapterStatus.failureCategory == FetchFailureCategory.ACCESS_DENIED_403
+                        val bannerSummary = when {
+                            isBlocked ->
+                                if (isEn) "This site needs browser verification before chapters can load."
+                                else "Situs memerlukan verifikasi browser sebelum daftar bab bisa dimuat."
+                            chapterStatus.isStaleCacheFallback ->
+                                if (isEn) "Showing saved chapters because refreshing from source failed."
+                                else "Menampilkan bab tersimpan karena pembaruan dari sumber gagal."
+                            chapterStatus.isPartialWarning ->
+                                if (isEn) "Chapter list looks incomplete (${chapters.size} loaded). Try reloading or WebView."
+                                else "Daftar bab terlihat belum lengkap (${chapters.size} termuat). Coba muat ulang atau Mode WebView."
+                            chapterStatus.fetchState == SourceFetchState.TIMEOUT ->
+                                if (isEn) "Loading chapters timed out. Cached list is preserved."
+                                else "Memuat daftar bab terlalu lama. Daftar tersimpan tetap dipertahankan."
+                            else ->
+                                if (isEn) "Could not load full chapters from source right now."
+                                else "Belum bisa memuat daftar bab lengkap dari sumber saat ini."
+                        }
+                        val canShowWebView = (isBlocked || chapters.isEmpty()) &&
+                            manhwa.sourceUrls.any { it.startsWith("http", ignoreCase = true) }
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = if (isBlocked) {
+                                MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f)
+                            } else {
+                                MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)
+                            },
+                            border = BorderStroke(
+                                1.dp,
+                                if (isBlocked) {
+                                    MaterialTheme.colorScheme.error.copy(alpha = 0.35f)
+                                } else {
+                                    MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+                                }
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("detail_chapter_status_banner")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.WarningAmber,
+                                        contentDescription = null,
+                                        tint = if (isBlocked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = bannerSummary,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                                if (chapterStatus.errorMessage.isNotBlank()) {
+                                    Text(
+                                        text = chapterStatus.errorMessage,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = { onReloadDetail(manhwa) },
+                                        shape = RoundedCornerShape(50.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp)
+                                            .testTag("detail_banner_retry_button")
+                                    ) {
+                                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(if (isEn) "Retry" else "Coba Lagi")
+                                    }
+                                    if (canShowWebView) {
+                                        Button(
+                                            onClick = { showWebViewVerify = true },
+                                            shape = RoundedCornerShape(50.dp),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .heightIn(min = 48.dp)
+                                                .testTag("detail_banner_webview_button")
+                                        ) {
+                                            Icon(Icons.Rounded.Public, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text(if (isEn) "WebView Mode" else "Mode WebView")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     // Search + Sort row
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -807,6 +953,7 @@ fun DetailScreen(
                     LuaComicChapterRow(
                         chapter = ch,
                         fallbackCoverUrl = manhwa.coverUrl,
+                        fallbackRefererUrl = effectiveCoverReferer,
                         isEn = isEn,
                         freeLabel = strings.freeLabel,
                         selectionMode = batchSelectMode,
@@ -908,7 +1055,7 @@ fun DetailScreen(
                     IconButton(
                         onClick = {
                             detailHaptics.tick()
-                            onLoadDetail(manhwa)
+                            onReloadDetail(manhwa)
                         },
                         enabled = !chaptersLoading,
                         interactionSource = reloadInteraction,
@@ -988,8 +1135,8 @@ fun DetailScreen(
                             }
                         ) { fav ->
                             Icon(
-                                imageVector = if (fav) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
-                                contentDescription = if (isEn) "Favorite" else "Favorit",
+                                imageVector = if (fav) Icons.Rounded.Bookmark else Icons.Outlined.BookmarkBorder,
+                                contentDescription = if (isEn) "Bookmark" else "Simpan ke Pustaka",
                                 tint = if (fav) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
                             )
                         }
@@ -1116,9 +1263,25 @@ fun DetailScreen(
             coverUrl = manhwa.coverUrl,
             title = decodeHtmlEntities(manhwa.title),
             sourceUrl = manhwa.sourceUrls.firstOrNull().orEmpty(),
+            coverRefererUrl = manhwa.coverRefererUrl,
             isEn = isEn,
             onDismiss = { showCoverInspector = false }
         )
+    }
+
+    if (showWebViewVerify) {
+        val targetUrl = manhwa.sourceUrls.firstOrNull { it.startsWith("http", ignoreCase = true) }.orEmpty()
+        if (targetUrl.isNotBlank()) {
+            SourceVerificationWebViewDialog(
+                sourceName = manhwa.sourceNames.firstOrNull() ?: "Sumber",
+                targetUrl = targetUrl,
+                onDismiss = { showWebViewVerify = false },
+                onVerifiedAndRetry = {
+                    showWebViewVerify = false
+                    onReloadDetail(manhwa)
+                }
+            )
+        }
     }
 }
 
@@ -1126,6 +1289,7 @@ fun DetailScreen(
 private fun LuaComicChapterRow(
     chapter: ChapterSummary,
     fallbackCoverUrl: String,
+    fallbackRefererUrl: String = "",
     isEn: Boolean,
     freeLabel: String,
     onOpen: () -> Unit,
@@ -1206,7 +1370,8 @@ private fun LuaComicChapterRow(
                     coverUrl = chapter.thumbnailUrl.ifBlank { fallbackCoverUrl },
                     contentDescription = mainLabel,
                     modifier = Modifier.fillMaxSize(),
-                    cornerRadius = 12
+                    cornerRadius = 12,
+                    refererUrl = chapter.externalUrl.ifBlank { fallbackRefererUrl }
                 )
                 if (locked) {
                     Box(
@@ -1528,3 +1693,17 @@ private fun buildPaginationTokens(current: Int, total: Int): List<Int> {
 
 private fun formatChapterNumber(number: Double): String =
     if (number % 1.0 == 0.0) number.toInt().toString() else number.toString()
+
+private fun formatCacheTimestampLabel(cachedAtMillis: Long, isEn: Boolean): String {
+    if (cachedAtMillis <= 0L) return ""
+    val diffMs = (System.currentTimeMillis() - cachedAtMillis).coerceAtLeast(0L)
+    val mins = diffMs / 60_000L
+    val hours = mins / 60L
+    val days = hours / 24L
+    return when {
+        mins < 1L -> if (isEn) "Cached just now" else "Cache baru saja"
+        mins < 60L -> if (isEn) "Cached ${mins}m ago" else "Cache $mins mnt lalu"
+        hours < 24L -> if (isEn) "Cached ${hours}h ago" else "Cache $hours jam lalu"
+        else -> if (isEn) "Cached ${days}d ago" else "Cache $days hr lalu"
+    }
+}

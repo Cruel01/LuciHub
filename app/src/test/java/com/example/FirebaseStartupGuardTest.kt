@@ -90,46 +90,47 @@ class FirebaseStartupGuardTest {
     }
 
     @Test
-    fun authScreen_missingConfig_showsNoticeAndAllowsGuestMode() {
-        var guestClicked = false
+    fun openingTransitionOverlay_tappingDismissesImmediatelyWithoutGoogleSignIn() {
+        var completed = false
         composeRule.setContent {
             HalamanTheme(darkTheme = false) {
                 AuthScreen(
                     onAuthSuccess = {},
-                    onContinueAsGuest = { guestClicked = true },
+                    onContinueAsGuest = { completed = true },
                     firebaseState = FirebaseState(
                         status = FirebaseInitStatus.MISSING_CONFIG,
-                        detail = "Konfigurasi google-services.json tidak ditemukan di build ini."
+                        detail = ""
                     ),
                     appVersionLabel = "v1.2.0 (12)"
                 )
             }
         }
 
-        composeRule.onNodeWithTag("firebase_unavailable_notice").assertIsDisplayed()
-        composeRule.onNodeWithText("Build: v1.2.0 (12)").assertIsDisplayed()
-        composeRule.onNodeWithTag("guest_sign_in_button").performClick()
-        assertTrue(guestClicked)
+        composeRule.onNodeWithTag("opening_transition_overlay").assertIsDisplayed()
+        composeRule.onNodeWithTag("opening_skip_hint", useUnmergedTree = true).assertIsDisplayed()
+        composeRule.onNodeWithTag("guest_sign_in_button").assertDoesNotExist()
+        composeRule.onNodeWithText("Masuk dengan Google").assertDoesNotExist()
+        composeRule.onNodeWithTag("opening_transition_overlay").performClick()
+        composeRule.waitForIdle()
+        assertTrue(completed)
     }
 
     @Test
-    fun authScreen_initFailed_showsFailureReason() {
+    fun openingTransitionOverlay_autoCompletesAfterShortDelay() {
+        var completed = false
         composeRule.setContent {
             HalamanTheme(darkTheme = true) {
-                AuthScreen(
-                    onAuthSuccess = {},
-                    onContinueAsGuest = {},
-                    firebaseState = FirebaseState(
-                        status = FirebaseInitStatus.INIT_FAILED,
-                        detail = "Instance default FirebaseApp gagal dibuat."
-                    ),
+                com.example.ui.screens.OpeningTransitionOverlay(
+                    onComplete = { completed = true },
                     appVersionLabel = "v1.2.0 (13)"
                 )
             }
         }
 
-        composeRule.onNodeWithTag("firebase_unavailable_notice").assertIsDisplayed()
-        composeRule.onNodeWithText("Mode Tamu aktif (inisialisasi Firebase gagal pada APK ini).").assertIsDisplayed()
-        composeRule.onNodeWithText("Instance default FirebaseApp gagal dibuat.").assertIsDisplayed()
+        composeRule.onNodeWithTag("opening_transition_overlay").assertIsDisplayed()
+        assertFalse(completed)
+        composeRule.mainClock.advanceTimeBy(1100L)
+        composeRule.waitForIdle()
+        assertTrue(completed)
     }
 }

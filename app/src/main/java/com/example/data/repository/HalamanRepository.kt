@@ -12,6 +12,9 @@ import com.example.data.ai.GenreNormalizationInput
 import com.example.data.backup.BackupImportSummary
 import com.example.data.backup.LocalBackupManager
 import com.example.data.backup.LocalBackupSnapshot
+import com.example.data.local.CachedChapterEntity
+import com.example.data.local.CachedChapterPagesEntity
+import com.example.data.local.ChapterCacheMetaEntity
 import com.example.data.local.HalamanDatabase
 import com.example.data.local.LocalResumeEntity
 import com.example.data.local.OfflineChapterEntity
@@ -27,15 +30,16 @@ import com.example.data.model.ChapterPage
 import com.example.data.model.ChapterPagesResult
 import com.example.data.model.ChapterSummary
 import com.example.data.model.DefaultSourcesCatalog
-import com.example.data.model.ReaderPreferences
 import com.example.data.model.DuplicateCandidate
 import com.example.data.model.DuplicateGroup
+import com.example.data.model.FetchFailureCategory
 import com.example.data.model.LeaderboardEntry
 import com.example.data.model.ManhwaItem
 import com.example.data.model.ManhwaSource
 import com.example.data.model.ManhwaStatus
 import com.example.data.model.MatchKind
 import com.example.data.model.MatchTier
+import com.example.data.model.ReaderPreferences
 import com.example.data.model.ReadingProgress
 import com.example.data.model.ReadingSession
 import com.example.data.model.ReadingShelfStatus
@@ -43,13 +47,18 @@ import com.example.data.model.SmartSearchCandidate
 import com.example.data.model.SmartSearchGroup
 import com.example.data.model.SmartSearchOutcome
 import com.example.data.model.SourceDiagnosticProbeResult
+import com.example.data.model.SourceFetchState
 import com.example.data.model.SourceStatusSummary
 import com.example.data.model.TitleMatchHelper
 import com.example.data.model.UserProfile
 import com.example.data.model.cleanSynopsisText
 import com.example.data.model.curatedBuiltInSources
 import com.example.data.model.normalizeTitleKey
+import com.example.data.network.ChapterFetchOutcome
+import com.example.data.network.DEFAULT_SEARCH_DISPLAY_LIMIT
+import com.example.data.network.DEFAULT_SEARCH_MAX_CANDIDATES
 import com.example.data.network.DEFAULT_WAVE_CAPACITY
+import com.example.data.network.MangaRouteParser
 import com.example.data.network.MultiSourceFetcher
 import com.example.data.preferences.ReaderPreferencesRepository
 import com.google.firebase.Firebase
@@ -61,6 +70,7 @@ import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.emitAll
@@ -75,6 +85,8 @@ import java.util.Locale
 import java.util.UUID
 
 private const val PAGE_DELIMITER = "\n<<<HALAMAN_PAGE>>>\n"
+private const val CHAPTER_CACHE_TTL_MS = 12L * 60L * 60L * 1000L
+private const val PARTIAL_CACHE_TTL_MS = 5L * 60L * 1000L
 
 class HalamanRepository(
     private val firestoreInstance: FirebaseFirestore? = null,
@@ -467,6 +479,9 @@ class HalamanRepository(
         val cleanGenres = normalizedGenres.map { it.trim() }.filter { it.isNotBlank() }.distinct().take(20)
         val cleanSourceNames = listOf(sourceName.trim().ifBlank { "Manual" })
         val cleanSourceUrls = listOfNotNull(sourceUrl.trim().takeIf { it.isNotBlank() })
+        val resolvedReferer = MangaRouteParser.pickBestCoverReferer(
+            coverUrl.trim(), "", cleanSourceUrls
+        )
         return try {
             if (existingId != null) {
                 ref.update(
@@ -475,6 +490,7 @@ class HalamanRepository(
                         "normalizedKey" to normKey,
                         "synopsis" to synopsis.trim().take(4000),
                         "coverUrl" to coverUrl.trim().take(600),
+                        "coverRefererUrl" to resolvedReferer.take(600),
                         "author" to author.trim().take(120),
                         "status" to status.name,
                         "rating" to rating.coerceIn(0.0, 10.0),
@@ -490,6 +506,7 @@ class HalamanRepository(
                     "normalizedKey" to normKey,
                     "synopsis" to synopsis.trim().take(4000),
                     "coverUrl" to coverUrl.trim().take(600),
+                    "coverRefererUrl" to resolvedReferer.take(600),
                     "author" to author.trim().take(120),
                     "status" to status.name,
                     "rating" to rating.coerceIn(0.0, 10.0),
@@ -516,12 +533,20 @@ class HalamanRepository(
         }
     }
 
+    suspend fun updateDisplayName(newName: String): Result<String> {
+        if (isGuest) return guestLocal.updateDisplayName(newName)
+        return guestLocal.updateDisplayName(newName)
+    }
+
     suspend fun deleteManhwa(manhwaId: String): Result<Unit> {
         if (isGuest) return guestLocal.deleteManhwa(manhwaId)
         val uid = try { requireUserId() } catch (e: Exception) { return Result.failure(e) }
         val ref = db.collection("users").document(uid).collection("library").document(manhwaId)
         return try {
             ref.delete().await()
+            offlineDao.deleteCachedChaptersForManhwa(manhwaId)
+            offlineDao.deleteCachedChapterPagesForManhwa(manhwaId)
+            offlineDao.clearPendingUnlockForManhwa(manhwaId)
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -547,6 +572,8 @@ class HalamanRepository(
                 }
             }
             offlineDao.clearAllOfflineChapters()
+            offlineDao.clearAllCachedChapters()
+            offlineDao.clearAllCachedChapterPages()
             offlineDao.clearAllResumePositions()
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -571,11 +598,15 @@ class HalamanRepository(
             if (newFav) {
                 val bmSnap = bmRef.get().await()
                 if (!bmSnap.exists()) {
+                    val resolvedReferer = MangaRouteParser.pickBestCoverReferer(
+                        item.coverUrl, item.coverRefererUrl, item.sourceUrls
+                    )
                     bmRef.set(
                         mapOf(
                             "manhwaId" to item.id,
                             "manhwaTitle" to item.title.take(200),
                             "coverUrl" to item.coverUrl.take(600),
+                            "coverRefererUrl" to resolvedReferer.take(600),
                             "bookmarkType" to BookmarkType.TITLE.name,
                             "chapterId" to "",
                             "chapterNumber" to 0.0,
@@ -786,6 +817,7 @@ class HalamanRepository(
                             synopsis = cleanSynopsisText(existing.synopsis),
                             coverUrl = existing.coverUrl,
                             author = existing.author,
+                            coverRefererUrl = existing.coverRefererUrl,
                             status = existing.statusEnum(),
                             rating = existing.rating,
                             totalChapters = existing.totalChapters,
@@ -810,6 +842,9 @@ class HalamanRepository(
                             synopsis = cleanSynopsisText(d.synopsis),
                             coverUrl = d.coverUrl,
                             author = d.author,
+                            coverRefererUrl = d.coverRefererUrl.ifBlank {
+                                MangaRouteParser.pickBestCoverReferer(d.coverUrl, "", listOf(d.sourceUrl))
+                            },
                             status = d.status,
                             rating = d.rating,
                             totalChapters = d.totalChapters,
@@ -836,11 +871,17 @@ class HalamanRepository(
                 try {
                     val docId = sanitizeDocId(existing?.id ?: "mh_${draft.sourceName}_${draft.externalId.ifBlank { key }}")
                     val ref = db.collection("users").document(uid).collection("library").document(docId)
+                    val resolvedReferer = draft.coverRefererUrl.ifBlank {
+                        existing?.coverRefererUrl.orEmpty().ifBlank {
+                            MangaRouteParser.pickBestCoverReferer(draft.coverUrl, "", listOf(draft.sourceUrl))
+                        }
+                    }
                     if (existing != null) {
                         ref.update(
                             mapOf(
                                 "synopsis" to cleanSynopsisText(draft.synopsis).ifBlank { existing.synopsis }.take(4000),
                                 "coverUrl" to draft.coverUrl.ifBlank { existing.coverUrl }.take(600),
+                                "coverRefererUrl" to resolvedReferer.take(600),
                                 "totalChapters" to maxOf(existing.totalChapters, draft.totalChapters.coerceIn(0L, 50000L)),
                                 "rawTags" to (existing.rawTags + draft.rawTags).distinct().take(40),
                                 "altTitles" to TitleMatchHelper.mergeAltTitles(draft.title, existing.altTitles, draft.altTitles),
@@ -856,6 +897,7 @@ class HalamanRepository(
                             "normalizedKey" to key.take(200),
                             "synopsis" to cleanSynopsisText(draft.synopsis).take(4000),
                             "coverUrl" to draft.coverUrl.take(600),
+                            "coverRefererUrl" to resolvedReferer.take(600),
                             "author" to draft.author.take(120),
                             "status" to draft.status.name,
                             "rating" to draft.rating.coerceIn(0.0, 10.0),
@@ -907,7 +949,12 @@ class HalamanRepository(
                     httpCode = it.httpCode,
                     endpointUrl = it.endpointUrl,
                     errorDetail = it.errorDetail,
-                    rejectedJunkCount = it.rejectedJunkCount
+                    rejectedJunkCount = it.rejectedJunkCount,
+                    fetchState = it.fetchState,
+                    failureCategory = it.failureCategory,
+                    finalUrl = it.finalUrl,
+                    contentType = it.contentType,
+                    responseSnippet = it.responseSnippet
                 )
             },
             targetGenre = targetGenre,
@@ -989,13 +1036,28 @@ class HalamanRepository(
         sources: List<ManhwaSource>,
         query: String,
         preferredLang: String = "id"
-    ): SmartSearchOutcome {
-        if (isGuest) return guestLocal.searchAcrossAllDefaultSources(sources, query, preferredLang)
+    ): SmartSearchOutcome = kotlinx.coroutines.coroutineScope {
+        if (isGuest) return@coroutineScope guestLocal.searchAcrossAllDefaultSources(sources, query, preferredLang)
         val searchTargets = curatedBuiltInSources(sources.map(::normalizeLegacySourceInMemory))
         val localCorePhrases = TitleMatchHelper.extractCoreSearchPhrases(query)
         val localRelatedThemes = TitleMatchHelper.extractLocalRelatedThemes(query)
-        val aiExpansion = aiService.expandManhwaSearchQuery(query).getOrNull()
         val queryNorm = normalizeTitleKey(query)
+
+        val aiDeferred = async {
+            kotlinx.coroutines.withTimeoutOrNull(2_600L) {
+                aiService.expandManhwaSearchQuery(query).getOrNull()
+            }
+        }
+
+        val initialResults = fetcher.searchTitlesAcrossSources(
+            sources = searchTargets,
+            query = query,
+            expandedQueries = localCorePhrases,
+            preferredLang = preferredLang,
+            limitPerSource = DEFAULT_SEARCH_DISPLAY_LIMIT
+        )
+
+        val aiExpansion = aiDeferred.await()
 
         val relatedThemes = buildList {
             aiExpansion?.relatedThemes?.let(::addAll)
@@ -1005,14 +1067,35 @@ class HalamanRepository(
             .distinctBy { normalizeTitleKey(it) }
             .take(4)
 
-        val expandedForFetch = buildList {
+        val localKeySet = (localCorePhrases + query).map(::normalizeTitleKey).toSet()
+        val aiOnlyFetchKeywords = buildList {
             aiExpansion?.coreKeywords?.let(::addAll)
-            addAll(localCorePhrases)
             aiExpansion?.primaryVariants?.let(::addAll)
-            relatedThemes.firstOrNull()?.let(::add)
         }.map { it.trim() }
-            .filter { it.length >= 3 && normalizeTitleKey(it) != queryNorm }
+            .filter { it.length >= 3 && normalizeTitleKey(it) !in localKeySet }
             .distinctBy { normalizeTitleKey(it) }
+            .take(2)
+
+        val retryTargetIds = initialResults
+            .filter { it.success && it.items.isEmpty() }
+            .map { it.sourceId }
+            .toSet()
+        val results = if (aiOnlyFetchKeywords.isNotEmpty() && retryTargetIds.isNotEmpty()) {
+            val retrySources = searchTargets.filter { it.id in retryTargetIds }
+            val extraById = fetcher.searchTitlesAcrossSources(
+                sources = retrySources,
+                query = aiOnlyFetchKeywords.first(),
+                expandedQueries = aiOnlyFetchKeywords.drop(1),
+                preferredLang = preferredLang,
+                limitPerSource = DEFAULT_SEARCH_DISPLAY_LIMIT
+            ).associateBy { it.sourceId }
+            initialResults.map { res ->
+                val extra = extraById[res.sourceId]
+                if (extra != null && extra.items.isNotEmpty()) extra else res
+            }
+        } else {
+            initialResults
+        }
 
         val allScoringVariants = buildList {
             aiExpansion?.allAliases?.let(::addAll)
@@ -1022,14 +1105,6 @@ class HalamanRepository(
         }.map { it.trim() }
             .filter { it.length >= 3 }
             .distinctBy { normalizeTitleKey(it) }
-
-        val results = fetcher.searchTitlesAcrossSources(
-            sources = searchTargets,
-            query = query,
-            expandedQueries = expandedForFetch,
-            preferredLang = preferredLang,
-            limitPerSource = 20
-        )
         val statuses = results.map {
             SourceStatusSummary(
                 sourceName = it.sourceName,
@@ -1039,7 +1114,12 @@ class HalamanRepository(
                 httpCode = it.httpCode,
                 endpointUrl = it.endpointUrl,
                 errorDetail = it.errorDetail,
-                rejectedJunkCount = it.rejectedJunkCount
+                rejectedJunkCount = it.rejectedJunkCount,
+                fetchState = it.fetchState,
+                failureCategory = it.failureCategory,
+                finalUrl = it.finalUrl,
+                contentType = it.contentType,
+                responseSnippet = it.responseSnippet
             )
         }
         val allCandidates = results.filter { it.success }.flatMap { res ->
@@ -1054,7 +1134,7 @@ class HalamanRepository(
                     rawTags = d.rawTags,
                     relatedThemes = relatedThemes
                 )
-                if (match.score < 0.34) return@mapNotNull null
+                if (match.score <= 0.0) return@mapNotNull null
 
                 val savedAliases = TitleMatchHelper.mergeAltTitles(
                     d.title,
@@ -1072,6 +1152,9 @@ class HalamanRepository(
                         emptyList()
                     }
                 )
+                val resolvedReferer = d.coverRefererUrl.ifBlank {
+                    MangaRouteParser.pickBestCoverReferer(d.coverUrl, "", listOf(d.sourceUrl))
+                }
                 SmartSearchCandidate(
                     candidateId = "${d.sourceId}_${d.externalId.ifBlank { d.normalizedKey }}",
                     title = d.title,
@@ -1095,22 +1178,28 @@ class HalamanRepository(
                     matchKind = match.kind,
                     matchLabel = match.badgeLabel,
                     matchTier = match.tier,
-                    relatedThemeLabel = match.relatedThemeLabel
+                    relatedThemeLabel = match.relatedThemeLabel,
+                    coverRefererUrl = resolvedReferer
                 )
             }
         }
-        val groups = allCandidates
+        fun MatchTier.rankOrder(): Int = when (this) {
+            MatchTier.DIRECT -> 0
+            MatchTier.RELATED -> 1
+            MatchTier.OTHER_SOURCE -> 2
+        }
+        val rankedGroups = allCandidates
             .filter { it.normalizedKey.isNotBlank() }
             .groupBy { it.normalizedKey }
             .map { (key, list) ->
                 val uniqueBySource = list
                     .sortedWith(
-                        compareBy<SmartSearchCandidate> { if (it.matchTier == MatchTier.DIRECT) 0 else 1 }
+                        compareBy<SmartSearchCandidate> { it.matchTier.rankOrder() }
                             .thenByDescending { it.matchScore }
                     )
                     .distinctBy { it.sourceName.lowercase() }
                     .sortedWith(
-                        compareBy<SmartSearchCandidate> { if (it.matchTier == MatchTier.DIRECT) 0 else 1 }
+                        compareBy<SmartSearchCandidate> { it.matchTier.rankOrder() }
                             .thenByDescending { it.matchScore }
                             .thenBy { c ->
                                 DefaultSourcesCatalog.ALL.indexOfFirst {
@@ -1119,6 +1208,11 @@ class HalamanRepository(
                             }
                     )
                 val best = uniqueBySource.first()
+                val coverCandidate = uniqueBySource.firstOrNull { it.coverUrl.isNotBlank() }
+                val bestCover = coverCandidate?.coverUrl.orEmpty()
+                val bestCoverReferer = coverCandidate?.coverRefererUrl.orEmpty()
+                    .ifBlank { best.coverRefererUrl }
+                val genres = uniqueBySource.flatMap { it.rawTags }.distinct().take(4)
                 val mergedAlts = TitleMatchHelper.mergeAltTitles(
                     best.title,
                     uniqueBySource.flatMap { it.altTitles },
@@ -1127,23 +1221,27 @@ class HalamanRepository(
                 SmartSearchGroup(
                     normalizedKey = key,
                     displayTitle = best.title,
-                    coverUrl = uniqueBySource.firstOrNull { it.coverUrl.isNotBlank() }?.coverUrl.orEmpty(),
-                    genres = uniqueBySource.flatMap { it.rawTags }.distinct().take(4),
+                    coverUrl = bestCover,
+                    genres = genres,
                     candidates = uniqueBySource,
                     altTitles = mergedAlts,
                     matchScore = best.matchScore,
                     matchKind = best.matchKind,
                     matchLabel = best.matchLabel,
                     matchTier = best.matchTier,
-                    relatedThemeLabel = best.relatedThemeLabel
+                    relatedThemeLabel = best.relatedThemeLabel,
+                    coverRefererUrl = bestCoverReferer
                 )
             }
             .sortedWith(
-                compareBy<SmartSearchGroup> { if (it.matchTier == MatchTier.DIRECT) 0 else 1 }
+                compareBy<SmartSearchGroup> { it.matchTier.rankOrder() }
                     .thenByDescending { it.matchScore }
                     .thenByDescending { it.candidates.size }
             )
-            .take(24)
+        val primaryAndRelated = rankedGroups.filter { it.matchTier != MatchTier.OTHER_SOURCE }.take(24)
+        val otherGroups = rankedGroups.filter { it.matchTier == MatchTier.OTHER_SOURCE }
+            .take((DEFAULT_SEARCH_MAX_CANDIDATES - primaryAndRelated.size).coerceIn(0, 12))
+        val groups = primaryAndRelated + otherGroups
 
         val displayVariants = buildList {
             aiExpansion?.coreKeywords?.firstOrNull()?.let(::add)
@@ -1154,7 +1252,7 @@ class HalamanRepository(
             .distinctBy { normalizeTitleKey(it) }
             .take(4)
 
-        return SmartSearchOutcome(
+        return@coroutineScope SmartSearchOutcome(
             groups = groups,
             statuses = statuses,
             expandedVariants = displayVariants
@@ -1176,6 +1274,11 @@ class HalamanRepository(
                 existingItem?.altTitles.orEmpty(),
                 candidate.altTitles
             )
+            val resolvedReferer = candidate.coverRefererUrl.ifBlank {
+                existingItem?.coverRefererUrl.orEmpty().ifBlank {
+                    MangaRouteParser.pickBestCoverReferer(candidate.coverUrl, "", listOf(candidate.sourceUrl))
+                }
+            }
             if (existingItem != null) {
                 ref.update(
                     mapOf(
@@ -1183,6 +1286,7 @@ class HalamanRepository(
                         "normalizedKey" to candidate.normalizedKey.take(200),
                         "synopsis" to cleanSynopsisText(candidate.synopsis).ifBlank { existingItem.synopsis }.take(4000),
                         "coverUrl" to candidate.coverUrl.ifBlank { existingItem.coverUrl }.take(600),
+                        "coverRefererUrl" to resolvedReferer.take(600),
                         "author" to candidate.author.ifBlank { existingItem.author }.take(120),
                         "status" to candidate.status.name,
                         "rating" to maxOf(existingItem.rating, candidate.rating.coerceIn(0.0, 10.0)),
@@ -1201,6 +1305,7 @@ class HalamanRepository(
                     "normalizedKey" to candidate.normalizedKey.take(200),
                     "synopsis" to cleanSynopsisText(candidate.synopsis).take(4000),
                     "coverUrl" to candidate.coverUrl.take(600),
+                    "coverRefererUrl" to resolvedReferer.take(600),
                     "author" to candidate.author.take(120),
                     "status" to candidate.status.name,
                     "rating" to candidate.rating.coerceIn(0.0, 10.0),
@@ -1238,12 +1343,16 @@ class HalamanRepository(
             candidate.existingManhwaId ?: "mh_${candidate.sourceName}_${candidate.externalId.ifBlank { candidate.normalizedKey }}"
         )
         val ref = db.collection("users").document(uid).collection("library").document(docId)
+        val resolvedReferer = candidate.coverRefererUrl.ifBlank {
+            MangaRouteParser.pickBestCoverReferer(candidate.coverUrl, "", listOf(candidate.sourceUrl))
+        }
         return try {
             val payload = mapOf(
                 "title" to candidate.title.take(200),
                 "normalizedKey" to candidate.normalizedKey.take(200),
                 "synopsis" to cleanSynopsisText(candidate.synopsis).take(4000),
                 "coverUrl" to candidate.coverUrl.take(600),
+                "coverRefererUrl" to resolvedReferer.take(600),
                 "author" to candidate.author.take(120),
                 "status" to candidate.status.name,
                 "rating" to candidate.rating.coerceIn(0.0, 10.0),
@@ -1328,13 +1437,19 @@ class HalamanRepository(
             val col = db.collection("users").document(uid).collection("recommendations")
             val oldDocs = col.get().await()
             for (d in oldDocs.documents) d.reference.delete().await()
+            val libById = library.associateBy { it.id }
             drafts.forEachIndexed { idx, draft ->
                 val recId = sanitizeDocId("rec_${idx}_${draft.manhwaId}")
+                val matched = libById[draft.manhwaId]
+                val resolvedReferer = matched?.let {
+                    MangaRouteParser.pickBestCoverReferer(draft.coverUrl, it.coverRefererUrl, it.sourceUrls)
+                }.orEmpty()
                 col.document(recId).set(
                     mapOf(
                         "manhwaId" to draft.manhwaId.take(128),
                         "title" to draft.title.take(200),
                         "coverUrl" to draft.coverUrl.take(600),
+                        "coverRefererUrl" to resolvedReferer.take(600),
                         "matchScore" to draft.matchScore.toLong().coerceIn(0L, 100L),
                         "reason" to draft.reason.take(400),
                         "suggestedGenres" to draft.suggestedGenres.take(10),
@@ -1364,12 +1479,16 @@ class HalamanRepository(
         val uid = try { requireUserId() } catch (e: Exception) { return Result.failure(e) }
         val docId = sanitizeDocId("pg_${manhwa.id}_${chapterId}_$pageNumber")
         val ref = db.collection("users").document(uid).collection("bookmarks").document(docId)
+        val resolvedReferer = MangaRouteParser.pickBestCoverReferer(
+            manhwa.coverUrl, manhwa.coverRefererUrl, manhwa.sourceUrls
+        )
         return try {
             ref.set(
                 mapOf(
                     "manhwaId" to manhwa.id.take(128),
                     "manhwaTitle" to manhwa.title.take(200),
                     "coverUrl" to manhwa.coverUrl.take(600),
+                    "coverRefererUrl" to resolvedReferer.take(600),
                     "bookmarkType" to BookmarkType.PAGE.name,
                     "chapterId" to chapterId.take(200),
                     "chapterNumber" to chapterNumber.coerceAtLeast(0.0),
@@ -1405,35 +1524,158 @@ class HalamanRepository(
 
     // --- Chapters, Offline Caching & Auto-Resume ---
 
+    data class CachedChapterSnapshot(
+        val chapters: List<ChapterSummary>,
+        val cachedAtMillis: Long,
+        val meta: ChapterCacheMetaEntity? = null
+    )
+
+    private fun resolveSourceIdentity(manhwa: ManhwaItem): Pair<String, String> {
+        val primaryUrl = manhwa.sourceUrls.firstOrNull { it.startsWith("http", ignoreCase = true) }.orEmpty()
+        val canonicalSeriesUrl = if (primaryUrl.isNotBlank()) {
+            MangaRouteParser.parse(primaryUrl).canonicalSeriesUrl.ifBlank { primaryUrl.trimEnd('/') }
+        } else ""
+        val sourceId = manhwa.primarySourceId.trim().ifBlank {
+            manhwa.sourceNames.firstOrNull()?.trim().orEmpty()
+        }
+        return sourceId to canonicalSeriesUrl
+    }
+
+    internal fun shouldRefreshCachedChapters(
+        meta: ChapterCacheMetaEntity?,
+        cachedRows: List<CachedChapterEntity>,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (cachedRows.isEmpty()) return true
+        if (meta == null) {
+            val latestCached = cachedRows.maxOfOrNull { it.cachedAtMillis } ?: 0L
+            val looksSinglePartial = cachedRows.size == 1 && cachedRows.first().number > 1.5
+            return looksSinglePartial || (nowMs - latestCached > CHAPTER_CACHE_TTL_MS)
+        }
+        if (meta.lastFetchState == SourceFetchState.PARTIAL.name || meta.lastRefreshFailed || meta.needsWebViewFallback) {
+            val refTs = meta.lastSuccessAtMillis ?: (cachedRows.maxOfOrNull { it.cachedAtMillis } ?: 0L)
+            return (nowMs - refTs) > PARTIAL_CACHE_TTL_MS
+        }
+        val lastOk = meta.lastSuccessAtMillis ?: return true
+        return (nowMs - lastOk) > CHAPTER_CACHE_TTL_MS
+    }
+
+    suspend fun getCachedChaptersSnapshot(manhwa: ManhwaItem): CachedChapterSnapshot {
+        val offlineKeys = runCatching {
+            offlineDao.observeOfflineForManhwa(manhwa.id).first().map { it.chapterId }.toSet()
+        }.getOrDefault(emptySet())
+        val (sourceId, canonicalSeriesUrl) = resolveSourceIdentity(manhwa)
+        val scopedRows = runCatching {
+            offlineDao.getCachedChaptersForSource(manhwa.id, sourceId, canonicalSeriesUrl)
+        }.getOrDefault(emptyList())
+        val cachedRows = scopedRows.ifEmpty {
+            runCatching { offlineDao.getCachedChaptersForManhwa(manhwa.id) }.getOrDefault(emptyList())
+        }
+        val meta = runCatching {
+            offlineDao.getChapterCacheMeta(manhwa.id, sourceId, canonicalSeriesUrl)
+        }.getOrNull()
+        if (cachedRows.isEmpty()) return CachedChapterSnapshot(emptyList(), 0L, meta)
+        val latestCachedAt = meta?.lastSuccessAtMillis
+            ?: cachedRows.maxOfOrNull { it.cachedAtMillis }
+            ?: 0L
+        return CachedChapterSnapshot(
+            chapters = cachedRows.map { it.toDomain(offlineSaved = it.chapterId in offlineKeys) },
+            cachedAtMillis = latestCachedAt,
+            meta = meta
+        )
+    }
+
+    suspend fun isCachedChaptersFresh(manhwa: ManhwaItem): Boolean {
+        val (sourceId, canonicalSeriesUrl) = resolveSourceIdentity(manhwa)
+        val scopedRows = runCatching {
+            offlineDao.getCachedChaptersForSource(manhwa.id, sourceId, canonicalSeriesUrl)
+        }.getOrDefault(emptyList())
+        val cachedRows = scopedRows.ifEmpty {
+            runCatching { offlineDao.getCachedChaptersForManhwa(manhwa.id) }.getOrDefault(emptyList())
+        }
+        val meta = runCatching {
+            offlineDao.getChapterCacheMeta(manhwa.id, sourceId, canonicalSeriesUrl)
+        }.getOrNull()
+        return !shouldRefreshCachedChapters(meta, cachedRows)
+    }
+
+    suspend fun getCachedChaptersForManhwa(manhwaId: String): Pair<List<ChapterSummary>, Long> {
+        val offlineKeys = runCatching {
+            offlineDao.observeOfflineForManhwa(manhwaId).first().map { it.chapterId }.toSet()
+        }.getOrDefault(emptySet())
+        val cachedRows = runCatching {
+            offlineDao.getCachedChaptersForManhwa(manhwaId)
+        }.getOrDefault(emptyList())
+        if (cachedRows.isEmpty()) return emptyList<ChapterSummary>() to 0L
+        val latestCachedAt = cachedRows.maxOfOrNull { it.cachedAtMillis } ?: 0L
+        return cachedRows.map { it.toDomain(offlineSaved = it.chapterId in offlineKeys) } to latestCachedAt
+    }
+
     suspend fun loadChaptersForManhwa(
         manhwa: ManhwaItem,
-        preferredLanguage: String = "id"
-    ): List<ChapterSummary> {
-        val offlineKeys = mutableSetOf<String>()
-        val offlineList = try {
-            val flowSnapshot = mutableListOf<OfflineChapterEntity>()
-            offlineDao.observeOfflineForManhwa(manhwa.id).collect {
-                flowSnapshot.addAll(it)
-                throw StopCollectSentinel()
-            }
-            flowSnapshot
-        } catch (_: StopCollectSentinel) {
-            emptyList()
+        preferredLanguage: String = "id",
+        forceRefresh: Boolean = false
+    ): List<ChapterSummary> =
+        loadChaptersForManhwaDetailed(
+            manhwa = manhwa,
+            preferredLanguage = preferredLanguage,
+            forceRefresh = forceRefresh
+        ).chapters
+
+    suspend fun loadChaptersForManhwaDetailed(
+        manhwa: ManhwaItem,
+        preferredLanguage: String = "id",
+        forceRefresh: Boolean = false
+    ): ChapterFetchOutcome {
+        val nowMs = System.currentTimeMillis()
+        val offlineKeys = runCatching {
+            offlineDao.observeOfflineForManhwa(manhwa.id).first().map { it.chapterId }.toSet()
+        }.getOrDefault(emptySet())
+
+        val (sourceId, canonicalSeriesUrl) = resolveSourceIdentity(manhwa)
+        val scopedCachedRows = runCatching {
+            offlineDao.getCachedChaptersForSource(manhwa.id, sourceId, canonicalSeriesUrl)
+        }.getOrDefault(emptyList())
+        val existingCachedRows = scopedCachedRows.ifEmpty {
+            runCatching { offlineDao.getCachedChaptersForManhwa(manhwa.id) }.getOrDefault(emptyList())
         }
-        offlineList.forEach { offlineKeys.add(it.chapterId) }
+        val existingMeta = runCatching {
+            offlineDao.getChapterCacheMeta(manhwa.id, sourceId, canonicalSeriesUrl)
+        }.getOrNull()
+
+        if (!forceRefresh && existingCachedRows.isNotEmpty() &&
+            !shouldRefreshCachedChapters(existingMeta, existingCachedRows, nowMs)
+        ) {
+            return ChapterFetchOutcome(
+                chapters = existingCachedRows.map { it.toDomain(offlineSaved = it.chapterId in offlineKeys) },
+                fetchState = SourceFetchState.SUCCESS,
+                knownTotalChapters = existingMeta?.knownTotalChapters,
+                isConfirmedComplete = existingMeta?.isConfirmedComplete ?: true,
+                canonicalSeriesUrl = canonicalSeriesUrl
+            )
+        }
 
         val primarySourceUrl = manhwa.sourceUrls.firstOrNull().orEmpty()
-        val liveChapters = when {
-            manhwa.sourceNames.any { it.contains("MangaDex", ignoreCase = true) } && manhwa.externalId.isNotBlank() ->
-                fetcher.fetchMangaDexChapters(
+        val liveOutcome = when {
+            manhwa.sourceNames.any { it.contains("MangaDex", ignoreCase = true) } && manhwa.externalId.isNotBlank() -> {
+                val mdChapters = fetcher.fetchMangaDexChapters(
                     manhwaId = manhwa.id,
                     externalId = manhwa.externalId,
                     sourceName = manhwa.sourceNames.firstOrNull() ?: "MangaDex API",
                     preferredLanguage = preferredLanguage,
                     seriesCoverUrl = manhwa.coverUrl
                 )
+                ChapterFetchOutcome(
+                    chapters = mdChapters,
+                    fetchState = if (mdChapters.isNotEmpty()) SourceFetchState.SUCCESS else SourceFetchState.EMPTY,
+                    knownTotalChapters = mdChapters.size.toLong().takeIf { it > 0 },
+                    isConfirmedComplete = mdChapters.isNotEmpty(),
+                    canonicalSeriesUrl = canonicalSeriesUrl,
+                    errorMessage = if (mdChapters.isEmpty()) "Daftar bab MangaDex tidak ditemukan." else ""
+                )
+            }
             primarySourceUrl.startsWith("http", ignoreCase = true) ->
-                fetcher.fetchGenericWebsiteChapters(
+                fetcher.fetchGenericWebsiteChaptersDetailed(
                     manhwaId = manhwa.id,
                     seriesUrl = primarySourceUrl,
                     sourceName = manhwa.sourceNames.firstOrNull() ?: "LuciHub",
@@ -1442,11 +1684,17 @@ class HalamanRepository(
                     externalId = manhwa.externalId,
                     expectedTotalChapters = manhwa.totalChapters
                 )
-            else -> emptyList()
+            else -> ChapterFetchOutcome(
+                chapters = emptyList(),
+                fetchState = SourceFetchState.EMPTY,
+                canonicalSeriesUrl = canonicalSeriesUrl
+            )
         }
 
+        val resolvedCanonicalUrl = liveOutcome.canonicalSeriesUrl.ifBlank { canonicalSeriesUrl }
+        val liveChapters = liveOutcome.chapters
+
         if (liveChapters.isNotEmpty()) {
-            val nowMs = System.currentTimeMillis()
             val (lockedChapters, freeChapters) = liveChapters.partition { it.isLocked }
             val visibleMap = linkedMapOf<Double, ChapterSummary>()
             freeChapters.forEach { visibleMap[it.number] = it }
@@ -1518,7 +1766,6 @@ class HalamanRepository(
                                 isLocked = false
                             )
                         } else {
-                            // Keep labeled Berbayar and update lastCheckedAtMillis
                             runCatching {
                                 offlineDao.upsertPendingUnlockChapters(
                                     listOf(pending.copy(lastCheckedAtMillis = nowMs))
@@ -1529,47 +1776,161 @@ class HalamanRepository(
                 }
             }
 
-            return visibleMap.values
+            val resolved = visibleMap.values
                 .sortedByDescending { it.number }
                 .map { it.copy(offlineSaved = it.id in offlineKeys) }
+
+            val preserveRicherExisting = liveOutcome.fetchState == SourceFetchState.PARTIAL &&
+                existingCachedRows.size > resolved.size
+
+            runCatching {
+                if (!preserveRicherExisting) {
+                    if (scopedCachedRows.isEmpty()) {
+                        offlineDao.deleteCachedChaptersForSource(manhwa.id, "", "")
+                    }
+                    offlineDao.deleteCachedChaptersForSource(manhwa.id, sourceId, resolvedCanonicalUrl)
+                    offlineDao.upsertCachedChapters(
+                        resolved.map {
+                            CachedChapterEntity.fromDomain(
+                                ch = it,
+                                cachedAtMillis = nowMs,
+                                sourceId = sourceId,
+                                canonicalSeriesUrl = resolvedCanonicalUrl
+                            )
+                        }
+                    )
+                }
+                val isValidatedHealthy = liveOutcome.fetchState == SourceFetchState.SUCCESS
+                offlineDao.upsertChapterCacheMeta(
+                    ChapterCacheMetaEntity(
+                        manhwaId = manhwa.id,
+                        sourceId = sourceId,
+                        canonicalSeriesUrl = resolvedCanonicalUrl,
+                        lastSuccessAtMillis = if (isValidatedHealthy) nowMs else existingMeta?.lastSuccessAtMillis,
+                        knownTotalChapters = liveOutcome.knownTotalChapters ?: existingMeta?.knownTotalChapters,
+                        isConfirmedComplete = if (preserveRicherExisting) {
+                            existingMeta?.isConfirmedComplete ?: false
+                        } else {
+                            liveOutcome.isConfirmedComplete
+                        },
+                        lastFetchState = liveOutcome.fetchState.name,
+                        needsWebViewFallback = liveOutcome.needsWebViewFallback,
+                        lastRefreshFailed = false
+                    )
+                )
+            }
+
+            val displayed = if (preserveRicherExisting) {
+                existingCachedRows.map { it.toDomain(offlineSaved = it.chapterId in offlineKeys) }
+            } else {
+                resolved
+            }
+            return liveOutcome.copy(
+                chapters = displayed,
+                canonicalSeriesUrl = resolvedCanonicalUrl
+            )
         }
 
-        val count = manhwa.totalChapters.toInt().coerceIn(1, 100)
-        val sourceLabel = manhwa.sourceNames.firstOrNull() ?: "LuciHub"
-        val baseTs = manhwa.effectiveUpdatedMillis().takeIf { it > 0L } ?: System.currentTimeMillis()
-        return (1..count).map { num ->
-            val chId = "ch_${manhwa.id}_$num"
-            ChapterSummary(
-                id = chId,
-                manhwaId = manhwa.id,
-                number = num.toDouble(),
-                title = if (preferredLanguage == "en") "Chapter $num" else "Bab $num",
-                sourceName = sourceLabel,
-                externalUrl = primarySourceUrl,
-                pageCount = 0,
-                offlineSaved = chId in offlineKeys,
-                languageCode = preferredLanguage,
-                publishedAtMillis = baseTs - ((count - num) * 86_400_000L * 2L),
-                thumbnailUrl = manhwa.coverUrl
+        // Record failure/empty metadata WITHOUT overwriting healthy cached chapters or bumping lastSuccessAtMillis
+        runCatching {
+            offlineDao.upsertChapterCacheMeta(
+                ChapterCacheMetaEntity(
+                    manhwaId = manhwa.id,
+                    sourceId = sourceId,
+                    canonicalSeriesUrl = resolvedCanonicalUrl,
+                    lastSuccessAtMillis = existingMeta?.lastSuccessAtMillis,
+                    knownTotalChapters = liveOutcome.knownTotalChapters ?: existingMeta?.knownTotalChapters,
+                    isConfirmedComplete = existingMeta?.isConfirmedComplete ?: false,
+                    lastFetchState = liveOutcome.fetchState.name,
+                    needsWebViewFallback = liveOutcome.needsWebViewFallback,
+                    lastRefreshFailed = liveOutcome.fetchState != SourceFetchState.EMPTY
+                )
             )
-        }.reversed()
+        }
+
+        // Preserve previously cached real chapters if a refresh returned empty/failed.
+        if (existingCachedRows.isNotEmpty()) {
+            return liveOutcome.copy(
+                chapters = existingCachedRows.map { it.toDomain(offlineSaved = it.chapterId in offlineKeys) },
+                canonicalSeriesUrl = resolvedCanonicalUrl
+            )
+        }
+
+        // Only synthesize fallback chapter placeholders for manual offline-only entries with no HTTP URL.
+        if (!primarySourceUrl.startsWith("http", ignoreCase = true) && manhwa.manualEntry && manhwa.totalChapters > 0) {
+            val count = manhwa.totalChapters.toInt().coerceIn(1, 100)
+            val sourceLabel = manhwa.sourceNames.firstOrNull() ?: "LuciHub"
+            val baseTs = manhwa.effectiveUpdatedMillis().takeIf { it > 0L } ?: System.currentTimeMillis()
+            val manualChapters = (1..count).map { num ->
+                val chId = "ch_${manhwa.id}_$num"
+                ChapterSummary(
+                    id = chId,
+                    manhwaId = manhwa.id,
+                    number = num.toDouble(),
+                    title = if (preferredLanguage == "en") "Chapter $num" else "Bab $num",
+                    sourceName = sourceLabel,
+                    externalUrl = primarySourceUrl,
+                    pageCount = 0,
+                    offlineSaved = chId in offlineKeys,
+                    languageCode = preferredLanguage,
+                    publishedAtMillis = baseTs - ((count - num) * 86_400_000L * 2L),
+                    thumbnailUrl = manhwa.coverUrl
+                )
+            }.reversed()
+            return liveOutcome.copy(chapters = manualChapters, fetchState = SourceFetchState.SUCCESS)
+        }
+
+        return liveOutcome.copy(chapters = emptyList(), canonicalSeriesUrl = resolvedCanonicalUrl)
     }
 
-    private class StopCollectSentinel : Exception()
+    suspend fun loadChapterPages(
+        manhwa: ManhwaItem,
+        chapter: ChapterSummary,
+        forceRefresh: Boolean = false
+    ): List<ChapterPage> =
+        loadChapterPagesDetailed(manhwa, chapter, forceRefresh = forceRefresh).pages
 
-    suspend fun loadChapterPages(manhwa: ManhwaItem, chapter: ChapterSummary): List<ChapterPage> =
-        loadChapterPagesDetailed(manhwa, chapter).pages
-
-    suspend fun loadChapterPagesDetailed(manhwa: ManhwaItem, chapter: ChapterSummary): ChapterPagesResult {
+    suspend fun loadChapterPagesDetailed(
+        manhwa: ManhwaItem,
+        chapter: ChapterSummary,
+        forceRefresh: Boolean = false
+    ): ChapterPagesResult {
         val key = "${manhwa.id}__${chapter.id}"
-        val cached = offlineDao.getChapterByKey(key)
-        if (cached != null && cached.pagesPayload.isNotBlank()) {
-            val parts = cached.pagesPayload.split(PAGE_DELIMITER).filter { it.isNotBlank() }
+        val offlineSaved = offlineDao.getChapterByKey(key)
+        if (offlineSaved != null && offlineSaved.pagesPayload.isNotBlank()) {
+            val parts = offlineSaved.pagesPayload.split(PAGE_DELIMITER).filter { it.isNotBlank() }
             val pages = parts.mapIndexed { idx, value ->
                 if (value.startsWith("http")) ChapterPage(idx, imageUrl = value)
                 else ChapterPage(idx, textParagraph = value)
             }
             return ChapterPagesResult(pages = pages, status = ChapterAccessStatus.OK)
+        }
+
+        val sourceId = manhwa.primarySourceId.trim().ifBlank {
+            chapter.sourceName.trim().ifBlank { manhwa.sourceNames.firstOrNull()?.trim().orEmpty() }
+        }
+        val canonicalChapterUrl = if (chapter.externalUrl.startsWith("http", ignoreCase = true)) {
+            MangaRouteParser.parse(chapter.externalUrl).canonicalChapterUrl
+                .ifBlank { chapter.externalUrl.trimEnd('/') }
+        } else ""
+
+        if (!forceRefresh) {
+            val manifest = runCatching {
+                offlineDao.getCachedChapterPages(manhwa.id, sourceId, canonicalChapterUrl, chapter.id)
+                    ?: offlineDao.getLegacyCachedChapterPages(manhwa.id, chapter.id)?.takeIf {
+                        it.canonicalChapterUrl.isBlank() || it.canonicalChapterUrl == canonicalChapterUrl
+                    }
+            }.getOrNull()
+            if (manifest != null && manifest.pagesPayload.isNotBlank()) {
+                val parts = manifest.pagesPayload.split(PAGE_DELIMITER).filter { it.isNotBlank() }
+                if (parts.isNotEmpty()) {
+                    val pages = parts.mapIndexed { idx, value ->
+                        if (value.startsWith("http")) ChapterPage(idx, imageUrl = value)
+                        else ChapterPage(idx, textParagraph = value)
+                    }
+                    return ChapterPagesResult(pages = pages, status = ChapterAccessStatus.OK)
+                }
+            }
         }
 
         if (chapter.isLocked) {
@@ -1582,9 +1943,9 @@ class HalamanRepository(
             )
         }
 
-        if (chapter.externalUrl.contains("mangadex.org", ignoreCase = true)) {
+        val liveResult = if (chapter.externalUrl.contains("mangadex.org", ignoreCase = true)) {
             val livePages = fetcher.fetchMangaDexChapterPages(chapter.id)
-            return if (livePages.isNotEmpty()) {
+            if (livePages.isNotEmpty()) {
                 ChapterPagesResult(pages = livePages, status = ChapterAccessStatus.OK)
             } else {
                 ChapterPagesResult(
@@ -1596,25 +1957,49 @@ class HalamanRepository(
         } else if (chapter.sourceName.contains("MangaDex", ignoreCase = true) &&
             chapter.externalUrl.startsWith("http", ignoreCase = true)
         ) {
-            return ChapterPagesResult(
+            ChapterPagesResult(
                 pages = emptyList(),
                 status = ChapterAccessStatus.EMPTY,
                 message = "Bab ini dialihkan ke situs resmi eksternal. Gunakan Mode WebView untuk membaca."
             )
         } else if (chapter.externalUrl.startsWith("http", ignoreCase = true)) {
-            return fetcher.fetchGenericChapterPagesDetailed(
+            fetcher.fetchGenericChapterPagesDetailed(
                 chapterUrl = chapter.externalUrl,
                 seriesCoverUrl = manhwa.coverUrl
             )
+        } else {
+            // Do NOT generate fake novel paragraphs for manhwa titles; return empty so ReaderScreen
+            // displays an honest comic-image unavailable state with a direct "Open in Browser" button.
+            ChapterPagesResult(
+                pages = emptyList(),
+                status = ChapterAccessStatus.EMPTY,
+                message = "Panel gambar bab tidak tersedia."
+            )
         }
 
-        // Do NOT generate fake novel paragraphs for manhwa titles; return empty so ReaderScreen
-        // displays an honest comic-image unavailable state with a direct "Open in Browser" button.
-        return ChapterPagesResult(
-            pages = emptyList(),
-            status = ChapterAccessStatus.EMPTY,
-            message = "Panel gambar bab tidak tersedia."
-        )
+        if (liveResult.status == ChapterAccessStatus.OK && liveResult.pages.isNotEmpty()) {
+            val payload = liveResult.pages
+                .mapNotNull { it.imageUrl ?: it.textParagraph }
+                .filter { it.isNotBlank() }
+                .joinToString(PAGE_DELIMITER)
+            if (payload.isNotBlank()) {
+                runCatching {
+                    offlineDao.upsertCachedChapterPages(
+                        CachedChapterPagesEntity(
+                            manhwaId = manhwa.id,
+                            sourceId = sourceId,
+                            canonicalChapterUrl = canonicalChapterUrl,
+                            chapterId = chapter.id,
+                            pagesPayload = payload,
+                            cachedAtMillis = System.currentTimeMillis()
+                        )
+                    )
+                    offlineDao.pruneOldCachedChapterPages(keepCount = 80)
+                }
+            }
+        }
+
+        return liveResult
     }
 
     /**
@@ -1860,6 +2245,9 @@ class HalamanRepository(
                 return Result.failure(IllegalStateException(result.message.ifBlank { "Tidak ada panel gambar yang dapat diunduh." }))
             }
             val payload = pages.mapNotNull { it.imageUrl ?: it.textParagraph }.joinToString(PAGE_DELIMITER)
+            val resolvedReferer = MangaRouteParser.pickBestCoverReferer(
+                manhwa.coverUrl, manhwa.coverRefererUrl, manhwa.sourceUrls
+            )
             offlineDao.insertChapter(
                 OfflineChapterEntity(
                     chapterKey = "${manhwa.id}__${chapter.id}",
@@ -1870,7 +2258,8 @@ class HalamanRepository(
                     chapterTitle = chapter.title,
                     sourceName = chapter.sourceName,
                     coverUrl = manhwa.coverUrl,
-                    pagesPayload = payload
+                    pagesPayload = payload,
+                    coverRefererUrl = resolvedReferer
                 )
             )
             if (isGuest) {
@@ -1910,6 +2299,9 @@ class HalamanRepository(
         val safeTotal = totalPages.coerceAtLeast(1)
         val clampedPage = pageIndex.coerceIn(0, safeTotal - 1)
         val percent = (((clampedPage + 1).toDouble() / safeTotal.toDouble()) * 100.0).coerceIn(0.0, 100.0)
+        val resolvedReferer = MangaRouteParser.pickBestCoverReferer(
+            manhwa.coverUrl, manhwa.coverRefererUrl, manhwa.sourceUrls
+        )
 
         // 1. Always save instantly to Room for offline auto-resume
         val prevLocal = offlineDao.getResumePosition(manhwa.id)
@@ -1927,7 +2319,8 @@ class HalamanRepository(
                 manhwaTitle = manhwa.title,
                 coverUrl = manhwa.coverUrl,
                 completed = chapterCompleted,
-                genresCsv = manhwa.effectiveGenres().joinToString("|||")
+                genresCsv = manhwa.effectiveGenres().joinToString("|||"),
+                coverRefererUrl = resolvedReferer
             )
         )
 
@@ -1953,6 +2346,7 @@ class HalamanRepository(
                     "manhwaId" to manhwa.id.take(128),
                     "manhwaTitle" to manhwa.title.take(200),
                     "coverUrl" to manhwa.coverUrl.take(600),
+                    "coverRefererUrl" to resolvedReferer.take(600),
                     "chapterId" to chapter.id.take(200),
                     "chapterNumber" to chapter.number.coerceAtLeast(0.0),
                     "chapterTitle" to chapter.title.take(200),
@@ -2158,7 +2552,8 @@ class HalamanRepository(
                         manhwaTitle = prog.manhwaTitle,
                         coverUrl = prog.coverUrl,
                         completed = prog.completed,
-                        genresCsv = prog.genres.joinToString("|||")
+                        genresCsv = prog.genres.joinToString("|||"),
+                        coverRefererUrl = prog.coverRefererUrl
                     )
                 )
                 importedProgress++
@@ -2182,6 +2577,7 @@ class HalamanRepository(
                                 "normalizedKey" to item.normalizedKey.ifBlank { normalizeTitleKey(item.title) }.take(200),
                                 "synopsis" to item.synopsis.take(4000),
                                 "coverUrl" to item.coverUrl.take(600),
+                                "coverRefererUrl" to item.coverRefererUrl.take(600),
                                 "author" to item.author.take(120),
                                 "status" to item.statusEnum().name,
                                 "rating" to item.rating.coerceIn(0.0, 10.0),
@@ -2213,6 +2609,7 @@ class HalamanRepository(
                                 "manhwaId" to prog.manhwaId.take(128),
                                 "manhwaTitle" to prog.manhwaTitle.take(200),
                                 "coverUrl" to prog.coverUrl.take(600),
+                                "coverRefererUrl" to prog.coverRefererUrl.take(600),
                                 "chapterId" to prog.chapterId.take(200),
                                 "chapterNumber" to prog.chapterNumber.coerceAtLeast(0.0),
                                 "chapterTitle" to prog.chapterTitle.take(200),
@@ -2234,6 +2631,7 @@ class HalamanRepository(
                                 "manhwaId" to bm.manhwaId.take(128),
                                 "manhwaTitle" to bm.manhwaTitle.take(200),
                                 "coverUrl" to bm.coverUrl.take(600),
+                                "coverRefererUrl" to bm.coverRefererUrl.take(600),
                                 "bookmarkType" to bm.typeEnum().name,
                                 "chapterId" to bm.chapterId.take(200),
                                 "chapterNumber" to bm.chapterNumber.coerceAtLeast(0.0),
@@ -2270,7 +2668,7 @@ class HalamanRepository(
 
     suspend fun syncLocalProgressToCloud(): Result<Int> {
         if (isGuest) {
-            return Result.failure(IllegalStateException("Mode Tamu aktif. Masuk dengan Google untuk sinkronisasi cloud."))
+            return Result.failure(IllegalStateException("Penyimpanan lokal aktif. Gunakan Ekspor/Impor JSON untuk backup data."))
         }
         val uid = auth.currentUser?.uid
             ?: return Result.failure(IllegalStateException("Belum login ke akun Google."))
@@ -2289,6 +2687,7 @@ class HalamanRepository(
                         "manhwaId" to pos.manhwaId.take(128),
                         "manhwaTitle" to pos.manhwaTitle.ifBlank { pos.chapterTitle }.take(200),
                         "coverUrl" to pos.coverUrl.take(600),
+                        "coverRefererUrl" to pos.coverRefererUrl.take(600),
                         "chapterId" to pos.chapterId.take(200),
                         "chapterNumber" to pos.chapterNumber.coerceAtLeast(0.0),
                         "chapterTitle" to pos.chapterTitle.take(200),

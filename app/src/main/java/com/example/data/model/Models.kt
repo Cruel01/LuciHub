@@ -218,6 +218,7 @@ data class ManhwaItem(
     val normalizedKey: String = "",
     val synopsis: String = "",
     val coverUrl: String = "",
+    val coverRefererUrl: String = "",
     val author: String = "",
     val status: String = ManhwaStatus.ONGOING.name,
     val rating: Double = 0.0,
@@ -267,6 +268,7 @@ data class ReadingProgress(
     val manhwaId: String = "",
     val manhwaTitle: String = "",
     val coverUrl: String = "",
+    val coverRefererUrl: String = "",
     val chapterId: String = "",
     val chapterNumber: Double = 1.0,
     val chapterTitle: String = "",
@@ -287,6 +289,7 @@ data class BookmarkEntry(
     val manhwaId: String = "",
     val manhwaTitle: String = "",
     val coverUrl: String = "",
+    val coverRefererUrl: String = "",
     val bookmarkType: String = BookmarkType.TITLE.name,
     val chapterId: String = "",
     val chapterNumber: Double = 1.0,
@@ -305,6 +308,7 @@ data class AiRecommendation(
     val manhwaId: String = "",
     val title: String = "",
     val coverUrl: String = "",
+    val coverRefererUrl: String = "",
     val matchScore: Long = 80L,
     val reason: String = "",
     val suggestedGenres: List<String> = emptyList(),
@@ -442,8 +446,8 @@ object AchievementCatalog {
 
 fun normalizeTitleKey(title: String): String =
     title.lowercase()
-        .replace(Regex("[^a-z0-9\\s]"), " ")
-        .replace(Regex("\\s+"), " ")
+        .replace(Regex("""[^\p{L}\p{M}\p{N}\s]"""), " ")
+        .replace(Regex("""\s+"""), " ")
         .trim()
 
 fun sourceBadgeCode(sourceName: String): String {
@@ -791,6 +795,31 @@ fun sortSourcesPermanently(sources: List<ManhwaSource>): List<ManhwaSource> =
         )
     )
 
+// --- Centralized Fetch State, Failure Category & Cover Source Models ---
+enum class SourceFetchState {
+    SUCCESS,
+    EMPTY,
+    PARTIAL,
+    FAILED,
+    TIMEOUT
+}
+
+enum class FetchFailureCategory {
+    NONE,
+    NETWORK_ERROR,
+    CLOUDFLARE_CHALLENGE,
+    ACCESS_DENIED_403,
+    ENDPOINT_NOT_FOUND_404,
+    RATE_LIMITED_429,
+    SERVER_ERROR_5XX,
+    PAYWALLED
+}
+
+data class CoverSource(
+    val imageUrl: String = "",
+    val refererUrl: String = ""
+)
+
 // --- Bulk GET Summary & Duplicate Review Models ---
 data class SourceStatusSummary(
     val sourceName: String,
@@ -800,7 +829,16 @@ data class SourceStatusSummary(
     val httpCode: Int = 0,
     val endpointUrl: String = "",
     val errorDetail: String = "",
-    val rejectedJunkCount: Int = 0
+    val rejectedJunkCount: Int = 0,
+    val fetchState: SourceFetchState = if (success) {
+        if (itemCount > 0) SourceFetchState.SUCCESS else SourceFetchState.EMPTY
+    } else {
+        SourceFetchState.FAILED
+    },
+    val failureCategory: FetchFailureCategory = FetchFailureCategory.NONE,
+    val finalUrl: String = endpointUrl,
+    val contentType: String = "",
+    val responseSnippet: String = ""
 )
 
 data class BulkGetSummary(
@@ -835,6 +873,7 @@ data class DuplicateCandidate(
     val synopsis: String,
     val coverUrl: String,
     val author: String,
+    val coverRefererUrl: String = "",
     val status: ManhwaStatus,
     val rating: Double,
     val totalChapters: Long,
@@ -878,7 +917,8 @@ data class SmartSearchCandidate(
     val matchKind: MatchKind = MatchKind.FUZZY,
     val matchLabel: String = "",
     val matchTier: MatchTier = MatchTier.DIRECT,
-    val relatedThemeLabel: String = ""
+    val relatedThemeLabel: String = "",
+    val coverRefererUrl: String = ""
 )
 
 data class SmartSearchGroup(
@@ -892,7 +932,8 @@ data class SmartSearchGroup(
     val matchKind: MatchKind = MatchKind.FUZZY,
     val matchLabel: String = "",
     val matchTier: MatchTier = MatchTier.DIRECT,
-    val relatedThemeLabel: String = ""
+    val relatedThemeLabel: String = "",
+    val coverRefererUrl: String = ""
 )
 
 data class SmartSearchOutcome(
