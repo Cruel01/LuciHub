@@ -562,7 +562,7 @@ class MultiSourceFetcherIntegrationTest {
             imageUrl = "https://media.luacomic.org/uploads/shuelina/01.webp",
             sourceOrChapterUrl = "https://luacomic.org/series/obsessed-with-shuelina/chapter-87"
         )
-        assertEquals("https://luacomic.org/", req.headers["Referer"])
+        assertEquals("https://luacomic.org/series/obsessed-with-shuelina/chapter-87", req.headers["Referer"])
         assertEquals("https://luacomic.org", req.headers["Origin"])
         assertTrue(req.headers["User-Agent"].orEmpty().contains("Chrome/"))
     }

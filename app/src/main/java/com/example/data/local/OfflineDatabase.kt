@@ -390,6 +390,34 @@ interface OfflineDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertResumePosition(pos: LocalResumeEntity)
 
+    @Query(
+        """
+        UPDATE local_resume_positions
+        SET coverUrl = :coverUrl,
+            coverRefererUrl = CASE WHEN TRIM(:coverRefererUrl) != '' THEN :coverRefererUrl ELSE coverRefererUrl END
+        WHERE manhwaId = :manhwaId AND TRIM(coverUrl) = ''
+        """
+    )
+    suspend fun backfillResumeCoverIfEmpty(
+        manhwaId: String,
+        coverUrl: String,
+        coverRefererUrl: String
+    ): Int
+
+    @Query(
+        """
+        UPDATE local_resume_positions
+        SET coverUrl = :coverUrl,
+            coverRefererUrl = CASE WHEN TRIM(:coverRefererUrl) != '' THEN :coverRefererUrl ELSE coverRefererUrl END
+        WHERE manhwaId = :manhwaId
+        """
+    )
+    suspend fun replaceResumeCover(
+        manhwaId: String,
+        coverUrl: String,
+        coverRefererUrl: String
+    ): Int
+
     @Query("DELETE FROM local_resume_positions")
     suspend fun clearAllResumePositions()
 
@@ -600,6 +628,34 @@ interface GuestDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertBookmark(bm: GuestBookmarkEntity)
+
+    @Query(
+        """
+        UPDATE guest_bookmarks
+        SET coverUrl = :coverUrl,
+            coverRefererUrl = CASE WHEN TRIM(:coverRefererUrl) != '' THEN :coverRefererUrl ELSE coverRefererUrl END
+        WHERE manhwaId = :manhwaId AND TRIM(coverUrl) = ''
+        """
+    )
+    suspend fun backfillBookmarksCoverIfEmpty(
+        manhwaId: String,
+        coverUrl: String,
+        coverRefererUrl: String
+    ): Int
+
+    @Query(
+        """
+        UPDATE guest_bookmarks
+        SET coverUrl = :coverUrl,
+            coverRefererUrl = CASE WHEN TRIM(:coverRefererUrl) != '' THEN :coverRefererUrl ELSE coverRefererUrl END
+        WHERE manhwaId = :manhwaId
+        """
+    )
+    suspend fun replaceBookmarksCover(
+        manhwaId: String,
+        coverUrl: String,
+        coverRefererUrl: String
+    ): Int
 
     @Query("DELETE FROM guest_bookmarks WHERE id = :id")
     suspend fun deleteBookmark(id: String)

@@ -53,6 +53,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -122,11 +123,24 @@ fun HomeScreen(
     onQuickThemeTap: () -> Unit,
     onToggleLanguage: () -> Unit,
     onOpenExplorer: () -> Unit,
-    onOpenProfile: () -> Unit = {}
+    onOpenProfile: () -> Unit = {},
+    onCoverLoadFailed: (ManhwaItem, com.example.core.ImageFailureKind) -> Unit = { _, _ -> },
+    onRequestMissingCovers: (List<ManhwaItem>) -> Unit = {}
 ) {
     val strings = LocalAppStrings.current
     val libraryById = remember(state.library) { state.library.associateBy { it.id } }
     val progressByManhwaId = remember(state.progressList) { state.progressList.associateBy { it.manhwaId } }
+    val missingCoverIdsKey = remember(state.library) {
+        state.library.asSequence()
+            .filter { it.coverUrl.isBlank() || com.example.data.network.isValirScanOgCardUrl(it.coverUrl) }
+            .take(6)
+            .joinToString(",") { it.id }
+    }
+    LaunchedEffect(missingCoverIdsKey) {
+        if (missingCoverIdsKey.isNotBlank()) {
+            onRequestMissingCovers(state.library)
+        }
+    }
 
     // Storefront curation lists
     val trendingList = remember(state.library) {
@@ -265,7 +279,10 @@ fun HomeScreen(
                                 reason = rec.reason,
                                 isFavorite = item?.favorite ?: false,
                                 onOpen = { onOpenDetail(rec.manhwaId) },
-                                onQuickBookmark = { if (item != null) onToggleFavorite(item) }
+                                onQuickBookmark = { if (item != null) onToggleFavorite(item) },
+                                onCoverLoadFailed = { kind ->
+                                    if (item != null) onCoverLoadFailed(item, kind)
+                                }
                             )
                         }
                     }
@@ -283,7 +300,8 @@ fun HomeScreen(
                                 unreadCount = com.example.data.model.computeUnreadChaptersCount(item, progressByManhwaId[item.id]),
                                 isEn = strings.langCode == "en",
                                 onOpen = { onOpenDetail(item.id) },
-                                onQuickBookmark = { onToggleFavorite(item) }
+                                onQuickBookmark = { onToggleFavorite(item) },
+                                onCoverLoadFailed = { kind -> onCoverLoadFailed(item, kind) }
                             )
                         }
                     }
@@ -312,6 +330,7 @@ fun HomeScreen(
                                 isEn = strings.langCode == "en",
                                 onOpen = { onOpenDetail(item.id) },
                                 onQuickBookmark = { onToggleFavorite(item) },
+                                onCoverLoadFailed = { kind -> onCoverLoadFailed(item, kind) },
                                 modifier = Modifier.staggeredEntrance(index = idx, key = "trend_${item.id}")
                             )
                         }
@@ -402,6 +421,7 @@ fun HomeScreen(
                         langCode = strings.langCode,
                         unreadCount = com.example.data.model.computeUnreadChaptersCount(item, progressByManhwaId[item.id]),
                         onOpen = { onOpenDetail(item.id) },
+                        onCoverLoadFailed = { kind -> onCoverLoadFailed(item, kind) },
                         modifier = Modifier
                             .padding(horizontal = 18.dp)
                             .staggeredEntrance(index = idx, key = "upd_${item.id}")
@@ -584,6 +604,7 @@ private fun LatestUpdateStoreCard(
     langCode: String,
     unreadCount: Int = 0,
     onOpen: () -> Unit,
+    onCoverLoadFailed: (com.example.core.ImageFailureKind) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val sourceName = item.sourceNames.firstOrNull() ?: "LuciHub"
@@ -618,7 +639,8 @@ private fun LatestUpdateStoreCard(
                     contentDescription = item.title,
                     modifier = Modifier.fillMaxSize(),
                     cornerRadius = 16,
-                    refererUrl = item.coverRefererUrl.ifBlank { item.sourceUrls.firstOrNull().orEmpty() }
+                    refererUrl = item.coverRefererUrl.ifBlank { item.sourceUrls.firstOrNull().orEmpty() },
+                    onCoverLoadFailed = { _, kind -> onCoverLoadFailed(kind) }
                 )
                 SourceBadgePill(
                     sourceName = sourceName,
@@ -747,6 +769,7 @@ private fun CompactManhwaCard(
     isEn: Boolean = false,
     onOpen: () -> Unit,
     onQuickBookmark: () -> Unit,
+    onCoverLoadFailed: (com.example.core.ImageFailureKind) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val srcName = item.sourceNames.firstOrNull().orEmpty()
@@ -776,7 +799,8 @@ private fun CompactManhwaCard(
                 contentDescription = item.title,
                 modifier = Modifier.fillMaxSize(),
                 cornerRadius = 18,
-                refererUrl = item.coverRefererUrl.ifBlank { item.sourceUrls.firstOrNull().orEmpty() }
+                refererUrl = item.coverRefererUrl.ifBlank { item.sourceUrls.firstOrNull().orEmpty() },
+                onCoverLoadFailed = { _, kind -> onCoverLoadFailed(kind) }
             )
             if (srcName.isNotBlank()) {
                 SourceBadgePill(
@@ -848,7 +872,8 @@ private fun RecommendationCard(
     reason: String,
     isFavorite: Boolean,
     onOpen: () -> Unit,
-    onQuickBookmark: () -> Unit
+    onQuickBookmark: () -> Unit,
+    onCoverLoadFailed: (com.example.core.ImageFailureKind) -> Unit = {}
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val haptics = rememberIosHaptic()
@@ -878,7 +903,8 @@ private fun RecommendationCard(
                     contentDescription = title,
                     modifier = Modifier.fillMaxSize(),
                     cornerRadius = 14,
-                    refererUrl = coverRefererUrl
+                    refererUrl = coverRefererUrl,
+                    onCoverLoadFailed = { _, kind -> onCoverLoadFailed(kind) }
                 )
                 if (sourceName.isNotBlank()) {
                     SourceBadgePill(

@@ -221,6 +221,8 @@ class HalamanViewModel(
     private var detailCoverJob: Job? = null
     private val detailGenerationId = AtomicLong(0L)
     private val coverBackfillCooldowns = LinkedHashMap<String, Long>()
+    private val coverRecoverySemaphore = Semaphore(2)
+    private val activeCoverRecoveryKeys = java.util.Collections.synchronizedSet(mutableSetOf<String>())
     private var activeDetailManhwaId: String = ""
 
     private val _readerState = MutableStateFlow(ReaderSessionState())
@@ -1354,12 +1356,14 @@ class HalamanViewModel(
         }
 
         // Automatic non-destructive cover/status backfill strictly from the same source + canonical URL
-        if (manhwa.coverUrl.isBlank() || manhwa.statusEnum() == ManhwaStatus.UNKNOWN || forceRefresh) {
+        // Also auto-replaces previously saved ValirScan dynamic OG share-card banners with real portrait covers
+        val hasSavedValirOgCard = com.example.data.network.isValirScanOgCardUrl(manhwa.coverUrl)
+        if (manhwa.coverUrl.isBlank() || hasSavedValirOgCard || manhwa.statusEnum() == ManhwaStatus.UNKNOWN || forceRefresh) {
             triggerDetailCoverBackfill(
                 manhwa = manhwa,
                 generation = gen,
-                allowReplaceCover = false,
-                forceIgnoreCooldown = forceRefresh
+                allowReplaceCover = hasSavedValirOgCard,
+                forceIgnoreCooldown = forceRefresh || hasSavedValirOgCard
             )
         }
     }
@@ -1446,6 +1450,108 @@ class HalamanViewModel(
                 }
             }
         }
+    }
+
+    /**
+     * Bounded, silent cover recovery for saved library items displayed on Home/Explorer/Library
+     * so missing or broken covers recover without forcing the user to open Detail.
+     */
+    fun recoverSavedItemCover(
+        manhwa: ManhwaItem,
+        failureKind: com.example.core.ImageFailureKind? = null,
+        allowReplaceCover: Boolean = failureKind != null
+    ) {
+        if (failureKind == com.example.core.ImageFailureKind.RATE_LIMITED_429 ||
+            failureKind == com.example.core.ImageFailureKind.CHALLENGE_BLOCKED
+        ) {
+            return
+        }
+        val rawUrl = manhwa.sourceUrls.firstOrNull { it.startsWith("http", ignoreCase = true) } ?: return
+        val canonical = MangaRouteParser.parse(rawUrl).canonicalSeriesUrl.ifBlank { rawUrl.trim() }
+        if (manhwa.primarySourceId.equals("src_mangadex", ignoreCase = true) ||
+            canonical.contains("mangadex.org", ignoreCase = true)
+        ) {
+            return
+        }
+        val identityKey = "${manhwa.primarySourceId}|${canonical.lowercase()}"
+        val now = System.currentTimeMillis()
+        val cooldownMs = 15L * 60L * 1000L
+        val allowed = synchronized(coverBackfillCooldowns) {
+            val lastAttempt = coverBackfillCooldowns[identityKey] ?: 0L
+            if (now - lastAttempt < cooldownMs) {
+                false
+            } else {
+                coverBackfillCooldowns[identityKey] = now
+                while (coverBackfillCooldowns.size > 64) {
+                    val oldestKey = coverBackfillCooldowns.keys.firstOrNull() ?: break
+                    coverBackfillCooldowns.remove(oldestKey)
+                }
+                true
+            }
+        }
+        if (!allowed || !activeCoverRecoveryKeys.add(identityKey)) return
+
+        viewModelScope.launch {
+            try {
+                coverRecoverySemaphore.withPermit {
+                    val enriched = repository.backfillManhwaSeriesMetadata(manhwa, uiState.value.sources)
+                        ?: return@withPermit
+                    val candidateCover = enriched.coverUrl?.trim()?.takeIf {
+                        it.startsWith("https://", ignoreCase = true) || it.startsWith("http://", ignoreCase = true)
+                    }
+                    val coverToWrite = if (candidateCover != null &&
+                        (manhwa.coverUrl.isBlank() || (allowReplaceCover && candidateCover != manhwa.coverUrl))
+                    ) {
+                        candidateCover
+                    } else {
+                        null
+                    }
+                    val refToWrite = if (coverToWrite != null) {
+                        enriched.coverRefererUrl?.trim()?.takeIf { it.startsWith("http", ignoreCase = true) }
+                    } else {
+                        null
+                    }
+                    val statusToWrite = enriched.status?.takeIf {
+                        it != ManhwaStatus.UNKNOWN && manhwa.statusEnum() == ManhwaStatus.UNKNOWN
+                    }
+                    val chaptersToWrite = enriched.totalChapters?.takeIf { it > manhwa.totalChapters }
+                    val synToWrite = enriched.synopsis?.trim()?.takeIf {
+                        it.isNotBlank() && cleanSynopsisText(manhwa.synopsis).isBlank()
+                    }
+                    if (coverToWrite != null || statusToWrite != null || chaptersToWrite != null || synToWrite != null) {
+                        repository.updateManhwaDetailMetadata(
+                            manhwaId = manhwa.id,
+                            synopsis = synToWrite,
+                            totalChapters = chaptersToWrite,
+                            coverUrl = coverToWrite,
+                            coverRefererUrl = refToWrite,
+                            status = statusToWrite,
+                            allowReplaceCover = allowReplaceCover && coverToWrite != null
+                        )
+                    }
+                }
+            } finally {
+                activeCoverRecoveryKeys.remove(identityKey)
+            }
+        }
+    }
+
+    fun enqueueMissingCoverRecovery(items: List<ManhwaItem>) {
+        items.asSequence()
+            .filter {
+                (it.coverUrl.isBlank() || com.example.data.network.isValirScanOgCardUrl(it.coverUrl)) &&
+                    it.sourceUrls.any { u -> u.startsWith("http", ignoreCase = true) }
+            }
+            .filterNot { it.primarySourceId.equals("src_mangadex", ignoreCase = true) }
+            .take(6)
+            .forEach { item ->
+                val isValirOg = com.example.data.network.isValirScanOgCardUrl(item.coverUrl)
+                recoverSavedItemCover(
+                    manhwa = item,
+                    failureKind = null,
+                    allowReplaceCover = isValirOg
+                )
+            }
     }
 
     fun downloadChapterOffline(manhwa: ManhwaItem, chapter: ChapterSummary) {

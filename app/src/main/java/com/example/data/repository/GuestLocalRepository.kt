@@ -342,23 +342,24 @@ class GuestLocalRepository(
         status: ManhwaStatus? = null,
         allowReplaceCover: Boolean = false
     ): Result<Unit> = try {
+        val validNewCover = coverUrl?.trim()?.takeIf {
+            it.startsWith("https://", ignoreCase = true) || it.startsWith("http://", ignoreCase = true)
+        }?.take(600)
+        val validNewRef = coverRefererUrl?.trim()?.takeIf {
+            it.startsWith("https://", ignoreCase = true) || it.startsWith("http://", ignoreCase = true)
+        }?.take(600).orEmpty()
+
         val existing = guestDao.getManhwa(manhwaId)
         if (existing != null) {
             val nextSyn = synopsis?.trim().takeIf { !it.isNullOrBlank() } ?: existing.synopsis
             val nextCh = totalChapters?.takeIf { it > 0L && it >= existing.totalChapters } ?: existing.totalChapters
-            val validNewCover = coverUrl?.trim()?.takeIf {
-                it.startsWith("https://", ignoreCase = true) || it.startsWith("http://", ignoreCase = true)
-            }
             val nextCover = if (validNewCover != null && (existing.coverUrl.isBlank() || allowReplaceCover)) {
-                validNewCover.take(600)
+                validNewCover
             } else {
                 existing.coverUrl
             }
-            val validNewRef = coverRefererUrl?.trim()?.takeIf {
-                it.startsWith("https://", ignoreCase = true) || it.startsWith("http://", ignoreCase = true)
-            }
-            val nextRef = if (validNewRef != null && (existing.coverRefererUrl.isBlank() || (allowReplaceCover && nextCover != existing.coverUrl))) {
-                validNewRef.take(600)
+            val nextRef = if (validNewRef.isNotBlank() && (existing.coverRefererUrl.isBlank() || (allowReplaceCover && nextCover != existing.coverUrl))) {
+                validNewRef
             } else {
                 existing.coverRefererUrl
             }
@@ -384,6 +385,15 @@ class GuestLocalRepository(
                         updatedAt = System.currentTimeMillis()
                     )
                 )
+            }
+        }
+        if (validNewCover != null) {
+            if (allowReplaceCover) {
+                offlineDao.replaceResumeCover(manhwaId, validNewCover, validNewRef)
+                guestDao.replaceBookmarksCover(manhwaId, validNewCover, validNewRef)
+            } else {
+                offlineDao.backfillResumeCoverIfEmpty(manhwaId, validNewCover, validNewRef)
+                guestDao.backfillBookmarksCoverIfEmpty(manhwaId, validNewCover, validNewRef)
             }
         }
         Result.success(Unit)

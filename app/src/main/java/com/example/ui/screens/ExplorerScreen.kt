@@ -77,6 +77,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -172,9 +173,22 @@ fun ExplorerScreen(
     onDeleteAllReadings: () -> Unit = {},
     onImportSeriesUrl: (url: String, onComplete: (Result<String>) -> Unit) -> Unit = { _, cb ->
         cb(Result.failure(UnsupportedOperationException("Impor URL belum dihubungkan.")))
-    }
+    },
+    onCoverLoadFailed: (ManhwaItem, com.example.core.ImageFailureKind) -> Unit = { _, _ -> },
+    onRequestMissingCovers: (List<ManhwaItem>) -> Unit = {}
 ) {
     val strings = LocalAppStrings.current
+    val missingCoverIdsKey = remember(state.library) {
+        state.library.asSequence()
+            .filter { it.coverUrl.isBlank() || com.example.data.network.isValirScanOgCardUrl(it.coverUrl) }
+            .take(6)
+            .joinToString(",") { it.id }
+    }
+    LaunchedEffect(missingCoverIdsKey) {
+        if (missingCoverIdsKey.isNotBlank()) {
+            onRequestMissingCovers(state.library)
+        }
+    }
     var editingManhwa by remember { mutableStateOf<ManhwaItem?>(null) }
     var showAddManhwaDialog by remember { mutableStateOf(false) }
     var showFilterSheet by remember { mutableStateOf(false) }
@@ -927,6 +941,7 @@ fun ExplorerScreen(
                         onToggleFavorite = { onToggleFavorite(item) },
                         onEdit = { editingManhwa = item },
                         onDelete = { onDeleteManhwa(item.id) },
+                        onCoverLoadFailed = { kind -> onCoverLoadFailed(item, kind) },
                         modifier = Modifier
                             .padding(horizontal = 18.dp)
                             .staggeredEntrance(index = idx, key = "exp_${item.id}")
@@ -1318,6 +1333,7 @@ private fun ExplorerManhwaRow(
     onToggleFavorite: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
+    onCoverLoadFailed: (com.example.core.ImageFailureKind) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val srcName = item.sourceNames.firstOrNull() ?: "Manual"
@@ -1341,7 +1357,8 @@ private fun ExplorerManhwaRow(
                     contentDescription = item.title,
                     modifier = Modifier.fillMaxSize(),
                     cornerRadius = 14,
-                    refererUrl = item.coverRefererUrl.ifBlank { item.sourceUrls.firstOrNull().orEmpty() }
+                    refererUrl = item.coverRefererUrl.ifBlank { item.sourceUrls.firstOrNull().orEmpty() },
+                    onCoverLoadFailed = { _, kind -> onCoverLoadFailed(kind) }
                 )
                 SourceBadgePill(
                     sourceName = srcName,

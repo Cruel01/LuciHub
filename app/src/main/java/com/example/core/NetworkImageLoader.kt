@@ -127,6 +127,69 @@ object NetworkImageLoader {
         }
     }
 
+    internal fun buildHeaderInterceptor(): okhttp3.Interceptor = okhttp3.Interceptor { chain ->
+        val req = chain.request()
+        val rawMode = req.header(INTERNAL_HEADER_MODE)
+        val tier = rawMode?.let { m ->
+            CoverHeaderTier.entries.firstOrNull { it.name == m }
+        } ?: CoverHeaderTier.SOURCE_REFERER_AND_ORIGIN
+
+        val builder = req.newBuilder()
+            .removeHeader(INTERNAL_HEADER_MODE)
+        if (req.header("User-Agent").isNullOrBlank()) {
+            builder.header("User-Agent", CHROME_MOBILE_UA)
+        }
+        if (req.header("Accept").isNullOrBlank()) {
+            builder.header("Accept", IMAGE_ACCEPT)
+        }
+        if (req.header("Accept-Language").isNullOrBlank()) {
+            builder.header("Accept-Language", "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7")
+        }
+
+        when (tier) {
+            CoverHeaderTier.SOURCE_REFERER_AND_ORIGIN -> {
+                val explicitReferer = req.header("Referer").orEmpty().trim()
+                val effectiveReferer = explicitReferer.ifBlank {
+                    inferRefererFromUrl(req.url.toString())
+                }
+                if (effectiveReferer.isNotBlank()) {
+                    if (explicitReferer.isBlank()) {
+                        builder.header("Referer", effectiveReferer)
+                    }
+                    if (req.header("Origin").isNullOrBlank()) {
+                        extractOrigin(effectiveReferer)?.let { origin ->
+                            builder.header("Origin", origin)
+                        }
+                    }
+                }
+                if (req.header("Cookie").isNullOrBlank()) {
+                    val cookie = WebViewCookieBridge.cookieHeaderForUrl(req.url.toString())
+                    if (cookie.isNotBlank()) {
+                        builder.header("Cookie", cookie)
+                    }
+                }
+            }
+            CoverHeaderTier.CDN_REFERER_NO_ORIGIN -> {
+                // Explicitly drop Origin and cookies; keep only matching CDN/source Referer
+                builder.removeHeader("Origin")
+                builder.removeHeader("Cookie")
+                if (req.header("Referer").isNullOrBlank()) {
+                    val inferred = inferRefererFromUrl(req.url.toString())
+                    if (inferred.isNotBlank()) {
+                        builder.header("Referer", inferred)
+                    }
+                }
+            }
+            CoverHeaderTier.BARE_NO_HEADERS -> {
+                // Explicitly drop Referer, Origin, and cookies
+                builder.removeHeader("Referer")
+                builder.removeHeader("Origin")
+                builder.removeHeader("Cookie")
+            }
+        }
+        chain.proceed(builder.build())
+    }
+
     fun buildImageLoader(context: Context): ImageLoader {
         val okHttpClient = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
@@ -134,68 +197,7 @@ object NetworkImageLoader {
             .callTimeout(45, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
-            .addInterceptor { chain ->
-                val req = chain.request()
-                val rawMode = req.header(INTERNAL_HEADER_MODE)
-                val tier = rawMode?.let { m ->
-                    CoverHeaderTier.entries.firstOrNull { it.name == m }
-                } ?: CoverHeaderTier.SOURCE_REFERER_AND_ORIGIN
-
-                val builder = req.newBuilder()
-                    .removeHeader(INTERNAL_HEADER_MODE)
-                if (req.header("User-Agent").isNullOrBlank()) {
-                    builder.header("User-Agent", CHROME_MOBILE_UA)
-                }
-                if (req.header("Accept").isNullOrBlank()) {
-                    builder.header("Accept", IMAGE_ACCEPT)
-                }
-                if (req.header("Accept-Language").isNullOrBlank()) {
-                    builder.header("Accept-Language", "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7")
-                }
-
-                when (tier) {
-                    CoverHeaderTier.SOURCE_REFERER_AND_ORIGIN -> {
-                        val explicitReferer = req.header("Referer").orEmpty().trim()
-                        val effectiveReferer = explicitReferer.ifBlank {
-                            inferRefererFromUrl(req.url.toString())
-                        }
-                        if (effectiveReferer.isNotBlank()) {
-                            if (explicitReferer.isBlank()) {
-                                builder.header("Referer", effectiveReferer)
-                            }
-                            if (req.header("Origin").isNullOrBlank()) {
-                                extractOrigin(effectiveReferer)?.let { origin ->
-                                    builder.header("Origin", origin)
-                                }
-                            }
-                        }
-                        if (req.header("Cookie").isNullOrBlank()) {
-                            val cookie = WebViewCookieBridge.cookieHeaderForUrl(req.url.toString())
-                            if (cookie.isNotBlank()) {
-                                builder.header("Cookie", cookie)
-                            }
-                        }
-                    }
-                    CoverHeaderTier.CDN_REFERER_NO_ORIGIN -> {
-                        // Explicitly drop Origin and cookies; keep only matching CDN/source Referer
-                        builder.removeHeader("Origin")
-                        builder.removeHeader("Cookie")
-                        if (req.header("Referer").isNullOrBlank()) {
-                            val inferred = inferRefererFromUrl(req.url.toString())
-                            if (inferred.isNotBlank()) {
-                                builder.header("Referer", inferred)
-                            }
-                        }
-                    }
-                    CoverHeaderTier.BARE_NO_HEADERS -> {
-                        // Explicitly drop Referer, Origin, and cookies
-                        builder.removeHeader("Referer")
-                        builder.removeHeader("Origin")
-                        builder.removeHeader("Cookie")
-                    }
-                }
-                chain.proceed(builder.build())
-            }
+            .addInterceptor(buildHeaderInterceptor())
             .build()
 
         return ImageLoader.Builder(context.applicationContext)
@@ -275,8 +277,18 @@ object NetworkImageLoader {
             .allowRgb565(preferCompactRgb565)
         when (headerTier) {
             CoverHeaderTier.SOURCE_REFERER_AND_ORIGIN -> {
-                val referer = normalizeOriginReferer(sourceOrChapterUrl).ifBlank {
-                    inferRefererFromUrl(cacheKey)
+                val trimmedSource = sourceOrChapterUrl.trim()
+                val referer = when {
+                    trimmedSource.startsWith("https://", ignoreCase = true) ||
+                        trimmedSource.startsWith("http://", ignoreCase = true) -> {
+                        val originOnly = extractOrigin(trimmedSource)
+                        if (originOnly != null && trimmedSource.trimEnd('/').equals(originOnly, ignoreCase = true)) {
+                            "$originOnly/"
+                        } else {
+                            trimmedSource
+                        }
+                    }
+                    else -> inferRefererFromUrl(cacheKey)
                 }
                 if (referer.isNotBlank()) {
                     builder.setHeader("Referer", referer)

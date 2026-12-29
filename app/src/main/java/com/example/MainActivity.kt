@@ -332,7 +332,9 @@ private fun HalamanAuthenticatedApp(
                                     },
                                     onToggleLanguage = vm::toggleAppLanguage,
                                     onOpenExplorer = { navigateToTab(ScreenRoute.Explorer) },
-                                    onOpenProfile = { navigateToTab(ScreenRoute.Profile) }
+                                    onOpenProfile = { navigateToTab(ScreenRoute.Profile) },
+                                    onCoverLoadFailed = { item, kind -> vm.recoverSavedItemCover(item, failureKind = kind, allowReplaceCover = true) },
+                                    onRequestMissingCovers = vm::enqueueMissingCoverRecovery
                                 )
 
                                 1 -> ExplorerScreen(
@@ -382,7 +384,9 @@ private fun HalamanAuthenticatedApp(
                                             }
                                             onComplete(res)
                                         }
-                                    }
+                                    },
+                                    onCoverLoadFailed = { item, kind -> vm.recoverSavedItemCover(item, failureKind = kind, allowReplaceCover = true) },
+                                    onRequestMissingCovers = vm::enqueueMissingCoverRecovery
                                 )
 
                                 2 -> LibraryScreen(

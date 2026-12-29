@@ -659,28 +659,78 @@ class HalamanRepository(
             )
         }
         val uid = try { requireUserId() } catch (e: Exception) { return Result.failure(e) }
-        val ref = db.collection("users").document(uid).collection("library").document(manhwaId)
-        val updates = mutableMapOf<String, Any>()
-        val cleanSyn = synopsis?.trim().takeIf { !it.isNullOrBlank() }
-        if (cleanSyn != null) updates["synopsis"] = cleanSyn.take(1600)
-        if (totalChapters != null && totalChapters > 0L) updates["totalChapters"] = totalChapters
+        val userRef = db.collection("users").document(uid)
+        val ref = userRef.collection("library").document(manhwaId)
+        val cleanSyn = synopsis?.trim().takeIf { !it.isNullOrBlank() }?.take(1600)
         val cleanCover = coverUrl?.trim()?.takeIf {
             it.startsWith("https://", ignoreCase = true) || it.startsWith("http://", ignoreCase = true)
-        }
-        if (cleanCover != null) {
-            updates["coverUrl"] = cleanCover.take(600)
-            val cleanRef = coverRefererUrl?.trim()?.takeIf {
-                it.startsWith("https://", ignoreCase = true) || it.startsWith("http://", ignoreCase = true)
-            }
-            if (cleanRef != null) updates["coverRefererUrl"] = cleanRef.take(600)
-        }
-        if (status != null && status != ManhwaStatus.UNKNOWN) {
-            updates["status"] = status.name
-        }
-        if (updates.isEmpty()) return Result.success(Unit)
-        updates["updatedAt"] = FieldValue.serverTimestamp()
+        }?.take(600)
+        val cleanRef = coverRefererUrl?.trim()?.takeIf {
+            it.startsWith("https://", ignoreCase = true) || it.startsWith("http://", ignoreCase = true)
+        }?.take(600).orEmpty()
+
         return try {
-            ref.update(updates).await()
+            db.runTransaction { tx ->
+                val snap = tx.get(ref)
+                if (!snap.exists()) return@runTransaction
+                val updates = mutableMapOf<String, Any>()
+                val serverSyn = snap.getString("synopsis").orEmpty()
+                if (cleanSyn != null && serverSyn.isBlank()) {
+                    updates["synopsis"] = cleanSyn
+                }
+                val serverChapters = snap.getLong("totalChapters") ?: 0L
+                if (totalChapters != null && totalChapters > serverChapters) {
+                    updates["totalChapters"] = totalChapters
+                }
+                val serverCover = snap.getString("coverUrl").orEmpty()
+                val serverRef = snap.getString("coverRefererUrl").orEmpty()
+                if (cleanCover != null && (serverCover.isBlank() || (allowReplaceCover && cleanCover != serverCover))) {
+                    updates["coverUrl"] = cleanCover
+                    if (cleanRef.isNotBlank() && (serverRef.isBlank() || allowReplaceCover)) {
+                        updates["coverRefererUrl"] = cleanRef
+                    }
+                }
+                val serverStatus = ManhwaStatus.fromRaw(snap.getString("status").orEmpty())
+                if (status != null && status != ManhwaStatus.UNKNOWN && serverStatus == ManhwaStatus.UNKNOWN) {
+                    updates["status"] = status.name
+                }
+                if (updates.isNotEmpty()) {
+                    updates["updatedAt"] = FieldValue.serverTimestamp()
+                    tx.update(ref, updates)
+                }
+            }.await()
+
+            if (cleanCover != null) {
+                // Propagate non-destructively to local resume positions
+                runCatching {
+                    if (allowReplaceCover) {
+                        offlineDao.replaceResumeCover(manhwaId, cleanCover, cleanRef)
+                    } else {
+                        offlineDao.backfillResumeCoverIfEmpty(manhwaId, cleanCover, cleanRef)
+                    }
+                }
+                // Propagate non-destructively to Firestore progress & bookmarks
+                val targetCollections = listOf("progress", "bookmarks")
+                for (colName in targetCollections) {
+                    runCatching {
+                        val docs = userRef.collection(colName)
+                            .whereEqualTo("manhwaId", manhwaId)
+                            .get()
+                            .await()
+                        for (doc in docs.documents) {
+                            val curCover = doc.getString("coverUrl").orEmpty()
+                            val curRef = doc.getString("coverRefererUrl").orEmpty()
+                            if (curCover.isBlank() || (allowReplaceCover && cleanCover != curCover)) {
+                                val patch = mutableMapOf<String, Any>("coverUrl" to cleanCover)
+                                if (cleanRef.isNotBlank() && (curRef.isBlank() || allowReplaceCover)) {
+                                    patch["coverRefererUrl"] = cleanRef
+                                }
+                                doc.reference.update(patch).await()
+                            }
+                        }
+                    }
+                }
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e

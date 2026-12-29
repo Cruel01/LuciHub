@@ -463,6 +463,9 @@ class MultiSourceFetcher(
         val trimmed = unwrapped.trim()
         if (trimmed.isBlank() || trimmed.equals("null", ignoreCase = true)) return ""
         if (junkCoverHintRx.containsMatchIn(trimmed)) return ""
+        if (baseUrl.contains("valirscans.org", ignoreCase = true) || trimmed.contains("valirscans.org", ignoreCase = true)) {
+            if (isValirScanOgCardUrl(trimmed)) return ""
+        }
         if (trimmed.startsWith("https://", ignoreCase = true) || trimmed.startsWith("http://", ignoreCase = true)) {
             return trimmed
         }
@@ -2809,8 +2812,8 @@ class MultiSourceFetcher(
                 val canonicalUrl = MangaRouteParser.buildCanonicalSeriesUrl(baseUrl, slug)
                 if (isNovelEntry(title, canonicalUrl, extraContext = chunk)) return@forEach
 
-                val flatCover = Regex(""""(?:thumbnail|featuredImage|featured_image|cover_image|coverImage|cover_url|coverUrl|cover|image|img|poster|thumb)"\s*:\s*"([^"]+)"""", RegexOption.IGNORE_CASE).find(chunk)?.groupValues?.getOrNull(1).orEmpty()
-                val nestedCover = Regex(""""(?:thumbnail|featuredImage|featured_image|cover_image|coverImage|cover_url|coverUrl|cover|image|img|poster|thumb)"\s*:\s*\{[^{}]{0,220}?"(?:url|src|path|image|thumbnail)"\s*:\s*"([^"]+)"""", RegexOption.IGNORE_CASE).find(chunk)?.groupValues?.getOrNull(1).orEmpty()
+                val flatCover = Regex(""""(?:thumbnail|featuredImage|featured_image|cover_image|coverImage|coverImageUrl|cover_url|coverUrl|thumbnailUrl|posterUrl|poster|seriesCover|series_cover|ogImage|cover|imageUrl|image|img|thumb)"\s*:\s*"([^"]+)"""", RegexOption.IGNORE_CASE).find(chunk)?.groupValues?.getOrNull(1).orEmpty()
+                val nestedCover = Regex(""""(?:thumbnail|featuredImage|featured_image|cover_image|coverImage|coverImageUrl|cover_url|coverUrl|thumbnailUrl|posterUrl|poster|seriesCover|series_cover|ogImage|cover|imageUrl|image|img|thumb)"\s*:\s*\{[^{}]{0,260}?"(?:url|src|path|image|thumbnail)"\s*:\s*"([^"]+)"""", RegexOption.IGNORE_CASE).find(chunk)?.groupValues?.getOrNull(1).orEmpty()
                 val coverUrl = resolveMediaCoverUrl(flatCover.ifBlank { nestedCover }, baseUrl)
                 val statusStr = Regex(""""(?:status|seriesStatus|series_status)"\s*:\s*"([^"]{2,24})"""", RegexOption.IGNORE_CASE).find(chunk)?.groupValues?.getOrNull(1).orEmpty()
                 val status = ManhwaStatus.parseFromText(statusStr)
@@ -5232,16 +5235,20 @@ class MultiSourceFetcher(
                             externalId = picked.externalId.ifBlank { seriesSlug },
                             coverRefererUrl = picked.coverRefererUrl.ifBlank { "$origin/" }
                         )
-                        if (cleanSynopsisText(normalizedPicked.synopsis).isNotBlank()) {
+                        if (cleanSynopsisText(normalizedPicked.synopsis).isNotBlank() &&
+                            normalizedPicked.coverUrl.isNotBlank()
+                        ) {
                             return@withContext Result.success(normalizedPicked)
                         }
-                        if (bestApiDraft == null) bestApiDraft = normalizedPicked
+                        if (bestApiDraft == null || (bestApiDraft.coverUrl.isBlank() && normalizedPicked.coverUrl.isNotBlank())) {
+                            bestApiDraft = normalizedPicked
+                        }
                     }
                 }
             }
         }
 
-        // 3. Fallback (or synopsis enrichment): direct series HTML OpenGraph metadata (if not Cloudflare-blocked)
+        // 3. Fallback (or cover/synopsis enrichment): direct series HTML metadata (if not Cloudflare-blocked)
         if (!cfDetected) {
             val htmlResp = runCatching { executeGet(canonicalSeriesUrl, preferJson = false, referer = origin) }.getOrNull()
             if (htmlResp != null) {
@@ -5293,20 +5300,156 @@ class MultiSourceFetcher(
         val origin = if (uri?.scheme != null && uri.host != null) "${uri.scheme}://${uri.host}" else normalizeBaseUrl(source.baseUrl)
         val slug = uri?.path.orEmpty().split('/').lastOrNull { it.isNotBlank() }.orEmpty()
 
-        fun metaContent(nameOrProp: String): String {
+        fun rawMetaValue(nameOrProp: String): String {
             val patterns = listOf(
                 Regex("""<meta[^>]+(?:property|name)=["']${Regex.escape(nameOrProp)}["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE),
                 Regex("""<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["']${Regex.escape(nameOrProp)}["']""", RegexOption.IGNORE_CASE)
             )
             for (rx in patterns) {
                 val match = rx.find(html)?.groupValues?.getOrNull(1)?.trim()
-                if (!match.isNullOrBlank()) return cleanSynopsisText(match)
+                if (!match.isNullOrBlank()) return match
             }
             return ""
         }
 
-        val ogTitle = metaContent("og:title")
-            .ifBlank { metaContent("twitter:title") }
+        fun metaText(nameOrProp: String): String {
+            val raw = rawMetaValue(nameOrProp)
+            if (raw.isBlank()) return ""
+            return decodeHtmlEntities(raw.replace(Regex("<[^>]*>"), " "))
+                .replace(Regex("""\s+"""), " ")
+                .trim()
+        }
+
+        fun metaUrl(nameOrProp: String): String {
+            val raw = rawMetaValue(nameOrProp)
+            if (raw.isBlank()) return ""
+            return decodeHtmlEntities(raw).trim()
+        }
+
+        fun firstSrcFromSrcset(rawSrcset: String): String =
+            rawSrcset.split(',')
+                .map { it.trim().substringBefore(' ').trim() }
+                .firstOrNull { it.isNotBlank() }
+                .orEmpty()
+
+        val isValirScanSource = source.id.equals("src_valirscan", ignoreCase = true) ||
+            origin.contains("valirscans.org", ignoreCase = true) ||
+            seriesUrl.contains("valirscans.org", ignoreCase = true)
+
+        fun acceptCandidate(raw: String): String {
+            val resolved = resolveMediaCoverUrl(raw, origin)
+            if (resolved.isBlank()) return ""
+            if (isValirScanSource && isValirScanOgCardUrl(resolved)) return ""
+            return resolved
+        }
+
+        fun extractValirDirectPortrait(unesc: String): String {
+            val valirCoverRx = Regex(
+                """https?://media\.valirscans\.org/series/[^"'\s<>\\]+\.(?:webp|jpg|jpeg|png|avif)(?:\?[^"'\s<>\\]*)?""",
+                RegexOption.IGNORE_CASE
+            )
+            val allMatches = valirCoverRx.findAll(unesc)
+                .map { acceptCandidate(decodeHtmlEntities(it.value).trim()) }
+                .filter { it.isNotBlank() }
+                .toList()
+            // Prefer files explicitly named with "cover" when multiple series images appear
+            return allMatches.firstOrNull { it.contains("cover", ignoreCase = true) }
+                ?: allMatches.firstOrNull().orEmpty()
+        }
+
+        fun extractFromPreload(): String {
+            val linkTagRx = Regex("""<link\b([^>]+)>""", RegexOption.IGNORE_CASE)
+            val preloadRelRx = Regex("""\brel=["']preload["']""", RegexOption.IGNORE_CASE)
+            val asImageRx = Regex("""\bas=["']image["']""", RegexOption.IGNORE_CASE)
+            val hrefAttrRx = Regex("""\bhref=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+            val imageSrcsetAttrRx = Regex("""\bimagesrcset=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+            for (m in linkTagRx.findAll(html)) {
+                val attrs = m.groupValues[1]
+                if (!preloadRelRx.containsMatchIn(attrs) || !asImageRx.containsMatchIn(attrs)) continue
+                val rawHref = hrefAttrRx.find(attrs)?.groupValues?.getOrNull(1)?.let { decodeHtmlEntities(it).trim() }.orEmpty()
+                val rawSet = imageSrcsetAttrRx.find(attrs)?.groupValues?.getOrNull(1)?.let {
+                    firstSrcFromSrcset(decodeHtmlEntities(it).trim())
+                }.orEmpty()
+                val resolved = acceptCandidate(rawHref.ifBlank { rawSet })
+                if (resolved.isNotBlank()) return resolved
+            }
+            return ""
+        }
+
+        fun extractFromJsonKeys(unesc: String): String {
+            val coverKeyUnion = """thumbnail|featuredImage|featured_image|cover_url|coverUrl|cover_image|coverImage|coverImageUrl|thumbnailUrl|posterUrl|poster|seriesCover|series_cover|ogImage|cover|imageUrl|image"""
+            val flatJsonCoverRx = Regex(""""(?:$coverKeyUnion)"\s*:\s*"([^"]+)"""", RegexOption.IGNORE_CASE)
+            for (m in flatJsonCoverRx.findAll(unesc)) {
+                val resolved = acceptCandidate(decodeHtmlEntities(m.groupValues[1]).trim())
+                if (resolved.isNotBlank()) return resolved
+            }
+            val nestedJsonCoverRx = Regex(
+                """"(?:$coverKeyUnion)"\s*:\s*\{[^{}]{0,260}?"(?:url|src|path|image|thumbnail)"\s*:\s*"([^"]+)"""",
+                RegexOption.IGNORE_CASE
+            )
+            for (m in nestedJsonCoverRx.findAll(unesc)) {
+                val resolved = acceptCandidate(decodeHtmlEntities(m.groupValues[1]).trim())
+                if (resolved.isNotBlank()) return resolved
+            }
+            return ""
+        }
+
+        fun extractFromHeroImg(): String {
+            val cleanedBodyHtml = stripScriptsAndStyles(html)
+                .replace(Regex("""<(?:header|nav|footer)\b[^>]*>[\s\S]*?</(?:header|nav|footer)>""", RegexOption.IGNORE_CASE), " ")
+            val imgTagRx = Regex("""<img\b([^>]+)>""", RegexOption.IGNORE_CASE)
+            val imgSrcAttrRxList = listOf("data-src", "data-lazy-src", "data-original", "srcset", "src").map { attr ->
+                Regex("""\b$attr=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+            }
+            for (m in imgTagRx.findAll(cleanedBodyHtml)) {
+                val attrs = m.groupValues[1]
+                if (Regex("""\balt=["'][^"']*(?:logo|avatar|icon|discord|banner|promo|ad\b)[^"']*["']""", RegexOption.IGNORE_CASE).containsMatchIn(attrs)) {
+                    continue
+                }
+                for (rx in imgSrcAttrRxList) {
+                    val rawAttr = rx.find(attrs)?.groupValues?.getOrNull(1)?.let { decodeHtmlEntities(it).trim() }.orEmpty()
+                    if (rawAttr.isBlank() || rawAttr.startsWith("data:", ignoreCase = true)) continue
+                    val candidate = if (rx.pattern.contains("srcset")) firstSrcFromSrcset(rawAttr) else rawAttr
+                    val resolved = acceptCandidate(candidate)
+                    if (resolved.isNotBlank()) return resolved
+                }
+            }
+            return ""
+        }
+
+        fun extractFromMetaTags(): String {
+            val metaCandidates = listOf("og:image", "og:image:url", "twitter:image", "twitter:image:src")
+            for (key in metaCandidates) {
+                val resolved = acceptCandidate(metaUrl(key))
+                if (resolved.isNotBlank()) {
+                    val isGenuineValirMedia = resolved.contains("media.valirscans.org/series/", ignoreCase = true) ||
+                        resolved.contains("media.valirscans.org/uploads/", ignoreCase = true)
+                    if (!isValirScanSource || isGenuineValirMedia) {
+                        return resolved
+                    }
+                }
+            }
+            return ""
+        }
+
+        fun extractCoverFromSeriesHtml(unesc: String): String {
+            if (isValirScanSource) {
+                // ValirScan-only portrait-first order: strictly avoid dynamic OG share-card banners!
+                return extractValirDirectPortrait(unesc)
+                    .ifBlank { extractFromJsonKeys(unesc) }
+                    .ifBlank { extractFromPreload() }
+                    .ifBlank { extractFromHeroImg() }
+                    .ifBlank { extractFromMetaTags() }
+            }
+            // All other sources keep existing behavior unchanged
+            return extractFromMetaTags()
+                .ifBlank { extractFromPreload() }
+                .ifBlank { extractFromJsonKeys(unesc) }
+                .ifBlank { extractFromHeroImg() }
+        }
+
+        val ogTitle = metaText("og:title")
+            .ifBlank { metaText("twitter:title") }
             .ifBlank {
                 Regex("""<title[^>]*>(.*?)</title>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
                     .find(html)?.groupValues?.getOrNull(1)?.let(::cleanSynopsisText).orEmpty()
@@ -5322,22 +5465,11 @@ class MultiSourceFetcher(
         if (cleanedTitle.length < 2 || cleanedTitle.contains("just a moment", true) || cleanedTitle.contains("attention required", true)) {
             return null
         }
-        val rawCover = metaContent("og:image")
-            .ifBlank { metaContent("twitter:image") }
-            .ifBlank {
-                val unesc = html.replace("\\\"", "\"").replace("\\/", "/")
-                Regex(""""(?:thumbnail|featuredImage|featured_image|cover_url|coverUrl|cover)"\s*:\s*"([^"]+)"""", RegexOption.IGNORE_CASE)
-                    .find(unesc)?.groupValues?.getOrNull(1).orEmpty()
-                    .ifBlank {
-                        Regex(""""(?:thumbnail|featuredImage|featured_image|cover_url|coverUrl|cover)"\s*:\s*\{[^{}]{0,220}?"(?:url|src|path)"\s*:\s*"([^"]+)"""", RegexOption.IGNORE_CASE)
-                            .find(unesc)?.groupValues?.getOrNull(1).orEmpty()
-                    }
-            }
-        val coverUrl = resolveMediaCoverUrl(rawCover, origin)
         val unescapedAll = html.replace("\\\"", "\"").replace("\\/", "/").replace("\\n", "\n")
-        val rawMetaDesc = metaContent("og:description")
-            .ifBlank { metaContent("twitter:description") }
-            .ifBlank { metaContent("description") }
+        val coverUrl = extractCoverFromSeriesHtml(unescapedAll)
+        val rawMetaDesc = cleanSynopsisText(metaText("og:description"))
+            .ifBlank { cleanSynopsisText(metaText("twitter:description")) }
+            .ifBlank { cleanSynopsisText(metaText("description")) }
         val jsonDesc = run {
             val candidates = Regex(""""(?:synopsis|description|summary|postContent)"\s*:\s*"([^"]{35,2500})"""", RegexOption.IGNORE_CASE)
                 .findAll(unescapedAll)
@@ -5446,6 +5578,31 @@ internal data class ChapterLockInfo(
     val reason: String = "",
     val explicitlyUnlocked: Boolean = false
 )
+
+/**
+ * Detects ValirScan's dynamic OpenGraph / social share-card generator URLs
+ * (e.g. /opengraph-image, /twitter-image, /api/og, extensionless root-host image routes)
+ * so they are strictly rejected and replaced with real portrait covers on
+ * media.valirscans.org/series/...
+ * Never matches other scanlation sources or direct image files.
+ */
+internal fun isValirScanOgCardUrl(url: String): Boolean {
+    val clean = url.trim().lowercase()
+    if (clean.isBlank()) return false
+    if (!clean.contains("valirscans.org")) return false
+    if (clean.contains("media.valirscans.org/series/") || clean.contains("media.valirscans.org/uploads/")) return false
+    val ogRouteRx = Regex(
+        """(?:/opengraph-image|/twitter-image|/api/og\b|/og-image|/og(?:\?|/|$)|social[-_]?card|share[-_]?card)""",
+        RegexOption.IGNORE_CASE
+    )
+    if (ogRouteRx.containsMatchIn(clean)) return true
+    val uri = runCatching { URI(clean) }.getOrNull() ?: return false
+    val host = uri.host.orEmpty()
+    val path = uri.path.orEmpty()
+    val isRootValirHost = host == "valirscans.org" || host == "www.valirscans.org"
+    val hasDirectImageExt = Regex("""\.(?:webp|jpe?g|png|avif)$""").containsMatchIn(path)
+    return isRootValirHost && path.isNotBlank() && !hasDirectImageExt
+}
 
 internal fun stripScriptsAndStyles(html: String): String {
     if (html.isBlank()) return ""
