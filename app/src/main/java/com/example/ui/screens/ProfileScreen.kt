@@ -20,7 +20,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -645,74 +644,6 @@ fun ProfileScreen(
                                     }
                                 }
                             }
-                        }
-                    }
-                }
-            }
-
-            // Real-time Leaderboard
-            item {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Icon(Icons.Rounded.EmojiEvents, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                    Text(
-                        text = strings.leaderboardTitle,
-                        style = MaterialTheme.typography.titleLarge
-                    )
-                }
-            }
-
-            if (state.leaderboard.isEmpty()) {
-                item {
-                    Text(
-                        text = if (isEn) {
-                            "Your reading stats, streak, and unlocked achievement badges are recorded locally on this device."
-                        } else {
-                            "Statistik baca, streak harian, dan lencana pencapaianmu tercatat langsung di perangkat ini."
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            } else {
-                itemsIndexed(state.leaderboard, key = { _, e -> e.userId }) { idx, entry ->
-                    val isMe = entry.userId == currentUid
-                    Surface(
-                        shape = RoundedCornerShape(18.dp),
-                        color = if (isMe) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Text(
-                                text = "#${idx + 1}",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = if (idx < 3) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.width(30.dp)
-                            )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = entry.displayName + if (isMe) (if (isEn) " (You)" else " (Kamu)") else "",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = "${entry.chaptersRead} ${if (isEn) "ch" else "bab"} · ${formatDurationIndonesian(entry.totalReadingSeconds)} · ${entry.badgeCount} ${if (isEn) "badges" else "lencana"}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            Text(
-                                text = "${entry.xpPoints} XP",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.primary
-                            )
                         }
                     }
                 }

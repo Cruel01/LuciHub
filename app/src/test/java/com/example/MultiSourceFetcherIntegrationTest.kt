@@ -771,7 +771,7 @@ class MultiSourceFetcherIntegrationTest {
         """.trimIndent()
         val fetcher = buildMockFetcher { url ->
             synchronized(requestedUrls) { requestedUrls.add(url) }
-            if (url.startsWith("https://api.valirscans.org/api/posts")) {
+            if (url.startsWith("https://valirscans.org/api/posts")) {
                 MockHttpReply.Ok(postsPayload)
             } else {
                 MockHttpReply.Ok("404", code = 404, contentType = "text/html")
@@ -790,7 +790,7 @@ class MultiSourceFetcherIntegrationTest {
         assertEquals("https://media.valirscans.org/uploads/series/golden-spoon.webp", res.items.first().coverUrl)
         assertTrue(
             "Expected searchTerm param sent to /api/posts: $requestedUrls",
-            requestedUrls.any { it.startsWith("https://api.valirscans.org/api/posts") && it.contains("searchTerm=") }
+            requestedUrls.any { it.startsWith("https://valirscans.org/api/posts") && it.contains("searchTerm=") }
         )
     }
 

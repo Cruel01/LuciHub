@@ -29,10 +29,56 @@ enum class ManhwaStatus(val label: String) {
     HIATUS("Hiatus"),
     UNKNOWN("Tidak Diketahui");
 
+    fun displayLabel(isEn: Boolean = false): String = when (this) {
+        ONGOING -> if (isEn) "Ongoing" else "Berlanjut"
+        COMPLETED -> if (isEn) "Completed" else "Tamat"
+        HIATUS -> "Hiatus"
+        UNKNOWN -> if (isEn) "Unknown" else "Tidak Diketahui"
+    }
+
     companion object {
         fun fromRaw(raw: String?): ManhwaStatus =
             entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: UNKNOWN
+
+        fun parseFromText(raw: String?): ManhwaStatus {
+            val clean = raw.orEmpty().trim().lowercase()
+                .replace('_', ' ')
+                .replace('-', ' ')
+                .replace(Regex("""\s+"""), " ")
+            if (clean.isBlank()) return UNKNOWN
+            return when {
+                clean in setOf("completed", "complete", "finished", "tamat", "selesai", "end", "ended") ||
+                    Regex("""\b(?:completed|complete|finished|tamat)\b""").containsMatchIn(clean) -> COMPLETED
+                clean in setOf("ongoing", "publishing", "berlanjut", "releasing", "active") ||
+                    Regex("""\b(?:ongoing|publishing|berlanjut)\b""").containsMatchIn(clean) -> ONGOING
+                clean in setOf("hiatus", "on hiatus", "paused") ||
+                    Regex("""\bhiatus\b""").containsMatchIn(clean) -> HIATUS
+                else -> UNKNOWN
+            }
+        }
     }
+}
+
+enum class ChapterCountKind {
+    UNKNOWN,
+    REPORTED,
+    LOADED,
+    PARTIAL_AT_LEAST
+}
+
+fun formatChapterCountLabel(
+    count: Long,
+    kind: ChapterCountKind,
+    isEn: Boolean = false
+): String = when {
+    count <= 0L || kind == ChapterCountKind.UNKNOWN ->
+        if (isEn) "Chapter count unknown" else "Jumlah bab belum diketahui"
+    kind == ChapterCountKind.LOADED ->
+        if (isEn) "$count ch loaded" else "$count bab berhasil dimuat"
+    kind == ChapterCountKind.PARTIAL_AT_LEAST ->
+        if (isEn) "At least $count ch" else "Sedikitnya $count bab"
+    else ->
+        if (isEn) "$count ch reported" else "$count bab dilaporkan situs"
 }
 
 enum class ReadingShelfStatus(val labelId: String, val labelEn: String) {
@@ -918,7 +964,9 @@ data class SmartSearchCandidate(
     val matchLabel: String = "",
     val matchTier: MatchTier = MatchTier.DIRECT,
     val relatedThemeLabel: String = "",
-    val coverRefererUrl: String = ""
+    val coverRefererUrl: String = "",
+    val chapterCountKind: ChapterCountKind = if (totalChapters > 0L) ChapterCountKind.REPORTED else ChapterCountKind.UNKNOWN,
+    val isEnriching: Boolean = false
 )
 
 data class SmartSearchGroup(
@@ -933,7 +981,8 @@ data class SmartSearchGroup(
     val matchLabel: String = "",
     val matchTier: MatchTier = MatchTier.DIRECT,
     val relatedThemeLabel: String = "",
-    val coverRefererUrl: String = ""
+    val coverRefererUrl: String = "",
+    val representativeCandidateId: String = ""
 )
 
 data class SmartSearchOutcome(

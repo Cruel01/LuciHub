@@ -1,5 +1,7 @@
 package com.example
 
+import com.example.core.WebViewPageSnapshot
+import com.example.core.WebViewSnapshotProvider
 import com.example.data.model.FetchFailureCategory
 import com.example.data.model.ManhwaSource
 import com.example.data.model.MatchTier
@@ -25,6 +27,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
@@ -280,7 +283,7 @@ class MangaRouteAndAdapterHardeningTest {
     }
 
     @Test
-    fun `title match helper assigns synopsis-only candidates to OTHER_SOURCE below 0_34`() {
+    fun `title match helper rejects synopsis-only candidates with score 0`() {
         val exact = TitleMatchHelper.scoreCandidate(
             originalQuery = "Solo Leveling",
             expandedVariants = emptyList(),
@@ -304,7 +307,171 @@ class MangaRouteAndAdapterHardeningTest {
             candidateTitle = "Unrelated Academy Chronicles",
             synopsis = "A tale featuring a golden spoon heirloom in the capital."
         )
-        assertEquals(MatchTier.OTHER_SOURCE, synopsisOnly.tier)
-        assertTrue(synopsisOnly.score < 0.34)
+        assertEquals(0.0, synopsisOnly.score, 0.0001)
+    }
+
+    @Test
+    fun `classifyHttpResponse does not false-positive Cloudflare challenge on Asura HTTP 200 or Valir HTTP 404 Next HTML`() {
+        val asuraHtml = """
+            <!DOCTYPE html><html lang="en" class="dark">
+            <head><title>Comics - Asura Scans</title><script src="/_next/static/chunks/cf-chl-noop.js"></script></head>
+            <body><a href="/series/say-ah-the-golden-spoon-is-entering">Say Ah, the Golden Spoon Is Entering</a></body>
+            </html>
+        """.trimIndent()
+        val asuraCls = classifyHttpResponse(
+            code = 200,
+            body = asuraHtml,
+            contentType = "text/html",
+            cfMitigated = "",
+            finalUrl = "https://asurascans.com/comics?page=1&name=spoon"
+        )
+        assertFalse(asuraCls.isCloudflareChallenge)
+        assertEquals(FetchFailureCategory.NONE, asuraCls.failureCategory)
+
+        val valir404Html = """
+            <!DOCTYPE html><html><head><title>ValirScans - 404</title></head>
+            <body><h1>404 Not Found</h1><script src="/assets/challenge-platform-bundle.js"></script></body></html>
+        """.trimIndent()
+        val valirCls = classifyHttpResponse(
+            code = 404,
+            body = valir404Html,
+            contentType = "text/html; charset=utf-8",
+            cfMitigated = "",
+            finalUrl = "https://valirscans.org/api/query?search=spoon"
+        )
+        assertFalse(valirCls.isCloudflareChallenge)
+    }
+
+    @Test
+    fun `valirscan skips dead api subdomain DNS and recovers catalog via HTML or WebView when API returns 404`() = runTest {
+        val requestedUrls = CopyOnWriteArrayList<String>()
+        val webViewCalls = AtomicInteger(0)
+        val interceptor = Interceptor { chain ->
+            val url = chain.request().url.toString()
+            requestedUrls.add(url)
+            Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_1_1)
+                .code(if (url.contains("/api/")) 404 else 200)
+                .message(if (url.contains("/api/")) "Not Found" else "OK")
+                .header("Content-Type", "text/html; charset=utf-8")
+                .body(
+                    if (url.contains("/api/")) {
+                        "<html><title>ValirScans</title><body>Not found</body></html>"
+                    } else {
+                        "<html><body><div id='__next'></div></body></html>"
+                    }.toResponseBody("text/html".toMediaType())
+                )
+                .build()
+        }
+        val webViewProvider = WebViewSnapshotProvider { _, _ ->
+            webViewCalls.incrementAndGet()
+            WebViewPageSnapshot(
+                finalUrl = "https://valirscans.org/comics?search=spoon",
+                renderedHtml = """
+                    <html><body>
+                      <a href="/series/comic/golden-spoon">
+                        <img src="https://media.valirscans.org/uploads/spoon.webp" />
+                        <h3>Say Ah, The Golden Spoon Is Entering</h3>
+                      </a>
+                    </body></html>
+                """.trimIndent(),
+                isCloudflareChallenge = false
+            )
+        }
+        val fetcher = MultiSourceFetcher(
+            client = OkHttpClient.Builder().addInterceptor(interceptor).build(),
+            cookieProvider = { "" },
+            webViewSnapshotProvider = webViewProvider,
+            webViewCooldownMs = 0L
+        )
+        val valir = curatedBuiltInSources(emptyList()).first { it.id == "src_valirscan" }.copy(enabled = true)
+        val res = fetcher.fetchFromSource(valir, query = "spoon", lightweightSearch = true)
+
+        assertFalse(
+            "Valirscan must never probe dead api.valirscans.org host",
+            requestedUrls.any { it.contains("api.valirscans.org") }
+        )
+        assertTrue("Expected Valirscan recovery via WebView JS render, got ${res.statusMessage}", res.success)
+        assertTrue(webViewCalls.get() >= 1)
+        assertEquals("Say Ah, The Golden Spoon Is Entering", res.items.single().title)
+    }
+
+    @Test
+    fun `mangadex stops immediately on edge challenge without WebView or WebView cookies`() = runTest {
+        val webViewCalls = AtomicInteger(0)
+        var sentCookie: String? = null
+        val interceptor = Interceptor { chain ->
+            sentCookie = chain.request().header("Cookie")
+            Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .header("Content-Type", "text/html")
+                .body("<html><title>MangaDex - Browser verification</title><body>Checking your browser...</body></html>".toResponseBody("text/html".toMediaType()))
+                .build()
+        }
+        val fetcher = MultiSourceFetcher(
+            client = OkHttpClient.Builder().addInterceptor(interceptor).build(),
+            cookieProvider = { "cf_clearance=should_not_be_sent" },
+            webViewSnapshotProvider = WebViewSnapshotProvider { _, _ ->
+                webViewCalls.incrementAndGet()
+                WebViewPageSnapshot(finalUrl = "https://mangadex.org/edge/challenge", renderedHtml = "")
+            },
+            webViewCooldownMs = 0L
+        )
+        val md = curatedBuiltInSources(emptyList()).first { it.id == "src_mangadex" }.copy(enabled = true)
+        val res = fetcher.fetchFromSource(md, query = "spoon", lightweightSearch = true)
+
+        assertFalse(res.success)
+        assertEquals(0, webViewCalls.get())
+        assertEquals(null, sentCookie)
+    }
+
+    @Test
+    fun `ikenCms extracts nested cover object and filters server no-cover placeholder`() = runTest {
+        val interceptor = Interceptor { chain ->
+            Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .header("Content-Type", "application/json")
+                .body(
+                    """
+                    {
+                      "posts": [
+                        {
+                          "id": 1,
+                          "postTitle": "Nested Cover Series",
+                          "slug": "nested-cover-series",
+                          "featuredImage": {"url": "https://cdn.vortexscans.org/posters/nested.webp"},
+                          "isNovel": false
+                        },
+                        {
+                          "id": 2,
+                          "postTitle": "No Cover Series",
+                          "slug": "no-cover-series",
+                          "featuredImage": {"url": "https://vortexscans.org/images/no-cover.png"},
+                          "isNovel": false
+                        }
+                      ]
+                    }
+                    """.trimIndent().toResponseBody("application/json".toMediaType())
+                )
+                .build()
+        }
+        val fetcher = MultiSourceFetcher(
+            client = OkHttpClient.Builder().addInterceptor(interceptor).build(),
+            cookieProvider = { "" }
+        )
+        val vortex = curatedBuiltInSources(emptyList()).first { it.id == "src_vortexscan" }.copy(enabled = true)
+        val res = fetcher.fetchFromSource(vortex, query = "cover", lightweightSearch = true)
+
+        assertTrue(res.success)
+        assertEquals(2, res.items.size)
+        assertEquals("https://cdn.vortexscans.org/posters/nested.webp", res.items[0].coverUrl)
+        assertEquals("", res.items[1].coverUrl)
     }
 }

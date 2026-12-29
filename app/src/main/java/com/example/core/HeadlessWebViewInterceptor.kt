@@ -346,14 +346,20 @@ class AndroidHeadlessWebViewProvider(
                                 return@withTimeoutOrNull null
                             }
 
-                            delay(850L)
+                            delay(350L)
                             var snapshot = evalSnapshot(created, handler)
-                            if (snapshot != null && !snapshot.isCloudflareChallenge &&
+                            var pollCount = 0
+                            while (pollCount < 3 &&
+                                snapshot != null &&
+                                !snapshot.isCloudflareChallenge &&
                                 snapshot.interceptedJson.isEmpty() &&
-                                !snapshot.renderedHtml.contains("<a ", ignoreCase = true)
+                                !snapshot.renderedHtml.contains("/series/", ignoreCase = true) &&
+                                !snapshot.renderedHtml.contains("/comics/", ignoreCase = true) &&
+                                !snapshot.renderedHtml.contains("/manga/", ignoreCase = true)
                             ) {
-                                delay(850L)
+                                delay(450L)
                                 snapshot = evalSnapshot(created, handler) ?: snapshot
+                                pollCount++
                             }
                             snapshot
                         }
@@ -372,13 +378,12 @@ class AndroidHeadlessWebViewProvider(
                             onItemCaptured(targetUrl, snap)
                             if (snap.isCloudflareChallenge) {
                                 consecutiveCf++
-                                if (consecutiveCf >= 2) break // Circuit breaker: ask user for 1-time WebView verify
+                                if (consecutiveCf >= 2) break // Circuit breaker
                             } else {
                                 consecutiveCf = 0
                             }
                         }
                     }
-                    WebViewCookieBridge.flushCookies()
                 } catch (_: Throwable) {
                     // Return whatever queued items succeeded so far
                 } finally {
@@ -429,13 +434,18 @@ class AndroidHeadlessWebViewProvider(
             val title = obj.optString("title", "").lowercase()
             val textSample = obj.optString("textSample", "").lowercase()
             val html = obj.optString("html", "")
-            val lowerHtml = html.take(4000).lowercase()
-            val isCf = title.contains("just a moment") ||
+            val lowerFinalUrl = finalUrl.lowercase()
+            val lowerHtmlHead = html.take(4000).lowercase()
+            val isCf = lowerFinalUrl.contains("/edge/challenge") ||
+                lowerFinalUrl.contains("/cdn-cgi/challenge-platform") ||
+                title.contains("just a moment") ||
                 title.contains("attention required") ||
+                title.contains("browser verification") ||
                 textSample.contains("checking your browser") ||
                 textSample.contains("verify you are human") ||
-                lowerHtml.contains("cf-chl") ||
-                lowerHtml.contains("challenge-platform")
+                textSample.contains("enable javascript and cookies") ||
+                lowerHtmlHead.contains("cf-browser-verification") ||
+                lowerHtmlHead.contains("id=\"challenge-form\"")
 
             val intercepted = mutableListOf<InterceptedJsonPayload>()
             val arr = obj.optJSONArray("intercepted")

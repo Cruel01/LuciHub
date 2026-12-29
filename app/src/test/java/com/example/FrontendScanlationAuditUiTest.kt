@@ -185,7 +185,7 @@ class FrontendScanlationAuditUiTest {
                     MockReply("""{"chapter":{"chapter_data":{"images":[{"image_url":"https://media.luacomic.org/uploads/ch10/01.jpg"},{"image_url":"https://media.luacomic.org/uploads/ch10/02.jpg"},{"image_url":"https://media.luacomic.org/uploads/ch10/03.jpg"}]}}}""")
 
                 // 3. Valirscan (HeanCMS + nested data.post + paginated chapter query)
-                url.startsWith("https://api.valirscans.org/query") ->
+                url.startsWith("https://valirscans.org/api/query") || url.startsWith("https://api.valirscans.org/query") ->
                     MockReply("""{"data":[{"id":77,"title":"Valir Knight","series_type":"Manhwa","series_slug":"valir-knight","thumbnail":"uploads/series/valir.jpg","total_chapters":5}]}""")
                 url.startsWith("https://api.valirscans.org/series/valir-knight") ->
                     MockReply("""{"data":{"post":{"id":77,"title":"Valir Knight"}}}""")

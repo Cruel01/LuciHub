@@ -337,7 +337,7 @@ fun ManhwaCoverImage(
     refererUrl: String = ""
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
-    LaunchedEffect(context) {
+    if (!com.example.core.NetworkImageLoader.isInstalled()) {
         com.example.core.NetworkImageLoader.ensureInstalled(context)
     }
     var showFallback by remember(coverUrl, refererUrl) { mutableStateOf(coverUrl.isBlank()) }
@@ -354,7 +354,8 @@ fun ManhwaCoverImage(
                 com.example.core.NetworkImageLoader.buildImageRequest(
                     context = context,
                     imageUrl = coverUrl,
-                    sourceOrChapterUrl = refererUrl
+                    sourceOrChapterUrl = refererUrl,
+                    preferCompactRgb565 = true
                 )
             }
             if (!loadedSuccess) {

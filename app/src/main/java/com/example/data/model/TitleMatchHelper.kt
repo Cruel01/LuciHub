@@ -333,21 +333,13 @@ object TitleMatchHelper {
             )
         }
 
-        // 8. Synopsis is a supporting signal ONLY -> keeps candidate inside OTHER_SOURCE ("Hasil Lainnya")
-        val synopsisBonus = if (origWords.isNotEmpty() && synopsis.isNotBlank() &&
-            (lowerSyn.contains(normOrig) || origWords.all { w -> w.length >= 4 && lowerSyn.contains(w) })
-        ) {
-            0.08
-        } else {
-            0.0
-        }
-        val otherScore = (bestFallback + synopsisBonus).coerceIn(0.05, 0.33)
+        // 8. Do NOT return unrelated/synopsis-only candidates ("Hasil Lainnya" removed)
         return TitleMatchScore(
-            score = otherScore,
+            score = 0.0,
             kind = MatchKind.FUZZY,
-            matchedTerm = if (synopsisBonus > 0.0) origWords.take(2).joinToString(" ") else "",
-            badgeLabel = if (synopsisBonus > 0.0) "Sinopsis Terkait" else "Hasil Sumber",
-            tier = MatchTier.OTHER_SOURCE
+            matchedTerm = "",
+            badgeLabel = "",
+            tier = MatchTier.DIRECT
         )
     }
 

@@ -30,11 +30,12 @@ import com.example.data.model.MatchTier
 import com.example.data.model.SmartSearchCandidate
 import com.example.data.model.SmartSearchGroup
 import com.example.data.model.SourceFetchState
-import com.example.data.model.SourceStatusSummary
+import com.example.data.model.UserProfile
 import com.example.data.network.MultiSourceFetcher
 import com.example.data.repository.HalamanRepository
 import com.example.ui.screens.DetailScreen
 import com.example.ui.screens.ExplorerScreen
+import com.example.ui.screens.ProfileScreen
 import com.example.ui.theme.HalamanTheme
 import com.example.viewmodel.DetailChapterStatusState
 import com.example.viewmodel.HalamanUiState
@@ -361,22 +362,7 @@ class RoomMigrationAndUiHardeningTest {
     }
 
     @Test
-    fun `explorer screen shows expandable source status detail and Hasil Lainnya section`() {
-        val statusList = listOf(
-            SourceStatusSummary(
-                sourceName = "Valirscan",
-                success = false,
-                itemCount = 0,
-                message = "Perlu verifikasi Cloudflare",
-                httpCode = 403,
-                endpointUrl = "https://valirscans.org/api/posts",
-                finalUrl = "https://valirscans.org/series/comic/test",
-                contentType = "text/html",
-                errorDetail = "cf-mitigated: challenge",
-                fetchState = SourceFetchState.FAILED,
-                failureCategory = FetchFailureCategory.CLOUDFLARE_CHALLENGE
-            )
-        )
+    fun `explorer screen hides source status panel and Hasil Lainnya while showing direct matches only`() {
         val directGroup = SmartSearchGroup(
             normalizedKey = "our guilds idol",
             displayTitle = "Our Guild's Idol",
@@ -439,8 +425,7 @@ class RoomMigrationAndUiHardeningTest {
             searchQuery = "Our Guild's Idol",
             smartSearchQuery = "Our Guild's Idol",
             smartSearchHasSearched = true,
-            smartSearchResults = listOf(directGroup, otherGroup),
-            smartSearchStatuses = statusList
+            smartSearchResults = listOf(directGroup, otherGroup)
         )
 
         composeRule.setContent {
@@ -473,18 +458,42 @@ class RoomMigrationAndUiHardeningTest {
         }
         composeRule.waitForIdle()
 
-        composeRule.onNodeWithTag("smart_search_status_bar").performScrollTo().assertIsDisplayed()
-        val chip = composeRule.onNodeWithTag("search_status_chip_valirscan")
-        chip.assertHeightIsAtLeast(48.dp)
-        chip.performClick()
-        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("smart_search_status_bar").assertDoesNotExist()
+        composeRule.onNodeWithTag("smart_section_other").assertDoesNotExist()
+        composeRule.onNodeWithText("Hasil Lainnya (1)").assertDoesNotExist()
+        composeRule.onNodeWithTag("smart_section_direct").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Cocok Persis", useUnmergedTree = true).performScrollTo().assertIsDisplayed()
+    }
 
-        composeRule.onNodeWithTag("search_status_detail_valirscan").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithTag("search_status_webview_valirscan").assertHeightIsAtLeast(48.dp)
-        composeRule.onNodeWithTag("explorer_lazy_list").performScrollToNode(hasTestTag("smart_section_other"))
+    @Test
+    fun `profile screen renders reading stats and badges without leaderboard`() {
+        val uiState = HalamanUiState(
+            profile = UserProfile(
+                userId = "guest",
+                displayName = "Pembaca LuciHub",
+                chaptersRead = 42,
+                totalReadingSeconds = 3600,
+                streakDays = 7,
+                xpPoints = 420,
+                unlockedBadges = listOf("first_read")
+            ),
+            isGuest = true
+        )
+        composeRule.setContent {
+            CompositionLocalProvider(LocalAppStrings provides AppStrings.ID) {
+                HalamanTheme(darkTheme = false) {
+                    ProfileScreen(
+                        state = uiState,
+                        currentUid = "guest",
+                        onOpenSettings = {},
+                        isGuest = true
+                    )
+                }
+            }
+        }
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("smart_section_other").assertIsDisplayed()
-        composeRule.onNodeWithText("Hasil Lainnya (1)").assertIsDisplayed()
+        composeRule.onNodeWithText("Lencana pencapaian").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Papan peringkat").assertDoesNotExist()
     }
 
     @Test

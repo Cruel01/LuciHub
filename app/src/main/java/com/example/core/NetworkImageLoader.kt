@@ -18,6 +18,8 @@ object NetworkImageLoader {
     @Volatile
     private var installed = false
 
+    fun isInstalled(): Boolean = installed
+
     fun ensureInstalled(context: Context) {
         if (installed) return
         synchronized(this) {
@@ -132,12 +134,14 @@ object NetworkImageLoader {
     fun buildImageRequest(
         context: Context,
         imageUrl: String,
-        sourceOrChapterUrl: String = ""
+        sourceOrChapterUrl: String = "",
+        preferCompactRgb565: Boolean = false
     ): ImageRequest {
         val builder = ImageRequest.Builder(context)
             .data(imageUrl)
             .setHeader("User-Agent", CHROME_MOBILE_UA)
             .setHeader("Accept", IMAGE_ACCEPT)
+            .allowRgb565(preferCompactRgb565)
         val referer = normalizeOriginReferer(sourceOrChapterUrl).ifBlank {
             inferRefererFromUrl(imageUrl)
         }

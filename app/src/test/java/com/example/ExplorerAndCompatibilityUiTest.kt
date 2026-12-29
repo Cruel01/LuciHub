@@ -196,7 +196,7 @@ class ExplorerAndCompatibilityUiTest {
     }
 
     @Test
-    fun `smart search displays direct category before related theme category in one list`() {
+    fun `smart search displays direct category only and excludes related theme cards`() {
         val direct = SmartSearchGroup(
             normalizedKey = "reincarnated archmage",
             displayTitle = "Reincarnated Archmage",
@@ -273,8 +273,8 @@ class ExplorerAndCompatibilityUiTest {
             )
         )
         composeTestRule.onNodeWithTag("smart_section_direct").performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithTag("smart_section_related").performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithText("Terkait Tema · Regression", useUnmergedTree = true).performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("smart_section_related").assertDoesNotExist()
+        composeTestRule.onNodeWithText("Terkait Tema · Regression", useUnmergedTree = true).assertDoesNotExist()
     }
 
     @Test

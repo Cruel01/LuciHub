@@ -65,7 +65,23 @@ data class FetchedManhwaDraft(
     val latestChapterLabel: String = "",
     val recentChaptersSummary: String = "",
     val altTitles: List<String> = emptyList(),
-    val coverRefererUrl: String = ""
+    val coverRefererUrl: String = "",
+    val chapterCountKind: com.example.data.model.ChapterCountKind =
+        if (totalChapters > 0L) com.example.data.model.ChapterCountKind.REPORTED else com.example.data.model.ChapterCountKind.UNKNOWN
+)
+
+data class SeriesMetadataEnrichment(
+    val sourceId: String,
+    val canonicalSeriesUrl: String,
+    val coverUrl: String? = null,
+    val coverRefererUrl: String? = null,
+    val synopsis: String? = null,
+    val author: String? = null,
+    val status: ManhwaStatus? = null,
+    val totalChapters: Long? = null,
+    val chapterCountKind: com.example.data.model.ChapterCountKind? = null,
+    val rawTags: List<String>? = null,
+    val altTitles: List<String>? = null
 )
 
 data class SourceFetchResult(
@@ -231,9 +247,11 @@ class MultiSourceFetcher(
             builder.header("Referer", "$cleanRef/")
             builder.header("Origin", cleanRef)
         }
-        val cookieHeader = cookieProvider(url).trim()
-        if (cookieHeader.isNotBlank()) {
-            builder.header("Cookie", cookieHeader)
+        if (!url.contains("mangadex.org", ignoreCase = true)) {
+            val cookieHeader = cookieProvider(url).trim()
+            if (cookieHeader.isNotBlank()) {
+                builder.header("Cookie", cookieHeader)
+            }
         }
         client.newCall(builder.build()).execute().use { response ->
             val contentType = response.header("Content-Type").orEmpty()
@@ -264,9 +282,11 @@ class MultiSourceFetcher(
             builder.header("Referer", "$cleanRef/")
             builder.header("Origin", cleanRef)
         }
-        val cookieHeader = cookieProvider(url).trim()
-        if (cookieHeader.isNotBlank()) {
-            builder.header("Cookie", cookieHeader)
+        if (!url.contains("mangadex.org", ignoreCase = true)) {
+            val cookieHeader = cookieProvider(url).trim()
+            if (cookieHeader.isNotBlank()) {
+                builder.header("Cookie", cookieHeader)
+            }
         }
         client.newCall(builder.build()).execute().use { response ->
             val contentType = response.header("Content-Type").orEmpty()
@@ -362,7 +382,7 @@ class MultiSourceFetcher(
         RegexOption.IGNORE_CASE
     )
     private val junkCoverHintRx = Regex(
-        """(?:logo|favicon|avatar|placeholder|spinner|discord|advert|/ads/|banner|promo|icon[-_]?\d*)""",
+        """(?:logo|favicon|avatar|placeholder|spinner|discord|advert|/ads/|banner|promo|icon[-_]?\d*|no[-_]?cover|default[-_]?cover|missing[-_]?cover|cover[-_]?not[-_]?found|no[-_]?image)""",
         RegexOption.IGNORE_CASE
     )
     private val taxonomyUrlRx = Regex(
@@ -442,6 +462,7 @@ class MultiSourceFetcher(
         val unwrapped = MangaRouteParser.unwrapNextImageProxyUrl(rawThumb, baseUrl)
         val trimmed = unwrapped.trim()
         if (trimmed.isBlank() || trimmed.equals("null", ignoreCase = true)) return ""
+        if (junkCoverHintRx.containsMatchIn(trimmed)) return ""
         if (trimmed.startsWith("https://", ignoreCase = true) || trimmed.startsWith("http://", ignoreCase = true)) {
             return trimmed
         }
@@ -456,6 +477,40 @@ class MultiSourceFetcher(
                 (path.startsWith("uploads/") || path.startsWith("series/")) -> "https://storage.vortexscans.org/$path"
             else -> "${baseUrl.trimEnd('/')}/$path"
         }
+    }
+
+    private fun extractJsonCoverUrl(obj: JSONObject?, baseUrl: String): String {
+        if (obj == null) return ""
+        val coverKeys = listOf(
+            "thumbnail", "featuredImage", "featured_image",
+            "cover", "cover_image", "coverImage", "cover_url", "coverUrl",
+            "poster", "image", "img", "thumb"
+        )
+        for (key in coverKeys) {
+            if (!obj.has(key) || obj.isNull(key)) continue
+            val rawCandidate = when (val v = obj.opt(key)) {
+                is String -> v
+                is JSONObject -> optCleanString(v, "url")
+                    .ifBlank { optCleanString(v, "src") }
+                    .ifBlank { optCleanString(v, "path") }
+                    .ifBlank { optCleanString(v, "image") }
+                    .ifBlank { optCleanString(v, "thumbnail") }
+                    .ifBlank { optCleanString(v, "fileName") }
+                is JSONArray -> (0 until v.length()).asSequence().mapNotNull { idx ->
+                    when (val elem = v.opt(idx)) {
+                        is String -> elem.takeIf { it.isNotBlank() }
+                        is JSONObject -> optCleanString(elem, "url")
+                            .ifBlank { optCleanString(elem, "src") }
+                            .takeIf { it.isNotBlank() }
+                        else -> null
+                    }
+                }.firstOrNull().orEmpty()
+                else -> ""
+            }
+            val resolved = resolveMediaCoverUrl(rawCandidate, baseUrl)
+            if (resolved.isNotBlank()) return resolved
+        }
+        return ""
     }
 
     /**
@@ -825,20 +880,24 @@ class MultiSourceFetcher(
                 lastContentType = resp.contentType
                 val cls = classifyHttpResponse(resp.code, resp.body, resp.contentType, resp.cfMitigated, resp.finalUrl)
                 val trimmed = resp.body.trimStart()
-                if (cls.isCloudflareChallenge) {
+                val isEdgeChallenge = resp.finalUrl.contains("/edge/challenge", ignoreCase = true) ||
+                    cls.isCloudflareChallenge ||
+                    (resp.contentType.contains("text/html", ignoreCase = true) &&
+                        resp.body.contains("Browser verification", ignoreCase = true))
+                if (isEdgeChallenge) {
                     if (drafts.isNotEmpty()) break
                     return SourceFetchResult(
                         sourceId = source.id,
                         sourceName = source.name,
                         items = emptyList(),
-                        statusMessage = "Perlu VPN/WARP (Cloudflare HTTP ${resp.code})",
+                        statusMessage = "MangaDex sementara tidak tersedia.",
                         success = false,
                         httpCode = resp.code,
                         endpointUrl = resp.finalUrl,
                         finalUrl = resp.finalUrl,
                         contentType = resp.contentType,
                         responseSnippet = cls.snippet,
-                        errorDetail = "Content-Type: ${resp.contentType.ifBlank { "-" }}",
+                        errorDetail = "Redirect atau verifikasi browser aktif.",
                         fetchState = SourceFetchState.FAILED,
                         failureCategory = FetchFailureCategory.CLOUDFLARE_CHALLENGE
                     )
@@ -850,7 +909,7 @@ class MultiSourceFetcher(
                         sourceName = source.name,
                         items = emptyList(),
                         statusMessage = when (cls.failureCategory) {
-                            FetchFailureCategory.ACCESS_DENIED_403 -> "Perlu VPN/WARP (HTTP 403)"
+                            FetchFailureCategory.ACCESS_DENIED_403 -> "MangaDex sementara tidak dapat diakses (HTTP 403)"
                             FetchFailureCategory.RATE_LIMITED_429 -> "Rate limit MangaDex (HTTP 429)"
                             else -> "HTTP ${resp.code} dari MangaDex API."
                         },
@@ -871,7 +930,7 @@ class MultiSourceFetcher(
                         sourceId = source.id,
                         sourceName = source.name,
                         items = emptyList(),
-                        statusMessage = "Perlu VPN/WARP (diblokir ISP / bukan JSON)",
+                        statusMessage = "MangaDex sementara tidak tersedia.",
                         success = false,
                         httpCode = resp.code,
                         endpointUrl = resp.finalUrl,
@@ -1435,17 +1494,17 @@ class MultiSourceFetcher(
             }
             val normQuery = normalizeTitleKey(query)
 
-            // Dedicated HeanCMS JSON API endpoints (Luacomic, Valirscan).
-            // Valirscan also tries /api/posts and /api/search if /query fails.
+            // Dedicated HeanCMS JSON API endpoints (Luacomic uses api.*, Valirscan uses same-origin paths only).
             val baseApiCandidates = buildList {
-                add(if (host.startsWith("api.")) "$cleanBase/query" else "https://api.$host/query")
-                add("$cleanBase/api/query")
                 if (isValir) {
-                    if (!host.startsWith("api.")) add("https://api.$host/api/posts")
+                    add("$cleanBase/api/query")
                     add("$cleanBase/api/posts")
                     if (query.isNotBlank()) {
                         add("$cleanBase/api/search")
                     }
+                } else {
+                    add(if (host.startsWith("api.")) "$cleanBase/query" else "https://api.$host/query")
+                    add("$cleanBase/api/query")
                 }
             }.distinct()
 
@@ -1654,8 +1713,14 @@ class MultiSourceFetcher(
                 }
             }
 
-            // Fallback B: On-device Background WebView Interceptor (allowed when WebView provider is configured and not rate-limited)
-            if (collected.isEmpty() && lastCode != 429 &&
+            // Fallback B: On-device Background WebView Interceptor ONLY for normal JS-rendered public catalog pages (never to solve CF/403/429 challenges)
+            if (collected.isEmpty() &&
+                !stopAllEndpoints &&
+                cfCode == 0 &&
+                lastCode != 429 &&
+                lastCode != 403 &&
+                lastFailureCategory != FetchFailureCategory.CLOUDFLARE_CHALLENGE &&
+                lastFailureCategory != FetchFailureCategory.ACCESS_DENIED_403 &&
                 lastFailureCategory != FetchFailureCategory.RATE_LIMITED_429 &&
                 webViewSnapshotProvider != null
             ) {
@@ -2031,8 +2096,14 @@ class MultiSourceFetcher(
                 }
             }
 
-            // Fallback B: Background WebView Interceptor when API & HTML fail or render via client JS
-            if (collected.isEmpty() && lastCode != 429 &&
+            // Fallback B: Background WebView Interceptor ONLY for normal JS-rendered public catalog pages
+            if (collected.isEmpty() &&
+                !stopAllEndpoints &&
+                cfCode == 0 &&
+                lastCode != 429 &&
+                lastCode != 403 &&
+                lastFailureCategory != FetchFailureCategory.CLOUDFLARE_CHALLENGE &&
+                lastFailureCategory != FetchFailureCategory.ACCESS_DENIED_403 &&
                 lastFailureCategory != FetchFailureCategory.RATE_LIMITED_429 &&
                 webViewSnapshotProvider != null
             ) {
@@ -2252,12 +2323,7 @@ class MultiSourceFetcher(
                         val seriesUrl = "$apiBase/comics/$rawSlug"
                         if (isNovelEntry(title, seriesUrl, tags, seriesType, extraContext = desc)) continue
                         val chapCount = obj.optLong("chapter_count", obj.optLong("chapterCount", 0L)).coerceAtLeast(0L)
-                        val status = when (optCleanString(obj, "status").lowercase()) {
-                            "ongoing" -> ManhwaStatus.ONGOING
-                            "completed" -> ManhwaStatus.COMPLETED
-                            "hiatus" -> ManhwaStatus.HIATUS
-                            else -> ManhwaStatus.UNKNOWN
-                        }
+                        val status = ManhwaStatus.parseFromText(optCleanString(obj, "status"))
                         val updatedMs = parseIsoTimestamp(
                             optCleanString(obj, "updated_at").ifBlank { optCleanString(obj, "latest_chapter_at") }
                         ).takeIf { it > 0L } ?: System.currentTimeMillis()
@@ -2417,9 +2483,14 @@ class MultiSourceFetcher(
                 if (collected.isNotEmpty() || baseSucceeded || sawCloudflare || sawRateLimit) break
             }
 
-            // Background WebView Interceptor fallback when HTTP returned JS shell
-            if (collected.isEmpty() && !sawRateLimit && !sawCloudflare && webViewSnapshotProvider != null &&
-                lastFailureCategory != FetchFailureCategory.ACCESS_DENIED_403
+            // Background WebView Interceptor fallback when HTTP returned a JS shell without challenge blocks
+            if (collected.isEmpty() &&
+                !sawRateLimit &&
+                !sawCloudflare &&
+                lastCode != 403 &&
+                lastFailureCategory != FetchFailureCategory.CLOUDFLARE_CHALLENGE &&
+                lastFailureCategory != FetchFailureCategory.ACCESS_DENIED_403 &&
+                webViewSnapshotProvider != null
             ) {
                 val webUrls = baseCandidates.take(2).map { base ->
                     if (query.isNotBlank()) "$base/comics?page=$safeStartPage&name=$enc"
@@ -2664,7 +2735,7 @@ class MultiSourceFetcher(
                                                 coverUrl = if (img.startsWith("http")) img else "",
                                                 coverRefererUrl = "${baseUrl.trimEnd('/')}/",
                                                 author = "",
-                                                status = ManhwaStatus.ONGOING,
+                                                status = ManhwaStatus.UNKNOWN,
                                                 rating = 0.0,
                                                 totalChapters = 0L,
                                                 rawTags = emptyList(),
@@ -2729,8 +2800,8 @@ class MultiSourceFetcher(
                 val beforeCtx = unescaped.substring(beforeStart, match.range.first)
                 if (taxonomyArrayStartRx.containsMatchIn(beforeCtx)) return@forEach
 
-                val windowStart = (match.range.first - 200).coerceAtLeast(0)
-                val windowEnd = (match.range.last + 320).coerceAtMost(unescaped.length)
+                val windowStart = (match.range.first - 520).coerceAtLeast(0)
+                val windowEnd = (match.range.last + 720).coerceAtMost(unescaped.length)
                 val chunk = unescaped.substring(windowStart, windowEnd)
                 // Strictly reject novels inside Next.js __next_f flight chunks & tag arrays
                 if (novelChunkRx.containsMatchIn(chunk)) return@forEach
@@ -2738,8 +2809,12 @@ class MultiSourceFetcher(
                 val canonicalUrl = MangaRouteParser.buildCanonicalSeriesUrl(baseUrl, slug)
                 if (isNovelEntry(title, canonicalUrl, extraContext = chunk)) return@forEach
 
-                val coverMatch = Regex(""""(?:thumbnail|featuredImage|featured_image|cover_image|coverImage|cover_url|coverUrl|cover|image|img|poster|thumb)"\s*:\s*"([^"]+)"""").find(chunk)
-                val coverUrl = resolveMediaCoverUrl(coverMatch?.groupValues?.getOrNull(1).orEmpty(), baseUrl)
+                val flatCover = Regex(""""(?:thumbnail|featuredImage|featured_image|cover_image|coverImage|cover_url|coverUrl|cover|image|img|poster|thumb)"\s*:\s*"([^"]+)"""", RegexOption.IGNORE_CASE).find(chunk)?.groupValues?.getOrNull(1).orEmpty()
+                val nestedCover = Regex(""""(?:thumbnail|featuredImage|featured_image|cover_image|coverImage|cover_url|coverUrl|cover|image|img|poster|thumb)"\s*:\s*\{[^{}]{0,220}?"(?:url|src|path|image|thumbnail)"\s*:\s*"([^"]+)"""", RegexOption.IGNORE_CASE).find(chunk)?.groupValues?.getOrNull(1).orEmpty()
+                val coverUrl = resolveMediaCoverUrl(flatCover.ifBlank { nestedCover }, baseUrl)
+                val statusStr = Regex(""""(?:status|seriesStatus|series_status)"\s*:\s*"([^"]{2,24})"""", RegexOption.IGNORE_CASE).find(chunk)?.groupValues?.getOrNull(1).orEmpty()
+                val status = ManhwaStatus.parseFromText(statusStr)
+                val totalCh = Regex(""""(?:total_chapters|totalChapters|chapter_count|chapterCount|chapters_count)"\s*:\s*(\d{1,5})""", RegexOption.IGNORE_CASE).find(chunk)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
 
                 // If matched only via generic "name"+"slug" (e.g. {"id":1,"name":"Magic","slug":"magic"}),
                 // require at least one real series metadata field in the same object chunk.
@@ -2759,14 +2834,15 @@ class MultiSourceFetcher(
                         coverUrl = coverUrl,
                         coverRefererUrl = "${baseUrl.trimEnd('/')}/",
                         author = "",
-                        status = ManhwaStatus.ONGOING,
+                        status = status,
                         rating = 0.0,
-                        totalChapters = 0L,
+                        totalChapters = totalCh,
                         rawTags = emptyList(),
                         sourceId = source.id,
                         sourceName = source.name,
                         sourceUrl = canonicalUrl,
-                        lastUpdatedMillis = System.currentTimeMillis()
+                        lastUpdatedMillis = System.currentTimeMillis(),
+                        chapterCountKind = if (totalCh > 0L) com.example.data.model.ChapterCountKind.REPORTED else com.example.data.model.ChapterCountKind.UNKNOWN
                     )
                 )
             }
@@ -2916,7 +2992,7 @@ class MultiSourceFetcher(
                 setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
             )
             val dataImgRx = Regex(
-                """<img\b[^>]*?(?:data-src|data-lazy-src)=["']([^"']+)["'][^>]*>""",
+                """<img\b[^>]*?(?:data-src|data-lazy-src|data-original|data-url)=["']([^"']+)["'][^>]*>""",
                 RegexOption.IGNORE_CASE
             )
             val imgRx = Regex(
@@ -2924,8 +3000,32 @@ class MultiSourceFetcher(
                 RegexOption.IGNORE_CASE
             )
             val srcsetRx = Regex("""(?:data-srcset|srcset)=["']([^"'\s,]+)""", RegexOption.IGNORE_CASE)
+            val bgImageRx = Regex("""background-image\s*:\s*url\(\s*['"]?([^'")\s]+)['"]?\s*\)""", RegexOption.IGNORE_CASE)
             val altRx = Regex("""alt=["']([^"']{3,120})["']""", RegexOption.IGNORE_CASE)
             val titleAttrRx = Regex("""title=["']([^"']{3,120})["']""", RegexOption.IGNORE_CASE)
+
+            fun extractCoverCandidate(snippet: String): String {
+                val rawBeforeProxy = dataImgRx.find(snippet)?.groupValues?.getOrNull(1)
+                    ?: srcsetRx.find(snippet)?.groupValues?.getOrNull(1)
+                    ?: imgRx.find(snippet)?.groupValues?.getOrNull(1)
+                    ?: bgImageRx.find(snippet)?.groupValues?.getOrNull(1)
+                    ?: ""
+                val rawCover = if (rawBeforeProxy.contains("/_next/image", ignoreCase = true) && rawBeforeProxy.contains("url=")) {
+                    val encCover = rawBeforeProxy.substringAfter("url=").substringBefore("&")
+                    runCatching { URLDecoder.decode(encCover, "UTF-8") }.getOrNull()?.trim().orEmpty()
+                        .ifBlank { rawBeforeProxy }
+                } else {
+                    rawBeforeProxy
+                }
+                val resolved = when {
+                    rawCover.startsWith("data:", ignoreCase = true) -> ""
+                    rawCover.startsWith("http", ignoreCase = true) -> rawCover
+                    rawCover.startsWith("//") -> "https:$rawCover"
+                    rawCover.startsWith("/") -> "$baseUrl$rawCover"
+                    else -> ""
+                }
+                return if (resolved.isNotBlank() && junkCoverHintRx.containsMatchIn(resolved)) "" else resolved
+            }
 
             val seen = mutableSetOf<String>()
             val out = mutableListOf<FetchedManhwaDraft>()
@@ -2941,33 +3041,35 @@ class MultiSourceFetcher(
                 if (chapterUrlRx.containsMatchIn(fullHref) || taxonomyUrlRx.containsMatchIn(fullHref)) {
                     return@forEach
                 }
-                val rawCoverBeforeProxy = dataImgRx.find(inner)?.groupValues?.getOrNull(1)
-                    ?: srcsetRx.find(inner)?.groupValues?.getOrNull(1)
-                    ?: imgRx.find(inner)?.groupValues?.getOrNull(1)
-                    ?: ""
-                val rawCover = if (rawCoverBeforeProxy.contains("/_next/image", ignoreCase = true) && rawCoverBeforeProxy.contains("url=")) {
-                    val encCover = rawCoverBeforeProxy.substringAfter("url=").substringBefore("&")
-                    runCatching { URLDecoder.decode(encCover, "UTF-8") }.getOrNull()?.trim().orEmpty()
-                        .ifBlank { rawCoverBeforeProxy }
-                } else {
-                    rawCoverBeforeProxy
+                var coverUrl = extractCoverCandidate(inner)
+                if (coverUrl.isBlank()) {
+                    // Check enclosing card container (parent/sibling img next to <a> in Next.js/Tailwind cards)
+                    val beforeStart = (m.range.first - 650).coerceAtLeast(0)
+                    val beforeSlice = html.substring(beforeStart, m.range.first)
+                    val afterEnd = (m.range.last + 260).coerceAtMost(html.length)
+                    val afterSlice = html.substring((m.range.last + 1).coerceAtMost(html.length), afterEnd)
+                    val cardPrefix = beforeSlice.substringAfterLast("<article").let {
+                        if (it.length == beforeSlice.length) beforeSlice.substringAfterLast("<li") else it
+                    }.let {
+                        if (it.length == beforeSlice.length) beforeSlice.substringAfterLast("</a>") else it
+                    }
+                    val cardSuffix = afterSlice.substringBefore("<a ").substringBefore("</article>").substringBefore("</li>")
+                    coverUrl = extractCoverCandidate(cardPrefix).ifBlank { extractCoverCandidate(cardSuffix) }
                 }
-                val resolvedCover = when {
-                    rawCover.startsWith("data:", ignoreCase = true) -> ""
-                    rawCover.startsWith("http") -> rawCover
-                    rawCover.startsWith("//") -> "https:$rawCover"
-                    rawCover.startsWith("/") -> "$baseUrl$rawCover"
-                    else -> ""
-                }
-                val coverUrl = if (resolvedCover.isNotBlank() && junkCoverHintRx.containsMatchIn(resolvedCover)) {
-                    ""
-                } else {
-                    resolvedCover
-                }
+                val headingRx = Regex("""<(?:h[1-6]|span)[^>]*class=["'][^"']*(?:font-bold|font-semibold|text-white|title|series-title)[^"']*["'][^>]*>(.*?)</(?:h[1-6]|span)>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+                val hTagRx = Regex("""<h[1-6][^>]*>(.*?)</h[1-6]>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
                 val rawTitle = altRx.find(inner)?.groupValues?.getOrNull(1)
                     ?: titleAttrRx.find(m.value)?.groupValues?.getOrNull(1)
+                    ?: hTagRx.find(inner)?.groupValues?.getOrNull(1)?.replace(Regex("<[^>]+>"), " ")
+                    ?: headingRx.find(inner)?.groupValues?.getOrNull(1)?.replace(Regex("<[^>]+>"), " ")
                     ?: inner.replace(Regex("<[^>]+>"), " ")
-                val title = cleanSynopsisText(rawTitle).lineSequence().firstOrNull()?.trim().orEmpty()
+                val title = cleanSynopsisText(rawTitle)
+                    .lineSequence()
+                    .firstOrNull()
+                    ?.replace(Regex("""^(?:Manhwa|Manhua|Manga|Ongoing|Completed|Hiatus)\s+""", RegexOption.IGNORE_CASE), "")
+                    ?.replace(Regex("""^\d+(?:\.\d+)?\s+(?=[A-Za-z])"""), "")
+                    ?.trim()
+                    .orEmpty()
                 val normKey = normalizeTitleKey(title)
                 if (title.length < 3 || title.length > 100 || normKey in seen) return@forEach
                 if (title.equals("series", true) || title.equals("comics", true) ||
@@ -2999,14 +3101,15 @@ class MultiSourceFetcher(
                         coverUrl = coverUrl,
                         coverRefererUrl = "${baseUrl.trimEnd('/')}/",
                         author = "",
-                        status = ManhwaStatus.ONGOING,
+                        status = ManhwaStatus.UNKNOWN,
                         rating = 0.0,
                         totalChapters = 0L,
                         rawTags = emptyList(),
                         sourceId = source.id,
                         sourceName = source.name,
                         sourceUrl = fullHref,
-                        lastUpdatedMillis = System.currentTimeMillis()
+                        lastUpdatedMillis = System.currentTimeMillis(),
+                        chapterCountKind = com.example.data.model.ChapterCountKind.UNKNOWN
                     )
                 )
             }
@@ -3052,7 +3155,7 @@ class MultiSourceFetcher(
                         coverUrl = "",
                         coverRefererUrl = "${baseUrl.trimEnd('/')}/",
                         author = "",
-                        status = ManhwaStatus.ONGOING,
+                        status = ManhwaStatus.UNKNOWN,
                         rating = 0.0,
                         totalChapters = 0L,
                         rawTags = emptyList(),
@@ -3124,19 +3227,7 @@ class MultiSourceFetcher(
             val slug = explicitSeriesSlug
                 .ifBlank { optCleanString(obj, "slug") }
                 .ifBlank { optCleanString(obj, "id") }
-            val thumb = optCleanString(obj, "thumbnail")
-                .ifBlank { optCleanString(obj, "featuredImage") }
-                .ifBlank { optCleanString(obj, "featured_image") }
-                .ifBlank { optCleanString(obj, "cover") }
-                .ifBlank { optCleanString(obj, "cover_image") }
-                .ifBlank { optCleanString(obj, "coverImage") }
-                .ifBlank { optCleanString(obj, "cover_url") }
-                .ifBlank { optCleanString(obj, "coverUrl") }
-                .ifBlank { optCleanString(obj, "poster") }
-                .ifBlank { optCleanString(obj, "image") }
-                .ifBlank { optCleanString(obj, "img") }
-                .ifBlank { optCleanString(obj, "thumb") }
-            val coverUrl = resolveMediaCoverUrl(thumb, baseUrl)
+            val coverUrl = extractJsonCoverUrl(obj, baseUrl)
             val desc = cleanSynopsisText(
                 optCleanString(obj, "description")
                     .ifBlank { optCleanString(obj, "postContent") }
@@ -3160,25 +3251,22 @@ class MultiSourceFetcher(
             }
             if (taxonomyUrlRx.containsMatchIn(fullUrl)) continue
             if (isNovelEntry(title, fullUrl, rawTags, seriesType, extraContext = desc)) continue
-            val rawStatusStr = optCleanString(obj, "status").ifBlank { optCleanString(obj, "seriesStatus") }
-            val status = when (rawStatusStr.lowercase()) {
-                "ongoing" -> ManhwaStatus.ONGOING
-                "completed" -> ManhwaStatus.COMPLETED
-                "hiatus" -> ManhwaStatus.HIATUS
-                else -> ManhwaStatus.UNKNOWN
-            }
+            val rawStatusStr = optCleanString(obj, "status")
+                .ifBlank { optCleanString(obj, "seriesStatus") }
+                .ifBlank { optCleanString(obj, "series_status") }
+            val status = ManhwaStatus.parseFromText(rawStatusStr)
             val freeChapters = obj.optJSONArray("free_chapters")
                 ?: obj.optJSONArray("latest_chapters")
                 ?: obj.optJSONArray("chapters")
-            val chapCount = obj.optLong(
-                "total_chapters",
-                obj.optLong(
-                    "totalChapters",
-                    obj.optJSONObject("_count")?.optLong("chapters", 0L)
-                        ?: obj.optJSONObject("meta")?.optLong("chapters_count", 0L)
-                        ?: (freeChapters?.length()?.toLong() ?: 0L)
-                )
-            )
+            // Never treat free_chapters / latest_chapters array length as total chapter count.
+            val chapCount = obj.optLong("total_chapters", -1L).takeIf { it > 0L }
+                ?: obj.optLong("totalChapters", -1L).takeIf { it > 0L }
+                ?: obj.optLong("chapter_count", -1L).takeIf { it > 0L }
+                ?: obj.optLong("chapterCount", -1L).takeIf { it > 0L }
+                ?: obj.optLong("chapters_count", -1L).takeIf { it > 0L }
+                ?: obj.optJSONObject("_count")?.optLong("chapters", -1L)?.takeIf { it > 0L }
+                ?: obj.optJSONObject("meta")?.optLong("chapters_count", -1L)?.takeIf { it > 0L }
+                ?: 0L
             val updatedIso = optCleanString(obj, "updated_at")
                 .ifBlank { optCleanString(obj, "updatedAt") }
                 .ifBlank { optCleanString(obj, "latest_chapter_date") }
@@ -3444,7 +3532,13 @@ class MultiSourceFetcher(
                 val url = "https://api.mangadex.org/manga/$externalId/feed?limit=$pageLimit&offset=$offset&$langQuery&order[chapter]=desc&contentRating[]=safe&contentRating[]=suggestive"
                 val resp = executeGet(url, preferJson = true)
                 val trimmed = resp.body.trimStart()
-                if (resp.code !in 200..299 || !trimmed.startsWith("{")) break
+                if (resp.finalUrl.contains("/edge/challenge", ignoreCase = true) ||
+                    resp.code !in 200..299 ||
+                    !trimmed.startsWith("{") ||
+                    resp.contentType.contains("text/html", ignoreCase = true)
+                ) {
+                    break
+                }
                 val root = JSONObject(trimmed)
                 total = root.optInt("total", 0)
                 val arr = root.optJSONArray("data") ?: JSONArray()
@@ -3518,7 +3612,13 @@ class MultiSourceFetcher(
         try {
             val resp = executeGet("https://api.mangadex.org/at-home/server/$chapterId", preferJson = true)
             val trimmed = resp.body.trimStart()
-            if (resp.code !in 200..299 || !trimmed.startsWith("{")) return@withContext emptyList()
+            if (resp.finalUrl.contains("/edge/challenge", ignoreCase = true) ||
+                resp.code !in 200..299 ||
+                resp.contentType.contains("text/html", ignoreCase = true) ||
+                !trimmed.startsWith("{")
+            ) {
+                return@withContext emptyList()
+            }
             val root = JSONObject(trimmed)
             val baseUrl = optCleanString(root, "baseUrl")
             val chapterObj = root.optJSONObject("chapter") ?: return@withContext emptyList()
@@ -3788,15 +3888,15 @@ class MultiSourceFetcher(
                     .ifBlank { optCleanString(obj, "postId") }
                 if (sid.isNotBlank() && discoveredSeriesId.isBlank()) discoveredSeriesId = sid
 
-                val reportedTotal = obj.optInt(
-                    "total_chapters",
-                    obj.optInt(
-                        "totalChapters",
-                        obj.optJSONObject("_count")?.optInt("chapters", 0)
-                            ?: obj.optJSONObject("meta")?.optInt("chapters_count", 0)
-                            ?: 0
-                    )
-                )
+                val reportedTotal = listOf(
+                    obj.optInt("total_chapters", -1),
+                    obj.optInt("totalChapters", -1),
+                    obj.optInt("chapter_count", -1),
+                    obj.optInt("chapterCount", -1),
+                    obj.optInt("chapters_count", -1),
+                    obj.optJSONObject("_count")?.optInt("chapters", -1) ?: -1,
+                    obj.optJSONObject("meta")?.optInt("chapters_count", -1) ?: -1
+                ).firstOrNull { it > 0 } ?: 0
                 if (reportedTotal > detectedTotal) detectedTotal = reportedTotal
 
                 val seasons = obj.optJSONArray("seasons")
@@ -3815,20 +3915,33 @@ class MultiSourceFetcher(
 
             fun fetchPaginatedChapterApis(seriesId: String) {
                 if (seriesId.isBlank()) return
-                val chapterEndpoints = listOf(
-                    if (!host.startsWith("api.")) "https://api.$host/chapter/query" else "$origin/chapter/query",
-                    "$origin/api/chapter/query",
-                    "$origin/api/chapters",
-                    if (!host.startsWith("api.")) "https://api.$host/api/chapters" else ""
-                ).filter { it.isNotBlank() }
+                val isValirHost = host.contains("valirscans", ignoreCase = true)
+                val chapterEndpoints = buildList {
+                    if (isValirHost) {
+                        add("$origin/api/chapter/query")
+                        add("$origin/api/chapters")
+                        if (!host.startsWith("api.")) {
+                            add("https://api.$host/chapter/query")
+                            add("https://api.$host/api/chapters")
+                        }
+                    } else {
+                        if (!host.startsWith("api.")) add("https://api.$host/chapter/query") else add("$origin/chapter/query")
+                        add("$origin/api/chapter/query")
+                        add("$origin/api/chapters")
+                        if (!host.startsWith("api.")) add("https://api.$host/api/chapters")
+                    }
+                }.filter { it.isNotBlank() }.distinct()
 
+                val maxSafePages = 30
                 for (ep in chapterEndpoints) {
-                    val beforeSize = found.size
                     val isIkenChapters = ep.endsWith("/chapters")
-                    for (page in 1..10) {
-                        val skip = (page - 1) * 200
+                    val seenPageFingerprints = mutableSetOf<String>()
+                    var pageSizeHint = 0
+                    var confirmedEndpointComplete = false
+                    var cursorSkip = 0
+                    for (page in 1..maxSafePages) {
                         val url = if (isIkenChapters) {
-                            "$ep?postId=$seriesId&skip=$skip&take=200&order=desc"
+                            "$ep?postId=$seriesId&skip=$cursorSkip&take=200&order=desc"
                         } else {
                             "$ep?page=$page&perPage=200&series_id=$seriesId&order=desc"
                         }
@@ -3836,31 +3949,85 @@ class MultiSourceFetcher(
                             val resp = executeGet(url, preferJson = true, referer = canonicalSeriesUrl)
                             val trimmed = resp.body.trimStart()
                             if (resp.code !in 200..299 || (!trimmed.startsWith("{") && !trimmed.startsWith("["))) break
+                            val beforePageCount = found.size
+                            val arr: JSONArray?
+                            var lastPage = 0
                             if (trimmed.startsWith("[")) {
-                                val arr = JSONArray(trimmed)
-                                if (arr.length() == 0) break
-                                parseChapterJsonArray(arr)
-                                if (arr.length() < 150) break
+                                arr = JSONArray(trimmed)
                             } else {
                                 val root = JSONObject(trimmed)
-                                val totalMeta = root.optJSONObject("meta")?.optInt("total", 0)
-                                    ?: root.optInt("total", 0)
+                                val metaObj = root.optJSONObject("meta") ?: root.optJSONObject("pagination")
+                                val totalMeta = listOf(
+                                    metaObj?.optInt("total", -1) ?: -1,
+                                    metaObj?.optInt("totalItems", -1) ?: -1,
+                                    root.optInt("total", -1)
+                                ).firstOrNull { it > 0 } ?: 0
                                 if (totalMeta > detectedTotal) detectedTotal = totalMeta
-                                val arr = root.optJSONArray("data")
+                                lastPage = listOf(
+                                    metaObj?.optInt("last_page", -1) ?: -1,
+                                    metaObj?.optInt("lastPage", -1) ?: -1,
+                                    metaObj?.optInt("total_pages", -1) ?: -1,
+                                    metaObj?.optInt("totalPages", -1) ?: -1
+                                ).firstOrNull { it > 0 } ?: 0
+                                arr = root.optJSONArray("data")
                                     ?: root.optJSONArray("chapters")
                                     ?: root.optJSONObject("post")?.optJSONArray("chapters")
                                     ?: root.optJSONObject("data")?.optJSONArray("chapters")
-                                if (arr == null || arr.length() == 0) break
-                                parseChapterJsonArray(arr)
-                                val lastPage = root.optJSONObject("meta")?.optInt("last_page", 0) ?: 0
-                                if (lastPage > 0 && page >= lastPage) break
-                                if (arr.length() < 150 && lastPage == 0) break
+                            }
+                            // Stop rule 1: empty response
+                            if (arr == null || arr.length() == 0) {
+                                confirmedEndpointComplete = beforePageCount > 0 || page > 1
+                                break
+                            }
+                            // Stop rule 3: repeated page fingerprint
+                            val firstItem = arr.optJSONObject(0)
+                            val lastItem = arr.optJSONObject(arr.length() - 1)
+                            val fingerprint = buildString {
+                                append(arr.length()).append('|')
+                                append(optCleanString(firstItem, "id")).append('|')
+                                append(optCleanString(firstItem, "chapter_number").ifBlank { optCleanString(firstItem, "number") }).append('|')
+                                append(optCleanString(lastItem, "id")).append('|')
+                                append(optCleanString(lastItem, "chapter_number").ifBlank { optCleanString(lastItem, "number") })
+                            }
+                            if (!seenPageFingerprints.add(fingerprint)) {
+                                confirmedEndpointComplete = true
+                                break
+                            }
+                            parseChapterJsonArray(arr)
+                            if (page == 1 && pageSizeHint == 0) {
+                                pageSizeHint = arr.length()
+                            }
+                            cursorSkip += arr.length()
+                            val addedUnique = found.size - beforePageCount
+                            // Stop rule 2: zero new unique chapters added
+                            if (addedUnique == 0) {
+                                confirmedEndpointComplete = true
+                                break
+                            }
+                            // Stop rule 4: server reported last page reached
+                            if (lastPage > 0 && page >= lastPage) {
+                                confirmedEndpointComplete = true
+                                break
+                            }
+                            // Stop rule 5: unique chapters reached server-reported total
+                            if (detectedTotal > 0 && found.size >= detectedTotal) {
+                                confirmedEndpointComplete = true
+                                break
+                            }
+                            // Also stop if server returned fewer items than its own page 1 cap when no total is known
+                            if (lastPage == 0 && detectedTotal == 0 && page > 1 && pageSizeHint > 0 && arr.length() < pageSizeHint) {
+                                confirmedEndpointComplete = true
+                                break
                             }
                         } catch (_: Exception) {
                             break
                         }
                     }
-                    if (found.size > beforeSize) break
+                    // Do not abandon alternate endpoints merely because found.size grew;
+                    // stop only once pagination finished cleanly or reached the server-reported total.
+                    if (found.isNotEmpty() && (confirmedEndpointComplete && (detectedTotal == 0 || found.size >= detectedTotal))) {
+                        break
+                    }
                 }
             }
 
@@ -3930,14 +4097,26 @@ class MultiSourceFetcher(
                 }
             }
             if (rawSeriesSlug.isNotBlank() && !host.contains("mangadex.org", true)) {
-                val seriesApiCandidates = listOf(
-                    if (!host.startsWith("api.")) "https://api.$host/series/$rawSeriesSlug" else "$origin/series/$rawSeriesSlug",
-                    "$origin/api/series/$rawSeriesSlug",
-                    if (!host.startsWith("api.")) "https://api.$host/api/series/$rawSeriesSlug" else "",
-                    "$origin/api/posts?slug=$rawSeriesSlug",
-                    if (!host.startsWith("api.")) "https://api.$host/api/posts?slug=$rawSeriesSlug" else "",
-                    "$origin/api/post?slug=$rawSeriesSlug"
-                ).filter { it.isNotBlank() }.distinct()
+                val isValirSeriesHost = host.contains("valirscans", ignoreCase = true)
+                val seriesApiCandidates = buildList {
+                    if (isValirSeriesHost) {
+                        add("$origin/api/series/$rawSeriesSlug")
+                        add("$origin/api/posts?slug=$rawSeriesSlug")
+                        add("$origin/api/post?slug=$rawSeriesSlug")
+                        if (!host.startsWith("api.")) {
+                            add("https://api.$host/series/$rawSeriesSlug")
+                            add("https://api.$host/api/series/$rawSeriesSlug")
+                            add("https://api.$host/api/posts?slug=$rawSeriesSlug")
+                        }
+                    } else {
+                        if (!host.startsWith("api.")) add("https://api.$host/series/$rawSeriesSlug") else add("$origin/series/$rawSeriesSlug")
+                        add("$origin/api/series/$rawSeriesSlug")
+                        if (!host.startsWith("api.")) add("https://api.$host/api/series/$rawSeriesSlug")
+                        add("$origin/api/posts?slug=$rawSeriesSlug")
+                        if (!host.startsWith("api.")) add("https://api.$host/api/posts?slug=$rawSeriesSlug")
+                        add("$origin/api/post?slug=$rawSeriesSlug")
+                    }
+                }.filter { it.isNotBlank() }.distinct()
                 for (apiUrl in seriesApiCandidates) {
                     if (discoveredAsNovel) break
                     try {
@@ -4976,15 +5155,10 @@ class MultiSourceFetcher(
                             val title = optCleanString(bestObj, "title")
                             val rawApiSlug = optCleanString(bestObj, "slug").trim().ifBlank { seriesSlug }
                             val desc = cleanSynopsisText(optCleanString(bestObj, "description").ifBlank { optCleanString(bestObj, "synopsis") }).take(1600)
-                            val cover = resolveMediaCoverUrl(optCleanString(bestObj, "cover_url").ifBlank { optCleanString(bestObj, "cover") }, "https://asurascans.com")
-                            val chCount = bestObj.optLong("chapter_count", 0L).coerceAtLeast(0L)
+                            val cover = extractJsonCoverUrl(bestObj, "https://asurascans.com")
+                            val chCount = bestObj.optLong("chapter_count", bestObj.optLong("total_chapters", 0L)).coerceAtLeast(0L)
                             val rating = bestObj.optDouble("rating", 0.0).takeIf { !it.isNaN() } ?: 0.0
-                            val status = when (optCleanString(bestObj, "status").lowercase()) {
-                                "ongoing" -> ManhwaStatus.ONGOING
-                                "completed" -> ManhwaStatus.COMPLETED
-                                "hiatus" -> ManhwaStatus.HIATUS
-                                else -> ManhwaStatus.UNKNOWN
-                            }
+                            val status = ManhwaStatus.parseFromText(optCleanString(bestObj, "status"))
                             if (title.isNotBlank()) {
                                 return@withContext Result.success(
                                     FetchedManhwaDraft(
@@ -5080,8 +5254,11 @@ class MultiSourceFetcher(
                         val merged = bestApiDraft?.copy(
                             synopsis = cleanSynopsisText(bestApiDraft.synopsis).ifBlank { draft.synopsis },
                             coverUrl = bestApiDraft.coverUrl.ifBlank { draft.coverUrl },
-                            coverRefererUrl = bestApiDraft.coverRefererUrl.ifBlank { "$origin/" }
-                        ) ?: draft.copy(coverRefererUrl = "$origin/")
+                            coverRefererUrl = bestApiDraft.coverRefererUrl.ifBlank { draft.coverRefererUrl.ifBlank { "$origin/" } },
+                            status = if (bestApiDraft.status != ManhwaStatus.UNKNOWN) bestApiDraft.status else draft.status,
+                            totalChapters = if (bestApiDraft.totalChapters > 0L) bestApiDraft.totalChapters else draft.totalChapters,
+                            chapterCountKind = if (bestApiDraft.totalChapters > 0L) bestApiDraft.chapterCountKind else draft.chapterCountKind
+                        ) ?: draft.copy(coverRefererUrl = draft.coverRefererUrl.ifBlank { "$origin/" })
                         return@withContext Result.success(merged)
                     }
                 }
@@ -5134,6 +5311,10 @@ class MultiSourceFetcher(
                 Regex("""<title[^>]*>(.*?)</title>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
                     .find(html)?.groupValues?.getOrNull(1)?.let(::cleanSynopsisText).orEmpty()
             }
+            .ifBlank {
+                Regex("""<h1[^>]*>(.*?)</h1>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+                    .find(html)?.groupValues?.getOrNull(1)?.let(::cleanSynopsisText).orEmpty()
+            }
         val cleanedTitle = decodeHtmlEntities(ogTitle)
             .replace(Regex("""\s*[-|–—]\s*(?:read\s+online|valir\s*scans?|lua\s*comic|nyx\s*scans?|vortex\s*scans?|asura\s*scans?).*$""", RegexOption.IGNORE_CASE), "")
             .replace(Regex("""^read\s+""", RegexOption.IGNORE_CASE), "")
@@ -5141,15 +5322,25 @@ class MultiSourceFetcher(
         if (cleanedTitle.length < 2 || cleanedTitle.contains("just a moment", true) || cleanedTitle.contains("attention required", true)) {
             return null
         }
-        val rawCover = metaContent("og:image").ifBlank { metaContent("twitter:image") }
+        val rawCover = metaContent("og:image")
+            .ifBlank { metaContent("twitter:image") }
+            .ifBlank {
+                val unesc = html.replace("\\\"", "\"").replace("\\/", "/")
+                Regex(""""(?:thumbnail|featuredImage|featured_image|cover_url|coverUrl|cover)"\s*:\s*"([^"]+)"""", RegexOption.IGNORE_CASE)
+                    .find(unesc)?.groupValues?.getOrNull(1).orEmpty()
+                    .ifBlank {
+                        Regex(""""(?:thumbnail|featuredImage|featured_image|cover_url|coverUrl|cover)"\s*:\s*\{[^{}]{0,220}?"(?:url|src|path)"\s*:\s*"([^"]+)"""", RegexOption.IGNORE_CASE)
+                            .find(unesc)?.groupValues?.getOrNull(1).orEmpty()
+                    }
+            }
         val coverUrl = resolveMediaCoverUrl(rawCover, origin)
+        val unescapedAll = html.replace("\\\"", "\"").replace("\\/", "/").replace("\\n", "\n")
         val rawMetaDesc = metaContent("og:description")
             .ifBlank { metaContent("twitter:description") }
             .ifBlank { metaContent("description") }
         val jsonDesc = run {
-            val unesc = html.replace("\\\"", "\"").replace("\\/", "/").replace("\\n", "\n")
             val candidates = Regex(""""(?:synopsis|description|summary|postContent)"\s*:\s*"([^"]{35,2500})"""", RegexOption.IGNORE_CASE)
-                .findAll(unesc)
+                .findAll(unescapedAll)
                 .map { cleanSynopsisText(it.groupValues[1]) }
                 .filter { it.length >= 35 && !isGenericSiteSlogan(it) }
                 .toList()
@@ -5175,21 +5366,75 @@ class MultiSourceFetcher(
             else -> ""
         }.take(1600)
 
+        // Extract real status without assuming ONGOING
+        val stripped = stripScriptsAndStyles(html)
+        val rawStatusCandidate = Regex(""""(?:status|seriesStatus|series_status)"\s*:\s*"([^"]{2,24})"""", RegexOption.IGNORE_CASE)
+            .find(unescapedAll)?.groupValues?.getOrNull(1).orEmpty()
+            .ifBlank {
+                Regex("""Status\s*</[^>]+>\s*<[^>]+>\s*(Completed|Complete|Finished|Tamat|Ongoing|Publishing|Hiatus)""", RegexOption.IGNORE_CASE)
+                    .find(stripped)?.groupValues?.getOrNull(1).orEmpty()
+            }
+            .ifBlank {
+                Regex("""\bStatus\s*[:\-]\s*(Completed|Complete|Finished|Tamat|Ongoing|Publishing|Hiatus)\b""", RegexOption.IGNORE_CASE)
+                    .find(stripped.replace(Regex("<[^>]+>"), " "))?.groupValues?.getOrNull(1).orEmpty()
+            }
+        val parsedStatus = ManhwaStatus.parseFromText(rawStatusCandidate)
+
+        // Extract reported total chapters only when explicitly present (never fabricate count)
+        val reportedChapters = Regex(""""(?:total_chapters|totalChapters|chapter_count|chapterCount|chapters_count)"\s*:\s*(\d{1,5})""", RegexOption.IGNORE_CASE)
+            .find(unescapedAll)?.groupValues?.getOrNull(1)?.toLongOrNull()
+            ?.takeIf { it > 0L }
+            ?: 0L
+
         return FetchedManhwaDraft(
             externalId = slug,
             title = cleanedTitle,
             normalizedKey = normalizeTitleKey(cleanedTitle),
             synopsis = desc,
             coverUrl = coverUrl,
+            coverRefererUrl = "${origin.trimEnd('/')}/",
             author = "",
-            status = ManhwaStatus.ONGOING,
+            status = parsedStatus,
             rating = 0.0,
-            totalChapters = 0L,
+            totalChapters = reportedChapters,
             rawTags = emptyList(),
             sourceId = source.id,
             sourceName = source.name,
             sourceUrl = seriesUrl,
-            lastUpdatedMillis = System.currentTimeMillis()
+            lastUpdatedMillis = System.currentTimeMillis(),
+            chapterCountKind = if (reportedChapters > 0L) com.example.data.model.ChapterCountKind.REPORTED else com.example.data.model.ChapterCountKind.UNKNOWN
+        )
+    }
+
+    /**
+     * Enriches a single SmartSearchCandidate from its own source/canonical URL only.
+     * Uses nullable fields so unknown facts on the series page never overwrite valid data.
+     */
+    suspend fun enrichSeriesMetadata(
+        source: ManhwaSource,
+        seriesUrl: String
+    ): SeriesMetadataEnrichment = withContext(Dispatchers.IO) {
+        val parsedRoute = MangaRouteParser.parse(seriesUrl)
+        val canonicalUrl = parsedRoute.canonicalSeriesUrl.ifBlank { seriesUrl.trim() }
+        if (!canonicalUrl.startsWith("http", ignoreCase = true) ||
+            source.id.equals("src_mangadex", ignoreCase = true)
+        ) {
+            return@withContext SeriesMetadataEnrichment(source.id, canonicalUrl)
+        }
+        val draft = fetchSeriesDraftByUrl(canonicalUrl, listOf(source)).getOrNull()
+            ?: return@withContext SeriesMetadataEnrichment(source.id, canonicalUrl)
+        SeriesMetadataEnrichment(
+            sourceId = source.id,
+            canonicalSeriesUrl = canonicalUrl,
+            coverUrl = draft.coverUrl.takeIf { it.isNotBlank() },
+            coverRefererUrl = draft.coverRefererUrl.takeIf { it.isNotBlank() },
+            synopsis = draft.synopsis.takeIf { it.isNotBlank() },
+            author = draft.author.takeIf { it.isNotBlank() },
+            status = draft.status.takeIf { it != ManhwaStatus.UNKNOWN },
+            totalChapters = draft.totalChapters.takeIf { it > 0L },
+            chapterCountKind = if (draft.totalChapters > 0L) draft.chapterCountKind else null,
+            rawTags = draft.rawTags.takeIf { it.isNotEmpty() },
+            altTitles = draft.altTitles.takeIf { it.isNotEmpty() }
         )
     }
 }
@@ -5223,21 +5468,38 @@ internal fun classifyHttpResponse(
     cfMitigated: String = "",
     finalUrl: String = ""
 ): HttpClassification {
-    val snippet = run {
-        val titleMatch = Regex("<title[^>]*>(.*?)</title>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)).find(body)
-        if (titleMatch != null) {
-            val t = cleanSynopsisText(titleMatch.groupValues[1]).take(120)
-            if (t.isNotBlank()) return@run t
-        }
+    val pageTitle = Regex("<title[^>]*>(.*?)</title>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        .find(body)
+        ?.groupValues
+        ?.getOrNull(1)
+        ?.let(::cleanSynopsisText)
+        .orEmpty()
+    val snippet = pageTitle.take(120).ifBlank {
         body.replace(Regex("\\s+"), " ").trim().take(160)
     }
+    val lowerTitle = pageTitle.lowercase()
+    val lowerFinalUrl = finalUrl.lowercase()
+    val visibleText = stripScriptsAndStyles(body)
     val hasCfChallengeHeader = cfMitigated.equals("challenge", ignoreCase = true)
-    val hasCfChallengeHtml = body.contains("cf-browser-verification", ignoreCase = true) ||
+    val hasChallengeRoute = lowerFinalUrl.contains("/edge/challenge") ||
+        lowerFinalUrl.contains("/cdn-cgi/challenge-platform")
+    val hasInterstitialTitle = lowerTitle.contains("just a moment") ||
+        lowerTitle.contains("attention required") ||
+        lowerTitle.contains("browser verification")
+    val hasInterstitialVisibleText = visibleText.contains("checking your browser", ignoreCase = true) ||
+        visibleText.contains("verify you are human", ignoreCase = true) ||
+        visibleText.contains("enable javascript and cookies to continue", ignoreCase = true) ||
+        body.contains("cf-browser-verification", ignoreCase = true) ||
+        Regex("""<form[^>]*id=["']challenge-form["']""", RegexOption.IGNORE_CASE).containsMatchIn(body)
+    val hasStatusLockedCfMarker = (code == 403 || code == 503) && (
         body.contains("cf-chl-", ignoreCase = true) ||
-        body.contains("challenge-platform", ignoreCase = true) ||
-        body.contains("Just a moment...", ignoreCase = true) ||
-        body.contains("Attention Required! | Cloudflare", ignoreCase = true)
-    val isCfChallenge = hasCfChallengeHeader || hasCfChallengeHtml
+            body.contains("challenge-platform", ignoreCase = true)
+        )
+    val isCfChallenge = hasCfChallengeHeader ||
+        hasChallengeRoute ||
+        hasInterstitialTitle ||
+        hasInterstitialVisibleText ||
+        hasStatusLockedCfMarker
     val isContentPaywall = hasPaywallSignal(body)
 
     val category = when {

@@ -17,7 +17,6 @@ import com.example.data.model.ChapterSummary
 import com.example.data.model.DuplicateCandidate
 import com.example.data.model.DuplicateGroup
 import com.example.data.model.FetchFailureCategory
-import com.example.data.model.LeaderboardEntry
 import com.example.data.model.ManhwaItem
 import com.example.data.model.ManhwaSource
 import com.example.data.model.ManhwaStatus
@@ -36,7 +35,6 @@ import com.example.data.model.SmartSearchCandidate
 import com.example.data.model.SmartSearchGroup
 import com.example.data.model.SourceDiagnosticProbeResult
 import com.example.data.model.SourceFetchState
-import com.example.data.model.SourceStatusSummary
 import com.example.data.model.ThemeScheduleMode
 import com.example.data.model.UserProfile
 import com.example.data.model.cleanSynopsisText
@@ -50,7 +48,10 @@ import com.example.data.preferences.ReaderPreferencesRepository
 import com.example.data.repository.HalamanRepository
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -64,8 +65,14 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicLong
 
 private const val TAG = "HalamanViewModel"
 
@@ -109,7 +116,6 @@ data class DetailChapterStatusState(
 
 data class HalamanUiState(
     val profile: UserProfile? = null,
-    val leaderboard: List<LeaderboardEntry> = emptyList(),
     val sources: List<ManhwaSource> = emptyList(),
     val library: List<ManhwaItem> = emptyList(),
     val progressList: List<ReadingProgress> = emptyList(),
@@ -140,7 +146,6 @@ data class HalamanUiState(
     val smartSearchQuery: String = "",
     val smartSearchHasSearched: Boolean = false,
     val smartSearchResults: List<SmartSearchGroup> = emptyList(),
-    val smartSearchStatuses: List<SourceStatusSummary> = emptyList(),
     val smartSearchVariants: List<String> = emptyList(),
     val savingSmartCandidateId: String? = null,
     val batchDownload: BatchDownloadState = BatchDownloadState(),
@@ -185,9 +190,10 @@ class HalamanViewModel(
     private val _smartSearchQuery = MutableStateFlow("")
     private val _smartSearchHasSearched = MutableStateFlow(false)
     private val _smartSearchResults = MutableStateFlow<List<SmartSearchGroup>>(emptyList())
-    private val _smartSearchStatuses = MutableStateFlow<List<SourceStatusSummary>>(emptyList())
     private val _smartSearchVariants = MutableStateFlow<List<String>>(emptyList())
     private val _savingSmartCandidateId = MutableStateFlow<String?>(null)
+    private val searchGenerationId = AtomicLong(0L)
+    private var metadataEnrichmentJob: Job? = null
     private val _batchDownload = MutableStateFlow(BatchDownloadState())
     private val _pendingFetch = MutableStateFlow<PendingFetchRequest?>(null)
     private var batchDownloadJob: Job? = null
@@ -234,7 +240,6 @@ class HalamanViewModel(
         }
 
     private val profileFlow = FlowSafe(repository.observeProfile(uid), null)
-    private val leaderboardFlow = FlowSafe(repository.observeLeaderboard(), emptyList())
     private val sourcesFlow = FlowSafe(repository.observeSources(uid), emptyList())
     private val libraryFlow = FlowSafe(repository.observeLibrary(uid), emptyList())
     private val progressFlow = FlowSafe(repository.observeProgress(uid), emptyList())
@@ -248,7 +253,6 @@ class HalamanViewModel(
 
     private data class CoreCloudData(
         val profile: UserProfile?,
-        val leaderboard: List<LeaderboardEntry>,
         val sources: List<ManhwaSource>,
         val library: List<ManhwaItem>,
         val progressList: List<ReadingProgress>
@@ -290,7 +294,6 @@ class HalamanViewModel(
         val query: String,
         val hasSearched: Boolean,
         val results: List<SmartSearchGroup>,
-        val statuses: List<SourceStatusSummary>,
         val variants: List<String>,
         val savingCandidateId: String?
     )
@@ -305,7 +308,7 @@ class HalamanViewModel(
 
     private val smartSearchFlow = combine(
         combine(_isSearchingGlobal, _smartSearchQuery, _smartSearchHasSearched, ::Triple),
-        combine(_smartSearchResults, _smartSearchStatuses, _smartSearchVariants, ::Triple),
+        combine(_smartSearchResults, _smartSearchVariants, ::Pair),
         _savingSmartCandidateId
     ) { left, right, savingId ->
         SmartSearchState(
@@ -313,14 +316,13 @@ class HalamanViewModel(
             query = left.second,
             hasSearched = left.third,
             results = right.first,
-            statuses = right.second,
-            variants = right.third,
+            variants = right.second,
             savingCandidateId = savingId
         )
     }
 
     private val baseUiState: StateFlow<HalamanUiState> = combine(
-        combine(profileFlow, leaderboardFlow, sourcesFlow, libraryFlow, progressFlow, ::CoreCloudData),
+        combine(profileFlow, sourcesFlow, libraryFlow, progressFlow, ::CoreCloudData),
         combine(bookmarksFlow, recsFlow, sessionsFlow, offlineFlow, prefsFlow, ::SecondaryCloudData),
         combine(_searchQuery, _selectedSources, _selectedGenres, ::Triple),
         combine(_isSyncing, _isNormalizing, _isRecommending, _aiError, _syncReport, ::OperationFlags),
@@ -328,7 +330,6 @@ class HalamanViewModel(
     ) { core, secondary, filters, ops, extra ->
         HalamanUiState(
             profile = core.profile,
-            leaderboard = core.leaderboard,
             sources = curatedBuiltInSources(core.sources),
             library = core.library,
             progressList = core.progressList,
@@ -374,7 +375,6 @@ class HalamanViewModel(
             smartSearchQuery = smart.query,
             smartSearchHasSearched = smart.hasSearched,
             smartSearchResults = smart.results,
-            smartSearchStatuses = smart.statuses,
             smartSearchVariants = smart.variants,
             savingSmartCandidateId = smart.savingCandidateId,
             batchDownload = batch,
@@ -405,9 +405,11 @@ class HalamanViewModel(
     fun setSearchQuery(q: String) {
         _searchQuery.value = q
         if (q.trim() != _smartSearchQuery.value.trim()) {
+            searchGenerationId.incrementAndGet()
+            metadataEnrichmentJob?.cancel()
+            metadataEnrichmentJob = null
             _smartSearchHasSearched.value = false
             _smartSearchResults.value = emptyList()
-            _smartSearchStatuses.value = emptyList()
             _smartSearchVariants.value = emptyList()
         }
     }
@@ -425,13 +427,15 @@ class HalamanViewModel(
         _selectedGenres.value = setOf(genre)
     }
     fun clearFilters() {
+        searchGenerationId.incrementAndGet()
+        metadataEnrichmentJob?.cancel()
+        metadataEnrichmentJob = null
         _searchQuery.value = ""
         _selectedSources.value = emptySet()
         _selectedGenres.value = emptySet()
         _smartSearchHasSearched.value = false
         _smartSearchQuery.value = ""
         _smartSearchResults.value = emptyList()
-        _smartSearchStatuses.value = emptyList()
         _smartSearchVariants.value = emptyList()
     }
     fun removeRecentSearch(query: String) {
@@ -714,7 +718,6 @@ class HalamanViewModel(
                     _pendingFetch.value = null
                     _smartSearchHasSearched.value = false
                     _smartSearchResults.value = emptyList()
-                    _smartSearchStatuses.value = emptyList()
                     _smartSearchVariants.value = emptyList()
                     prefsRepository.clearFetchPageCursors()
                     _messages.tryEmit("Semua bacaan dihapus. Siap re-fetch dari halaman 1.")
@@ -923,34 +926,185 @@ class HalamanViewModel(
     fun triggerSmartGlobalSearch(query: String = uiState.value.searchQuery) {
         val clean = query.trim()
         if (clean.isBlank() || _isSearchingGlobal.value) return
+        val generation = searchGenerationId.incrementAndGet()
+        metadataEnrichmentJob?.cancel()
+        metadataEnrichmentJob = null
         viewModelScope.launch {
             prefsRepository.addRecentSearch(clean)
             _isSearchingGlobal.value = true
             _smartSearchQuery.value = clean
             _smartSearchHasSearched.value = true
             _smartSearchResults.value = emptyList()
-            _smartSearchStatuses.value = emptyList()
             _smartSearchVariants.value = emptyList()
             try {
+                val sourcesSnapshot = uiState.value.sources
                 val outcome = repository.searchAcrossAllDefaultSources(
-                    sources = uiState.value.sources,
+                    sources = sourcesSnapshot,
                     query = clean,
                     preferredLang = uiState.value.preferences.appLanguage
                 )
+                if (searchGenerationId.get() != generation) return@launch
+                // Publish initial search results immediately before background enrichment starts
                 _smartSearchResults.value = outcome.groups
-                _smartSearchStatuses.value = outcome.statuses
                 _smartSearchVariants.value = outcome.expandedVariants
                 if (outcome.groups.isEmpty()) {
                     _messages.tryEmit("Tidak ditemukan di 6 situs scanlation untuk \"$clean\".")
                 } else {
                     _messages.tryEmit("Ketemu ${outcome.groups.size} judul terdekat di situs scanlation!")
+                    launchSmartMetadataEnrichment(
+                        generation = generation,
+                        initialGroups = outcome.groups,
+                        sources = sourcesSnapshot
+                    )
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _messages.tryEmit("Pencarian gagal: ${e.localizedMessage ?: "error jaringan"}")
+                if (searchGenerationId.get() == generation) {
+                    _messages.tryEmit("Pencarian gagal: ${e.localizedMessage ?: "error jaringan"}")
+                }
             } finally {
-                _isSearchingGlobal.value = false
+                if (searchGenerationId.get() == generation) {
+                    _isSearchingGlobal.value = false
+                }
+            }
+        }
+    }
+
+    private fun launchSmartMetadataEnrichment(
+        generation: Long,
+        initialGroups: List<SmartSearchGroup>,
+        sources: List<ManhwaSource>
+    ) {
+        val targets = initialGroups
+            .flatMap { group ->
+                val repFirst = group.candidates.sortedByDescending {
+                    it.candidateId == group.representativeCandidateId
+                }
+                repFirst
+            }
+            .filter { c ->
+                !c.sourceId.equals("src_mangadex", ignoreCase = true) &&
+                    (c.coverUrl.isBlank() || c.status == ManhwaStatus.UNKNOWN || c.totalChapters == 0L)
+            }
+            .distinctBy { c ->
+                val canonical = MangaRouteParser.parse(c.sourceUrl).canonicalSeriesUrl.ifBlank { c.sourceUrl }
+                "${c.sourceId}|${canonical.lowercase()}"
+            }
+            .take(8)
+        if (targets.isEmpty()) return
+
+        val targetKeys = targets.map { c ->
+            val canonical = MangaRouteParser.parse(c.sourceUrl).canonicalSeriesUrl.ifBlank { c.sourceUrl }
+            "${c.sourceId}|${canonical.lowercase()}"
+        }.toSet()
+
+        _smartSearchResults.update { groups ->
+            groups.map { group ->
+                group.copy(
+                    candidates = group.candidates.map { c ->
+                        val canonical = MangaRouteParser.parse(c.sourceUrl).canonicalSeriesUrl.ifBlank { c.sourceUrl }
+                        val key = "${c.sourceId}|${canonical.lowercase()}"
+                        if (key in targetKeys) c.copy(isEnriching = true) else c
+                    }
+                )
+            }
+        }
+
+        metadataEnrichmentJob = viewModelScope.launch {
+            val semaphore = Semaphore(3)
+            supervisorScope {
+                targets.map { candidate ->
+                    async(Dispatchers.IO) {
+                        val canonicalUrl = MangaRouteParser.parse(candidate.sourceUrl)
+                            .canonicalSeriesUrl.ifBlank { candidate.sourceUrl }
+                        val updated = try {
+                            semaphore.withPermit {
+                                withTimeoutOrNull(6_000L) {
+                                    repository.enrichSmartSearchCandidate(candidate, sources)
+                                }
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            null
+                        } ?: candidate.copy(isEnriching = false)
+
+                        if (searchGenerationId.get() != generation || !isActive) return@async
+                        applyEnrichedCandidateUpdate(
+                            generation = generation,
+                            sourceId = candidate.sourceId,
+                            canonicalSeriesUrl = canonicalUrl,
+                            updated = updated.copy(isEnriching = false)
+                        )
+                    }
+                }.awaitAll()
+            }
+        }
+    }
+
+    private fun applyEnrichedCandidateUpdate(
+        generation: Long,
+        sourceId: String,
+        canonicalSeriesUrl: String,
+        updated: SmartSearchCandidate
+    ) {
+        if (searchGenerationId.get() != generation) return
+        val matchCanonical = canonicalSeriesUrl.lowercase()
+        _smartSearchResults.update { groups ->
+            if (searchGenerationId.get() != generation) return@update groups
+            groups.map { group ->
+            var touched = false
+            val nextCandidates = group.candidates.map { c ->
+                val cCanonical = MangaRouteParser.parse(c.sourceUrl)
+                    .canonicalSeriesUrl.ifBlank { c.sourceUrl }.lowercase()
+                if (c.sourceId == sourceId && cCanonical == matchCanonical) {
+                    touched = true
+                    // Strictly isolate metadata to this candidate's sourceId + canonical URL
+                    c.copy(
+                        coverUrl = c.coverUrl.ifBlank { updated.coverUrl },
+                        coverRefererUrl = c.coverRefererUrl.ifBlank { updated.coverRefererUrl },
+                        synopsis = c.synopsis.ifBlank { updated.synopsis },
+                        author = c.author.ifBlank { updated.author },
+                        status = if (c.status != ManhwaStatus.UNKNOWN) c.status else updated.status,
+                        totalChapters = if (c.totalChapters > 0L) c.totalChapters else updated.totalChapters,
+                        chapterCountKind = if (c.totalChapters > 0L) c.chapterCountKind else updated.chapterCountKind,
+                        rawTags = c.rawTags.ifEmpty { updated.rawTags },
+                        altTitles = c.altTitles.ifEmpty { updated.altTitles },
+                        isEnriching = false
+                    )
+                } else {
+                    c
+                }
+            }
+            if (!touched) {
+                group
+            } else {
+                val representative = nextCandidates.firstOrNull { it.candidateId == group.representativeCandidateId }
+                    ?.let { currentRep ->
+                        // Only switch representative if current representative still lacks a cover while another candidate has one
+                        if (currentRep.coverUrl.isNotBlank()) {
+                            currentRep
+                        } else {
+                            nextCandidates.maxByOrNull { c ->
+                                var score = (c.matchScore * 100.0).toInt()
+                                if (c.coverUrl.isNotBlank()) score += 40
+                                if (c.status != ManhwaStatus.UNKNOWN) score += 15
+                                if (c.totalChapters > 0L) score += 15
+                                score
+                            } ?: currentRep
+                        }
+                    } ?: nextCandidates.first()
+                group.copy(
+                    displayTitle = representative.title,
+                    coverUrl = representative.coverUrl,
+                    coverRefererUrl = representative.coverRefererUrl,
+                    genres = representative.rawTags.distinct().take(4),
+                    altTitles = representative.altTitles,
+                    representativeCandidateId = representative.candidateId,
+                    candidates = nextCandidates
+                )
+                }
             }
         }
     }

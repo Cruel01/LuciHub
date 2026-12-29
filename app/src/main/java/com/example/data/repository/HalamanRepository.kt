@@ -33,7 +33,6 @@ import com.example.data.model.DefaultSourcesCatalog
 import com.example.data.model.DuplicateCandidate
 import com.example.data.model.DuplicateGroup
 import com.example.data.model.FetchFailureCategory
-import com.example.data.model.LeaderboardEntry
 import com.example.data.model.ManhwaItem
 import com.example.data.model.ManhwaSource
 import com.example.data.model.ManhwaStatus
@@ -132,6 +131,20 @@ class HalamanRepository(
     private val auth get() = Firebase.auth
     private val offlineDao get() = offlineDb.offlineDao()
     private val guestLocal = GuestLocalRepository(offlineDb.guestDao(), offlineDb.offlineDao(), fetcher, aiService)
+    private val validSearchCache: MutableMap<String, Map<String, List<SmartSearchCandidate>>> =
+        java.util.Collections.synchronizedMap(
+            object : LinkedHashMap<String, Map<String, List<SmartSearchCandidate>>>(24, 0.75f, true) {
+                override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Map<String, List<SmartSearchCandidate>>>?): Boolean =
+                    size > 20
+            }
+        )
+    private val candidateEnrichmentCache: MutableMap<String, com.example.data.network.SeriesMetadataEnrichment> =
+        java.util.Collections.synchronizedMap(
+            object : LinkedHashMap<String, com.example.data.network.SeriesMetadataEnrichment>(48, 0.75f, true) {
+                override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, com.example.data.network.SeriesMetadataEnrichment>?): Boolean =
+                    size > 80
+            }
+        )
 
     private fun requireUserId(): String {
         val uid = auth.currentUser?.uid
@@ -199,17 +212,6 @@ class HalamanRepository(
                     }
             )
         }
-
-    fun observeLeaderboard(): Flow<List<LeaderboardEntry>> =
-        if (isGuest) flow { emit(emptyList()) }
-        else safeSnapshotFlow(
-            "leaderboard",
-            db.collection("leaderboard")
-                .orderBy("xpPoints", Query.Direction.DESCENDING)
-                .limit(25)
-                .snapshots()
-                .map { it.toObjects(LeaderboardEntry::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
-        )
 
     fun observeSources(uid: String): Flow<List<ManhwaSource>> =
         if (isGuest) guestLocal.observeSources()
@@ -310,19 +312,6 @@ class HalamanRepository(
                     "updatedAt" to FieldValue.serverTimestamp()
                 ).filterValues { it != null }
                 profileRef.set(payload).await()
-
-                val lbPayload = mapOf(
-                    "userId" to uid,
-                    "displayName" to displayName,
-                    "photoUrl" to photoUrl,
-                    "xpPoints" to 0L,
-                    "chaptersRead" to 0L,
-                    "totalReadingSeconds" to 0L,
-                    "streakDays" to 0L,
-                    "badgeCount" to 0L,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                ).filterValues { it != null }
-                db.collection("leaderboard").document(uid).set(lbPayload).await()
             }
 
             // Seed all 6 default scanlation connectors if user has no sources yet
@@ -1122,7 +1111,7 @@ class HalamanRepository(
                 responseSnippet = it.responseSnippet
             )
         }
-        val allCandidates = results.filter { it.success }.flatMap { res ->
+        val freshDirectCandidates = results.filter { it.success }.flatMap { res ->
             res.items.mapNotNull { d ->
                 val cleanSyn = cleanSynopsisText(d.synopsis)
                 val match = TitleMatchHelper.scoreCandidate(
@@ -1134,14 +1123,12 @@ class HalamanRepository(
                     rawTags = d.rawTags,
                     relatedThemes = relatedThemes
                 )
-                if (match.score <= 0.0) return@mapNotNull null
+                if (match.score <= 0.0 || match.tier != MatchTier.DIRECT) return@mapNotNull null
 
                 val savedAliases = TitleMatchHelper.mergeAltTitles(
                     d.title,
                     d.altTitles,
-                    if (match.tier == MatchTier.DIRECT &&
-                        (match.kind == MatchKind.EXACT || match.kind == MatchKind.ALIAS || match.score >= 0.75)
-                    ) {
+                    if (match.kind == MatchKind.EXACT || match.kind == MatchKind.ALIAS || match.score >= 0.75) {
                         listOf(query.trim())
                     } else {
                         emptyList()
@@ -1177,71 +1164,82 @@ class HalamanRepository(
                     matchScore = match.score,
                     matchKind = match.kind,
                     matchLabel = match.badgeLabel,
-                    matchTier = match.tier,
+                    matchTier = MatchTier.DIRECT,
                     relatedThemeLabel = match.relatedThemeLabel,
-                    coverRefererUrl = resolvedReferer
+                    coverRefererUrl = resolvedReferer,
+                    chapterCountKind = d.chapterCountKind
                 )
             }
         }
-        fun MatchTier.rankOrder(): Int = when (this) {
-            MatchTier.DIRECT -> 0
-            MatchTier.RELATED -> 1
-            MatchTier.OTHER_SOURCE -> 2
+        val cacheKey = queryNorm
+        val freshBySourceId = freshDirectCandidates.groupBy { it.sourceId }
+        val successfulSourceIds = results.filter { it.success }.map { it.sourceId }.toSet()
+        val cachedBySourceId = if (cacheKey.isNotBlank()) {
+            val previous = validSearchCache[cacheKey].orEmpty()
+            val mergedMap = LinkedHashMap<String, List<SmartSearchCandidate>>()
+            previous.forEach { (srcId, list) ->
+                if (srcId !in successfulSourceIds) mergedMap[srcId] = list
+            }
+            freshBySourceId.forEach { (srcId, list) ->
+                if (list.isNotEmpty()) mergedMap[srcId] = list
+            }
+            if (mergedMap.isNotEmpty()) {
+                validSearchCache[cacheKey] = mergedMap
+            }
+            mergedMap
+        } else {
+            freshBySourceId
         }
+        val allCandidates = cachedBySourceId.values.flatten()
         val rankedGroups = allCandidates
             .filter { it.normalizedKey.isNotBlank() }
             .groupBy { it.normalizedKey }
             .map { (key, list) ->
                 val uniqueBySource = list
-                    .sortedWith(
-                        compareBy<SmartSearchCandidate> { it.matchTier.rankOrder() }
-                            .thenByDescending { it.matchScore }
-                    )
+                    .sortedByDescending { it.matchScore }
                     .distinctBy { it.sourceName.lowercase() }
                     .sortedWith(
-                        compareBy<SmartSearchCandidate> { it.matchTier.rankOrder() }
-                            .thenByDescending { it.matchScore }
+                        compareByDescending<SmartSearchCandidate> { it.matchScore }
                             .thenBy { c ->
                                 DefaultSourcesCatalog.ALL.indexOfFirst {
                                     it.id == c.sourceId || it.name.equals(c.sourceName, ignoreCase = true)
                                 }.takeIf { it >= 0 } ?: 99
                             }
                     )
-                val best = uniqueBySource.first()
-                val coverCandidate = uniqueBySource.firstOrNull { it.coverUrl.isNotBlank() }
-                val bestCover = coverCandidate?.coverUrl.orEmpty()
-                val bestCoverReferer = coverCandidate?.coverRefererUrl.orEmpty()
-                    .ifBlank { best.coverRefererUrl }
-                val genres = uniqueBySource.flatMap { it.rawTags }.distinct().take(4)
+                val representative = uniqueBySource.maxByOrNull { c ->
+                    var score = (c.matchScore * 100.0).toInt()
+                    if (c.coverUrl.isNotBlank()) score += 40
+                    if (c.status != ManhwaStatus.UNKNOWN) score += 15
+                    if (c.totalChapters > 0L) score += 15
+                    score
+                } ?: uniqueBySource.first()
+                // Strict per-source isolation: cover, referer, genres, status, and chapter count come ONLY from representative!
+                val genres = representative.rawTags.distinct().take(4)
                 val mergedAlts = TitleMatchHelper.mergeAltTitles(
-                    best.title,
-                    uniqueBySource.flatMap { it.altTitles },
-                    uniqueBySource.map { it.title }
+                    representative.title,
+                    representative.altTitles
                 )
                 SmartSearchGroup(
                     normalizedKey = key,
-                    displayTitle = best.title,
-                    coverUrl = bestCover,
+                    displayTitle = representative.title,
+                    coverUrl = representative.coverUrl,
                     genres = genres,
                     candidates = uniqueBySource,
                     altTitles = mergedAlts,
-                    matchScore = best.matchScore,
-                    matchKind = best.matchKind,
-                    matchLabel = best.matchLabel,
-                    matchTier = best.matchTier,
-                    relatedThemeLabel = best.relatedThemeLabel,
-                    coverRefererUrl = bestCoverReferer
+                    matchScore = representative.matchScore,
+                    matchKind = representative.matchKind,
+                    matchLabel = representative.matchLabel,
+                    matchTier = MatchTier.DIRECT,
+                    relatedThemeLabel = representative.relatedThemeLabel,
+                    coverRefererUrl = representative.coverRefererUrl,
+                    representativeCandidateId = representative.candidateId
                 )
             }
             .sortedWith(
-                compareBy<SmartSearchGroup> { it.matchTier.rankOrder() }
-                    .thenByDescending { it.matchScore }
+                compareByDescending<SmartSearchGroup> { it.matchScore }
                     .thenByDescending { it.candidates.size }
             )
-        val primaryAndRelated = rankedGroups.filter { it.matchTier != MatchTier.OTHER_SOURCE }.take(24)
-        val otherGroups = rankedGroups.filter { it.matchTier == MatchTier.OTHER_SOURCE }
-            .take((DEFAULT_SEARCH_MAX_CANDIDATES - primaryAndRelated.size).coerceIn(0, 12))
-        val groups = primaryAndRelated + otherGroups
+        val groups = rankedGroups.take(24)
 
         val displayVariants = buildList {
             aiExpansion?.coreKeywords?.firstOrNull()?.let(::add)
@@ -1254,8 +1252,66 @@ class HalamanRepository(
 
         return@coroutineScope SmartSearchOutcome(
             groups = groups,
-            statuses = statuses,
+            statuses = emptyList(),
             expandedVariants = displayVariants
+        )
+    }
+
+    suspend fun enrichSmartSearchCandidate(
+        candidate: SmartSearchCandidate,
+        sources: List<ManhwaSource>
+    ): SmartSearchCandidate {
+        val canonicalUrl = com.example.data.network.MangaRouteParser.parse(candidate.sourceUrl)
+            .canonicalSeriesUrl.ifBlank { candidate.sourceUrl.trim() }
+        val cacheKey = "${candidate.sourceId}|${canonicalUrl.lowercase()}"
+        val source = sources.firstOrNull { it.id == candidate.sourceId }
+            ?: DefaultSourcesCatalog.ALL.firstOrNull { it.id == candidate.sourceId }?.let { seed ->
+                ManhwaSource(
+                    id = seed.id,
+                    name = seed.name,
+                    baseUrl = seed.baseUrl,
+                    adapterType = seed.adapter.name,
+                    enabled = true
+                )
+            }
+            ?: ManhwaSource(
+                id = candidate.sourceId,
+                name = candidate.sourceName,
+                baseUrl = canonicalUrl,
+                adapterType = AdapterType.AUTO_GENERAL.name,
+                enabled = true
+            )
+        val enriched = candidateEnrichmentCache[cacheKey]
+            ?: fetcher.enrichSeriesMetadata(source, canonicalUrl).also { result ->
+                if (result.coverUrl != null || result.status != null || result.totalChapters != null || result.synopsis != null) {
+                    candidateEnrichmentCache[cacheKey] = result
+                }
+            }
+        // Only fill missing/unknown fields from the exact same source + canonical URL
+        val nextCover = candidate.coverUrl.ifBlank { enriched.coverUrl.orEmpty() }
+        val nextReferer = candidate.coverRefererUrl.ifBlank { enriched.coverRefererUrl.orEmpty() }
+        val nextSynopsis = candidate.synopsis.ifBlank { enriched.synopsis.orEmpty() }
+        val nextAuthor = candidate.author.ifBlank { enriched.author.orEmpty() }
+        val nextStatus = if (candidate.status != ManhwaStatus.UNKNOWN) candidate.status else (enriched.status ?: ManhwaStatus.UNKNOWN)
+        val nextTotal = if (candidate.totalChapters > 0L) candidate.totalChapters else (enriched.totalChapters ?: 0L)
+        val nextKind = if (candidate.totalChapters > 0L) {
+            candidate.chapterCountKind
+        } else {
+            enriched.chapterCountKind ?: if (nextTotal > 0L) com.example.data.model.ChapterCountKind.REPORTED else com.example.data.model.ChapterCountKind.UNKNOWN
+        }
+        val nextTags = candidate.rawTags.ifEmpty { enriched.rawTags.orEmpty() }
+        val nextAlts = candidate.altTitles.ifEmpty { enriched.altTitles.orEmpty() }
+        return candidate.copy(
+            coverUrl = nextCover,
+            coverRefererUrl = nextReferer,
+            synopsis = nextSynopsis,
+            author = nextAuthor,
+            status = nextStatus,
+            totalChapters = nextTotal,
+            chapterCountKind = nextKind,
+            rawTags = nextTags,
+            altTitles = nextAlts,
+            isEnriching = false
         )
     }
 
@@ -2444,19 +2500,6 @@ class HalamanRepository(
                 "updatedAt" to FieldValue.serverTimestamp()
             )
         ).await()
-
-        val lbPayload = mapOf(
-            "userId" to uid,
-            "displayName" to profile.displayName.take(80),
-            "photoUrl" to profile.photoUrl?.take(500),
-            "xpPoints" to newXp,
-            "chaptersRead" to newChapters,
-            "totalReadingSeconds" to newSeconds,
-            "streakDays" to newStreak,
-            "badgeCount" to badges.size.toLong(),
-            "updatedAt" to FieldValue.serverTimestamp()
-        ).filterValues { it != null }
-        db.collection("leaderboard").document(uid).set(lbPayload).await()
     }
 
     private suspend fun grantBadgeAndXp(uid: String, badgeId: String, bonusXp: Int) {
@@ -2473,19 +2516,6 @@ class HalamanRepository(
                     "xpPoints" to newXp,
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
-            ).await()
-            db.collection("leaderboard").document(uid).set(
-                mapOf(
-                    "userId" to uid,
-                    "displayName" to profile.displayName.take(80),
-                    "photoUrl" to profile.photoUrl?.take(500),
-                    "xpPoints" to newXp,
-                    "chaptersRead" to profile.chaptersRead,
-                    "totalReadingSeconds" to profile.totalReadingSeconds,
-                    "streakDays" to profile.streakDays,
-                    "badgeCount" to updatedBadges.size.toLong(),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                ).filterValues { it != null }
             ).await()
         } catch (e: CancellationException) {
             throw e

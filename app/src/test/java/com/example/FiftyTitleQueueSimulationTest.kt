@@ -259,11 +259,11 @@ class FiftyTitleQueueSimulationTest {
                         contentType = "text/html"
                     )
 
-                // 4. Nyxscan — API Primary OK (simulating 403 once? Let's test 403 → WebView Queue!)
-                url.startsWith("https://nyxscans.com/api/posts") ->
-                    reply("""<html><title>Just a moment...</title>cf-chl</html>""", code = 403, contentType = "text/html")
-                url.startsWith("https://nyxscans.com/series") ->
-                    reply("""<html><body></body></html>""", code = 403, contentType = "text/html")
+                // 4. Nyxscan — API 404 + JS SPA shell HTTP 200 → Headless WebView Queue
+                url.startsWith("https://nyxscans.com/api/") || url.startsWith("https://api.nyxscans.com/") ->
+                    reply("""{"message":"Not Found"}""", code = 404)
+                url.startsWith("https://nyxscans.com") ->
+                    reply("""<html><body><div id="__next"></div></body></html>""", code = 200, contentType = "text/html")
 
                 // 5. Vortexscan — API Primary OK + relative media resolution
                 url.startsWith("https://api.vortexscans.org/api/posts") ->
