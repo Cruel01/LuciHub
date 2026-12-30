@@ -212,7 +212,7 @@ fun formatRelativeTime(timestampMillis: Long, langCode: String = "id"): String {
         days < 30L -> if (isEn) "${days}d ago" else "$days hari lalu"
         else -> {
             val months = (days / 30L).coerceAtLeast(1L)
-            if (isEn) "${months}mo ago" else "$months bln lalu"
+            if (isEn) "${months}mo ago" else "$months bulan lalu"
         }
     }
 }

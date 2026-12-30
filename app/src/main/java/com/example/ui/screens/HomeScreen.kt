@@ -289,11 +289,13 @@ fun HomeScreen(
                 }
             } else if (state.library.isNotEmpty()) {
                 item {
+                    val libraryPickIds = remember(state.library) { state.library.map { it.id } }
+                    val fallbackPicks = remember(libraryPickIds) { state.library.shuffled().take(6) }
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = 18.dp),
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        items(state.library.shuffled().take(6), key = { "pick_${it.id}" }) { item ->
+                        items(fallbackPicks, key = { "pick_${it.id}" }) { item ->
                             CompactManhwaCard(
                                 item = item,
                                 rankBadge = null,
@@ -691,11 +693,13 @@ private fun LatestUpdateStoreCard(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f)
                             )
-                            Text(
-                                text = formatRelativeTime(ts, langCode),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                            if (ts > 0L) {
+                                Text(
+                                    text = formatRelativeTime(ts, langCode),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
                     }
                 } else {

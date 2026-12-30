@@ -1443,7 +1443,8 @@ class HalamanViewModel(
                     coverUrl = coverToWrite,
                     coverRefererUrl = refToWrite,
                     status = statusToWrite,
-                    allowReplaceCover = allowReplaceCover && coverToWrite != null
+                    allowReplaceCover = allowReplaceCover && coverToWrite != null,
+                    expectedOldCoverUrl = manhwa.coverUrl
                 )
                 if (synToWrite != null && detailGenerationId.get() == generation && activeDetailManhwaId == manhwa.id) {
                     _hydratedDetailSynopsis.value = synToWrite
@@ -1526,7 +1527,8 @@ class HalamanViewModel(
                             coverUrl = coverToWrite,
                             coverRefererUrl = refToWrite,
                             status = statusToWrite,
-                            allowReplaceCover = allowReplaceCover && coverToWrite != null
+                            allowReplaceCover = allowReplaceCover && coverToWrite != null,
+                            expectedOldCoverUrl = manhwa.coverUrl
                         )
                     }
                 }
@@ -1802,7 +1804,7 @@ class HalamanViewModel(
         if (next.isLocked) return
         val key = "${manhwa.id}__${next.id}"
         preloadedChapterPages[key]?.let { existing ->
-            val urls = existing.mapNotNull { it.imageUrl?.takeIf { u -> u.isNotBlank() } }.take(6)
+            val urls = existing.mapNotNull { it.imageUrl?.takeIf { u -> u.isNotBlank() } }.take(2)
             _readerState.value = _readerState.value.copy(
                 nextChapterPreloaded = true,
                 preloadedNextImageUrls = urls
@@ -1814,12 +1816,12 @@ class HalamanViewModel(
                 val nextResult = repository.loadChapterPagesDetailed(manhwa, next)
                 val nextPages = nextResult.pages
                 if (nextPages.isNotEmpty()) {
-                    if (preloadedChapterPages.size >= 2) {
-                        val oldestKey = preloadedChapterPages.keys.firstOrNull()
-                        if (oldestKey != null) preloadedChapterPages.remove(oldestKey)
+                    while (preloadedChapterPages.size >= 1) {
+                        val oldestKey = preloadedChapterPages.keys.firstOrNull() ?: break
+                        preloadedChapterPages.remove(oldestKey)
                     }
                     preloadedChapterPages[key] = nextPages
-                    val urls = nextPages.mapNotNull { it.imageUrl?.takeIf { u -> u.isNotBlank() } }.take(6)
+                    val urls = nextPages.mapNotNull { it.imageUrl?.takeIf { u -> u.isNotBlank() } }.take(2)
                     if (_readerState.value.activeChapter?.id == activeChapter.id) {
                         _readerState.value = _readerState.value.copy(
                             nextChapterPreloaded = true,
@@ -1895,6 +1897,8 @@ class HalamanViewModel(
     fun stopReaderTimerAndSave(markCompleted: Boolean = false) {
         val elapsed = _readerState.value.elapsedSessionSeconds.coerceAtMost(30L)
         stopReaderTimer()
+        preloadJob?.cancel()
+        preloadedChapterPages.clear()
         persistProgress(deltaSeconds = elapsed, completed = markCompleted)
     }
 

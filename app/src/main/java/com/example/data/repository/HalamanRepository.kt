@@ -86,6 +86,36 @@ import java.util.UUID
 private const val PAGE_DELIMITER = "\n<<<HALAMAN_PAGE>>>\n"
 private const val CHAPTER_CACHE_TTL_MS = 12L * 60L * 60L * 1000L
 private const val PARTIAL_CACHE_TTL_MS = 5L * 60L * 1000L
+internal const val CURRENT_CHAPTER_PARSER_VERSION = 2
+
+internal fun shouldAllowCoverOverwrite(
+    currentStoredCover: String,
+    expectedOldCoverUrl: String?,
+    allowReplaceCover: Boolean
+): Boolean {
+    val stored = currentStoredCover.trim()
+    if (stored.isBlank()) return true
+    if (com.example.data.network.isValirScanOgCardUrl(stored)) return true
+    if (!allowReplaceCover) return false
+    if (expectedOldCoverUrl == null) return true
+    val expected = expectedOldCoverUrl.trim()
+    return expected.isNotBlank() && stored == expected
+}
+internal const val CURRENT_CHAPTER_PARSER_VERSION = 2
+
+internal fun shouldAllowCoverOverwrite(
+    currentStoredCover: String,
+    expectedOldCoverUrl: String?,
+    allowReplaceCover: Boolean
+): Boolean {
+    val stored = currentStoredCover.trim()
+    if (stored.isBlank()) return true
+    if (com.example.data.network.isValirScanOgCardUrl(stored)) return true
+    if (!allowReplaceCover) return false
+    if (expectedOldCoverUrl == null) return true
+    val expected = expectedOldCoverUrl.trim()
+    return expected.isNotBlank() && stored == expected
+}
 
 class HalamanRepository(
     private val firestoreInstance: FirebaseFirestore? = null,
@@ -645,7 +675,8 @@ class HalamanRepository(
         coverUrl: String? = null,
         coverRefererUrl: String? = null,
         status: ManhwaStatus? = null,
-        allowReplaceCover: Boolean = false
+        allowReplaceCover: Boolean = false,
+        expectedOldCoverUrl: String? = null
     ): Result<Unit> {
         if (isGuest) {
             return guestLocal.updateManhwaDetailMetadata(
@@ -655,7 +686,8 @@ class HalamanRepository(
                 coverUrl = coverUrl,
                 coverRefererUrl = coverRefererUrl,
                 status = status,
-                allowReplaceCover = allowReplaceCover
+                allowReplaceCover = allowReplaceCover,
+                expectedOldCoverUrl = expectedOldCoverUrl
             )
         }
         val uid = try { requireUserId() } catch (e: Exception) { return Result.failure(e) }
@@ -684,7 +716,12 @@ class HalamanRepository(
                 }
                 val serverCover = snap.getString("coverUrl").orEmpty()
                 val serverRef = snap.getString("coverRefererUrl").orEmpty()
-                if (cleanCover != null && (serverCover.isBlank() || (allowReplaceCover && cleanCover != serverCover))) {
+                val canReplaceServerCover = shouldAllowCoverOverwrite(
+                    currentStoredCover = serverCover,
+                    expectedOldCoverUrl = expectedOldCoverUrl,
+                    allowReplaceCover = allowReplaceCover
+                )
+                if (cleanCover != null && canReplaceServerCover && cleanCover != serverCover) {
                     updates["coverUrl"] = cleanCover
                     if (cleanRef.isNotBlank() && (serverRef.isBlank() || allowReplaceCover)) {
                         updates["coverRefererUrl"] = cleanRef
@@ -703,10 +740,12 @@ class HalamanRepository(
             if (cleanCover != null) {
                 // Propagate non-destructively to local resume positions
                 runCatching {
-                    if (allowReplaceCover) {
+                    val curResume = offlineDao.getResumePosition(manhwaId)
+                    if (curResume != null &&
+                        shouldAllowCoverOverwrite(curResume.coverUrl, expectedOldCoverUrl, allowReplaceCover) &&
+                        cleanCover != curResume.coverUrl
+                    ) {
                         offlineDao.replaceResumeCover(manhwaId, cleanCover, cleanRef)
-                    } else {
-                        offlineDao.backfillResumeCoverIfEmpty(manhwaId, cleanCover, cleanRef)
                     }
                 }
                 // Propagate non-destructively to Firestore progress & bookmarks
@@ -720,7 +759,12 @@ class HalamanRepository(
                         for (doc in docs.documents) {
                             val curCover = doc.getString("coverUrl").orEmpty()
                             val curRef = doc.getString("coverRefererUrl").orEmpty()
-                            if (curCover.isBlank() || (allowReplaceCover && cleanCover != curCover)) {
+                            val canReplaceDoc = shouldAllowCoverOverwrite(
+                                currentStoredCover = curCover,
+                                expectedOldCoverUrl = expectedOldCoverUrl,
+                                allowReplaceCover = allowReplaceCover
+                            )
+                            if (canReplaceDoc && cleanCover != curCover) {
                                 val patch = mutableMapOf<String, Any>("coverUrl" to cleanCover)
                                 if (cleanRef.isNotBlank() && (curRef.isBlank() || allowReplaceCover)) {
                                     patch["coverRefererUrl"] = cleanRef
@@ -1120,7 +1164,7 @@ class HalamanRepository(
             }
             val latest = chapters.firstOrNull()
             val recentSummary = chapters.take(3).joinToString("||") { ch ->
-                "${ch.title}::${ch.publishedAtMillis.takeIf { it > 0L } ?: System.currentTimeMillis()}"
+                "${ch.title}::${ch.publishedAtMillis}"
             }
             runCatching {
                 db.collection("users").document(uid).collection("library").document(item.id).update(
@@ -1128,7 +1172,7 @@ class HalamanRepository(
                         "totalChapters" to maxOf(item.totalChapters, chapters.size.toLong()),
                         "latestChapterLabel" to (latest?.title ?: item.latestChapterLabel).take(80),
                         "recentChaptersSummary" to recentSummary.ifBlank { item.recentChaptersSummary }.take(400),
-                        "lastUpdatedMillis" to (latest?.publishedAtMillis?.takeIf { it > 0L } ?: System.currentTimeMillis()),
+                        "lastUpdatedMillis" to (latest?.publishedAtMillis?.takeIf { it > 0L } ?: item.lastUpdatedMillis.takeIf { it > 0L } ?: System.currentTimeMillis()),
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
                 ).await()
@@ -1722,11 +1766,8 @@ class HalamanRepository(
         nowMs: Long = System.currentTimeMillis()
     ): Boolean {
         if (cachedRows.isEmpty()) return true
-        if (meta == null) {
-            val latestCached = cachedRows.maxOfOrNull { it.cachedAtMillis } ?: 0L
-            val looksSinglePartial = cachedRows.size == 1 && cachedRows.first().number > 1.5
-            return looksSinglePartial || (nowMs - latestCached > CHAPTER_CACHE_TTL_MS)
-        }
+        if (meta == null) return true
+        if (meta.parserVersion < CURRENT_CHAPTER_PARSER_VERSION) return true
         if (meta.lastFetchState == SourceFetchState.PARTIAL.name || meta.lastRefreshFailed || meta.needsWebViewFallback) {
             val refTs = meta.lastSuccessAtMillis ?: (cachedRows.maxOfOrNull { it.cachedAtMillis } ?: 0L)
             return (nowMs - refTs) > PARTIAL_CACHE_TTL_MS
@@ -1990,7 +2031,12 @@ class HalamanRepository(
                         },
                         lastFetchState = liveOutcome.fetchState.name,
                         needsWebViewFallback = liveOutcome.needsWebViewFallback,
-                        lastRefreshFailed = false
+                        lastRefreshFailed = false,
+                        parserVersion = if (!preserveRicherExisting && isValidatedHealthy) {
+                            CURRENT_CHAPTER_PARSER_VERSION
+                        } else {
+                            existingMeta?.parserVersion ?: 0
+                        }
                     )
                 )
             }
@@ -2018,7 +2064,8 @@ class HalamanRepository(
                     isConfirmedComplete = existingMeta?.isConfirmedComplete ?: false,
                     lastFetchState = liveOutcome.fetchState.name,
                     needsWebViewFallback = liveOutcome.needsWebViewFallback,
-                    lastRefreshFailed = liveOutcome.fetchState != SourceFetchState.EMPTY
+                    lastRefreshFailed = liveOutcome.fetchState != SourceFetchState.EMPTY,
+                    parserVersion = existingMeta?.parserVersion ?: 0
                 )
             )
         }
@@ -2106,6 +2153,36 @@ class HalamanRepository(
                     return ChapterPagesResult(pages = pages, status = ChapterAccessStatus.OK)
                 }
             }
+        }
+
+        val isMangaDexExternalRedirect =
+            chapter.sourceName.contains("MangaDex", ignoreCase = true) &&
+                chapter.externalUrl.startsWith("http", ignoreCase = true) &&
+                !chapter.externalUrl.contains("mangadex.org", ignoreCase = true) &&
+                chapter.coinPrice <= 0 &&
+                chapter.unlockAtMillis <= System.currentTimeMillis()
+
+        if (isMangaDexExternalRedirect) {
+            return ChapterPagesResult(
+                pages = emptyList(),
+                status = ChapterAccessStatus.EMPTY,
+                message = "Bab ini dialihkan ke situs resmi eksternal. Gunakan Mode WebView untuk membaca."
+            )
+        }
+
+        val isMangaDexExternalRedirect =
+            chapter.sourceName.contains("MangaDex", ignoreCase = true) &&
+                chapter.externalUrl.startsWith("http", ignoreCase = true) &&
+                !chapter.externalUrl.contains("mangadex.org", ignoreCase = true) &&
+                chapter.coinPrice <= 0 &&
+                chapter.unlockAtMillis <= System.currentTimeMillis()
+
+        if (isMangaDexExternalRedirect) {
+            return ChapterPagesResult(
+                pages = emptyList(),
+                status = ChapterAccessStatus.EMPTY,
+                message = "Bab ini dialihkan ke situs resmi eksternal. Gunakan Mode WebView untuk membaca."
+            )
         }
 
         if (chapter.isLocked) {

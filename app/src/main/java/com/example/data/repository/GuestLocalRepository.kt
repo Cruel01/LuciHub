@@ -340,7 +340,8 @@ class GuestLocalRepository(
         coverUrl: String? = null,
         coverRefererUrl: String? = null,
         status: ManhwaStatus? = null,
-        allowReplaceCover: Boolean = false
+        allowReplaceCover: Boolean = false,
+        expectedOldCoverUrl: String? = null
     ): Result<Unit> = try {
         val validNewCover = coverUrl?.trim()?.takeIf {
             it.startsWith("https://", ignoreCase = true) || it.startsWith("http://", ignoreCase = true)
@@ -353,12 +354,17 @@ class GuestLocalRepository(
         if (existing != null) {
             val nextSyn = synopsis?.trim().takeIf { !it.isNullOrBlank() } ?: existing.synopsis
             val nextCh = totalChapters?.takeIf { it > 0L && it >= existing.totalChapters } ?: existing.totalChapters
-            val nextCover = if (validNewCover != null && (existing.coverUrl.isBlank() || allowReplaceCover)) {
+            val canReplaceExistingCover = shouldAllowCoverOverwrite(
+                currentStoredCover = existing.coverUrl,
+                expectedOldCoverUrl = expectedOldCoverUrl,
+                allowReplaceCover = allowReplaceCover
+            )
+            val nextCover = if (validNewCover != null && canReplaceExistingCover && validNewCover != existing.coverUrl) {
                 validNewCover
             } else {
                 existing.coverUrl
             }
-            val nextRef = if (validNewRef.isNotBlank() && (existing.coverRefererUrl.isBlank() || (allowReplaceCover && nextCover != existing.coverUrl))) {
+            val nextRef = if (validNewRef.isNotBlank() && (existing.coverRefererUrl.isBlank() || (canReplaceExistingCover && nextCover != existing.coverUrl))) {
                 validNewRef
             } else {
                 existing.coverRefererUrl
@@ -388,12 +394,26 @@ class GuestLocalRepository(
             }
         }
         if (validNewCover != null) {
-            if (allowReplaceCover) {
+            val curResume = offlineDao.getResumePosition(manhwaId)
+            if (curResume != null &&
+                shouldAllowCoverOverwrite(curResume.coverUrl, expectedOldCoverUrl, allowReplaceCover) &&
+                validNewCover != curResume.coverUrl
+            ) {
                 offlineDao.replaceResumeCover(manhwaId, validNewCover, validNewRef)
-                guestDao.replaceBookmarksCover(manhwaId, validNewCover, validNewRef)
-            } else {
-                offlineDao.backfillResumeCoverIfEmpty(manhwaId, validNewCover, validNewRef)
-                guestDao.backfillBookmarksCoverIfEmpty(manhwaId, validNewCover, validNewRef)
+            }
+            val bookmarks = guestDao.getBookmarksForManhwa(manhwaId)
+            for (bm in bookmarks) {
+                if (shouldAllowCoverOverwrite(bm.coverUrl, expectedOldCoverUrl, allowReplaceCover) &&
+                    validNewCover != bm.coverUrl
+                ) {
+                    guestDao.upsertBookmark(
+                        bm.copy(
+                            coverUrl = validNewCover,
+                            coverRefererUrl = validNewRef.ifBlank { bm.coverRefererUrl },
+                            updatedAt = System.currentTimeMillis()
+                        )
+                    )
+                }
             }
         }
         Result.success(Unit)
@@ -700,14 +720,16 @@ class GuestLocalRepository(
             }
             val latest = chapters.firstOrNull()
             val recentSummary = chapters.take(3).joinToString("||") { ch ->
-                "${ch.title}::${ch.publishedAtMillis.takeIf { it > 0L } ?: System.currentTimeMillis()}"
+                "${ch.title}::${ch.publishedAtMillis}"
             }
             guestDao.upsertManhwa(
                 current.copy(
                     totalChapters = maxOf(current.totalChapters, chapters.size.toLong()),
                     latestChapterLabel = (latest?.title ?: current.latestChapterLabel).take(80),
                     recentChaptersSummary = recentSummary.ifBlank { current.recentChaptersSummary }.take(400),
-                    lastUpdatedMillis = latest?.publishedAtMillis?.takeIf { it > 0L } ?: System.currentTimeMillis(),
+                    lastUpdatedMillis = latest?.publishedAtMillis?.takeIf { it > 0L }
+                        ?: current.lastUpdatedMillis.takeIf { it > 0L }
+                        ?: System.currentTimeMillis(),
                     updatedAt = System.currentTimeMillis()
                 )
             )

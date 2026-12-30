@@ -3,6 +3,7 @@ package com.example.ui.screens
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -812,14 +813,14 @@ internal fun ReaderWebViewFallback(
     val uriHandler = LocalUriHandler.current
     var loadProgress by remember(chapterUrl) { mutableIntStateOf(0) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var renderProcessGone by remember(chapterUrl) { mutableStateOf(false) }
+    var reloadNonce by remember(chapterUrl) { mutableIntStateOf(0) }
 
-    DisposableEffect(Unit) {
+    DisposableEffect(reloadNonce) {
         onDispose {
-            webViewRef?.apply {
-                stopLoading()
-                destroy()
-            }
+            val ref = webViewRef
             webViewRef = null
+            WebViewRequestFilter.disposeDeadWebView(ref)
         }
     }
 
@@ -863,7 +864,14 @@ internal fun ReaderWebViewFallback(
                     )
                 }
                 IconButton(
-                    onClick = { webViewRef?.reload() },
+                    onClick = {
+                        if (renderProcessGone || webViewRef == null) {
+                            renderProcessGone = false
+                            reloadNonce++
+                        } else {
+                            webViewRef?.reload()
+                        }
+                    },
                     modifier = Modifier.testTag("reader_webview_reload_button")
                 ) {
                     Icon(Icons.Rounded.Refresh, contentDescription = "Muat ulang halaman")
@@ -894,68 +902,120 @@ internal fun ReaderWebViewFallback(
             )
         }
 
-        AndroidView(
-            factory = { ctx ->
-                WebView(ctx).apply {
-                    settings.javaScriptEnabled = true
-                    settings.domStorageEnabled = true
-                    settings.useWideViewPort = true
-                    settings.loadWithOverviewMode = true
-                    settings.builtInZoomControls = true
-                    settings.displayZoomControls = false
-                    settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                    settings.userAgentString = READER_WEBVIEW_USER_AGENT
-                    CookieManager.getInstance().setAcceptCookie(true)
-                    CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
-                    webChromeClient = object : WebChromeClient() {
-                        override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                            loadProgress = newProgress
-                        }
+        if (renderProcessGone) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(24.dp),
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text(
+                    text = "Mode WebView dihentikan sistem untuk menghemat memori.",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onBackground
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(
+                        onClick = {
+                            renderProcessGone = false
+                            reloadNonce++
+                        },
+                        shape = RoundedCornerShape(50.dp),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("reader_webview_recover_button")
+                    ) {
+                        Text("Muat Ulang")
                     }
-                    webViewClient = object : WebViewClient() {
-                        override fun shouldInterceptRequest(
-                            view: WebView?,
-                            request: WebResourceRequest?
-                        ): WebResourceResponse? {
-                            val reqUrl = request?.url?.toString().orEmpty()
-                            return if (WebViewRequestFilter.shouldBlockRequest(reqUrl, headlessMode = false)) {
-                                WebViewRequestFilter.emptyBlockedResponse()
-                            } else {
-                                null
+                    OutlinedButton(
+                        onClick = onExitWebView,
+                        shape = RoundedCornerShape(50.dp),
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    ) {
+                        Text("Kembali ke Panel")
+                    }
+                }
+            }
+        } else {
+            androidx.compose.runtime.key(reloadNonce) {
+                AndroidView(
+                    factory = { ctx ->
+                        WebView(ctx).apply {
+                            settings.javaScriptEnabled = true
+                            settings.domStorageEnabled = true
+                            settings.useWideViewPort = true
+                            settings.loadWithOverviewMode = true
+                            settings.builtInZoomControls = true
+                            settings.displayZoomControls = false
+                            settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                            settings.userAgentString = READER_WEBVIEW_USER_AGENT
+                            CookieManager.getInstance().setAcceptCookie(true)
+                            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                            webChromeClient = object : WebChromeClient() {
+                                override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                                    loadProgress = newProgress
+                                }
                             }
-                        }
+                            webViewClient = object : WebViewClient() {
+                                override fun shouldInterceptRequest(
+                                    view: WebView?,
+                                    request: WebResourceRequest?
+                                ): WebResourceResponse? {
+                                    val reqUrl = request?.url?.toString().orEmpty()
+                                    return if (WebViewRequestFilter.shouldBlockRequest(reqUrl, headlessMode = false)) {
+                                        WebViewRequestFilter.emptyBlockedResponse()
+                                    } else {
+                                        null
+                                    }
+                                }
 
-                        override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                            loadProgress = 10
-                        }
+                                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                                    loadProgress = 10
+                                }
 
-                        override fun onPageCommitVisible(view: WebView?, url: String?) {
-                            view?.evaluateJavascript(WebViewRequestFilter.READER_CLEANUP_CSS_JS, null)
-                        }
+                                override fun onPageCommitVisible(view: WebView?, url: String?) {
+                                    view?.evaluateJavascript(WebViewRequestFilter.READER_CLEANUP_CSS_JS, null)
+                                }
 
-                        override fun onPageFinished(view: WebView?, url: String?) {
-                            loadProgress = 100
-                            view?.evaluateJavascript(WebViewRequestFilter.READER_CLEANUP_CSS_JS, null)
-                            WebViewCookieBridge.flushCookies()
-                        }
+                                override fun onPageFinished(view: WebView?, url: String?) {
+                                    loadProgress = 100
+                                    view?.evaluateJavascript(WebViewRequestFilter.READER_CLEANUP_CSS_JS, null)
+                                    WebViewCookieBridge.flushCookies()
+                                }
 
-                        override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                            val targetUrl = request?.url?.toString().orEmpty()
-                            return !targetUrl.startsWith("https://", ignoreCase = true) &&
-                                !targetUrl.startsWith("http://", ignoreCase = true)
+                                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                                    val targetUrl = request?.url?.toString().orEmpty()
+                                    return !targetUrl.startsWith("https://", ignoreCase = true) &&
+                                        !targetUrl.startsWith("http://", ignoreCase = true)
+                                }
+
+                                override fun onRenderProcessGone(
+                                    view: WebView?,
+                                    detail: RenderProcessGoneDetail?
+                                ): Boolean {
+                                    val deadView = view ?: webViewRef
+                                    webViewRef = null
+                                    WebViewRequestFilter.disposeDeadWebView(deadView)
+                                    loadProgress = 0
+                                    renderProcessGone = true
+                                    return true
+                                }
+                            }
+                            loadUrl(chapterUrl)
+                            webViewRef = this
                         }
-                    }
-                    loadUrl(chapterUrl)
-                    webViewRef = this
-                }
-            },
-            update = { webView ->
-                webViewRef = webView
-                if (webView.url != chapterUrl && chapterUrl.startsWith("http")) {
-                    webView.loadUrl(chapterUrl)
-                }
-            },
-            modifier = Modifier.fillMaxSize()
-        )
+                    },
+                    update = { webView ->
+                        webViewRef = webView
+                        if (webView.url != chapterUrl && chapterUrl.startsWith("http")) {
+                            webView.loadUrl(chapterUrl)
+                        }
+                    },
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+        }
     }
 }

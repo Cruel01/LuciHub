@@ -370,7 +370,9 @@ fun ManhwaCoverImage(
                     imageUrl = normalizedCoverUrl,
                     sourceOrChapterUrl = refererUrl,
                     preferCompactRgb565 = true,
-                    headerTier = currentTier
+                    headerTier = currentTier,
+                    maxWidthPx = 480,
+                    maxHeightPx = 720
                 )
             }
             if (!loadedSuccess) {

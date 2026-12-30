@@ -197,27 +197,7 @@ class MultiSourceFetcher(
         else -> "${e::class.java.simpleName}: ${e.localizedMessage?.take(140) ?: "error jaringan"}"
     }
 
-    private fun parseIsoTimestamp(raw: String): Long {
-        if (raw.isBlank()) return 0L
-        val patterns = listOf(
-            "yyyy-MM-dd'T'HH:mm:ssXXX",
-            "yyyy-MM-dd'T'HH:mm:ss.SSSXXX",
-            "yyyy-MM-dd'T'HH:mm:ss'Z'",
-            "yyyy-MM-dd HH:mm:ss",
-            "EEE, dd MMM yyyy HH:mm:ss Z"
-        )
-        for (pattern in patterns) {
-            try {
-                val fmt = SimpleDateFormat(pattern, Locale.US).apply {
-                    timeZone = TimeZone.getTimeZone("UTC")
-                }
-                val parsed = fmt.parse(raw)
-                if (parsed != null) return parsed.time
-            } catch (_: Exception) {
-            }
-        }
-        return 0L
-    }
+    private fun parseIsoTimestamp(raw: String): Long = parseFlexibleTimestamp(raw)
 
     private data class HttpResponseSnapshot(
         val code: Int,
@@ -3583,7 +3563,7 @@ class MultiSourceFetcher(
                             languageCode = lang,
                             publishedAtMillis = pubMs,
                             thumbnailUrl = seriesCoverUrl,
-                            isLocked = isFutureRelease,
+                            isLocked = isFutureRelease || isExternalRedirect,
                             unlockAtMillis = if (isFutureRelease) pubMs else 0L,
                             lockReason = when {
                                 isFutureRelease -> "Belum dirilis"
@@ -3763,7 +3743,7 @@ class MultiSourceFetcher(
                 val resolvedPubMs = when {
                     pubMs > 0L -> pubMs
                     parsedRelMs > 0L -> parsedRelMs
-                    else -> System.currentTimeMillis()
+                    else -> 0L
                 }
                 val id = rawId.trim().takeIf { it.isNotBlank() && !it.equals("null", true) }
                     ?: "web_${manhwaId}_$numDisplay".replace(".", "_")
@@ -3784,22 +3764,109 @@ class MultiSourceFetcher(
                     lockReason = lockInfo.reason
                 )
                 val existing = found[num]
-                if (existing == null ||
-                    (existing.id.startsWith("web_") && !id.startsWith("web_")) ||
-                    (existing.title.length < finalTitle.length && !finalTitle.startsWith("Bab ") && !finalTitle.startsWith("Chapter ")) ||
-                    (!existing.isLocked && candidate.isLocked)
-                ) {
-                    val merged = if (existing != null && existing.isLocked && !candidate.isLocked && !lockInfo.explicitlyUnlocked) {
-                        candidate.copy(
-                            isLocked = true,
-                            coinPrice = existing.coinPrice.takeIf { it > 0 } ?: candidate.coinPrice,
-                            unlockAtMillis = existing.unlockAtMillis.takeIf { it > 0L } ?: candidate.unlockAtMillis,
-                            lockReason = existing.lockReason.ifBlank { candidate.lockReason }
-                        )
+                if (existing == null) {
+                    found[num] = candidate
+                } else {
+                    val preferNewId = existing.id.startsWith("web_") && !id.startsWith("web_")
+                    val preferNewTitle = existing.title.length < finalTitle.length &&
+                        !finalTitle.startsWith("Bab ") && !finalTitle.startsWith("Chapter ")
+                    val shouldLock = if (lockInfo.explicitlyUnlocked) {
+                        false
                     } else {
-                        candidate
+                        existing.isLocked || candidate.isLocked
                     }
-                    found[num] = merged
+                    val bestPublished = when {
+                        existing.publishedAtMillis > 0L -> existing.publishedAtMillis
+                        candidate.publishedAtMillis > 0L -> candidate.publishedAtMillis
+                        else -> 0L
+                    }
+                    val mergedCoin = maxOf(existing.coinPrice, candidate.coinPrice)
+                    val mergedUnlock = maxOf(existing.unlockAtMillis, candidate.unlockAtMillis)
+                    val mergedReason = when {
+                        !shouldLock -> ""
+                        candidate.isLocked && candidate.lockReason.isNotBlank() &&
+                            (candidate.coinPrice >= existing.coinPrice || existing.lockReason.isBlank()) -> candidate.lockReason
+                        existing.lockReason.isNotBlank() -> existing.lockReason
+                        else -> candidate.lockReason
+                    }
+                    found[num] = existing.copy(
+                        id = if (preferNewId) candidate.id else existing.id,
+                        title = if (preferNewTitle) candidate.title else existing.title,
+                        externalUrl = if (candidate.externalUrl.startsWith("http") &&
+                            (!existing.externalUrl.startsWith("http") || preferNewId)
+                        ) candidate.externalUrl else existing.externalUrl,
+                        publishedAtMillis = bestPublished,
+                        isLocked = shouldLock,
+                        coinPrice = if (shouldLock) mergedCoin else 0,
+                        unlockAtMillis = if (shouldLock) mergedUnlock else 0L,
+                        lockReason = mergedReason
+                    )
+                }
+            }
+
+            fun extractChaptersFromHtmlAnchors(rawHtml: String, targetOrigin: String) {
+                val strippedHtml = stripHtmlChrome(rawHtml, stripSvg = false).first.first
+                val anchorRx = Regex(
+                    """<a\b[^>]*href=["']([^"']*?(?:chapter|ch|bab)[-_/\s]?\d+(?:\.\d+)?[^"'?#]*)["'][^>]*>(.*?)</a>""",
+                    setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+                )
+                val timeDatetimeRx = Regex("""<time\b[^>]*\bdatetime=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                val humanDateRx = Regex(
+                    """\b(\d{4}-\d{2}-\d{2}|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2},?\s+\d{4}|\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{4})\b""",
+                    RegexOption.IGNORE_CASE
+                )
+                anchorRx.findAll(strippedHtml).forEach { m ->
+                    val rawHref = m.groupValues[1].trim()
+                    val fullHref = when {
+                        rawHref.startsWith("http") -> rawHref
+                        rawHref.startsWith("//") -> "https:$rawHref"
+                        rawHref.startsWith("/") -> "$targetOrigin$rawHref"
+                        else -> "$targetOrigin/$rawHref"
+                    }
+                    if (!ContentQualityScorer.isChapterUrlBelongingToSeries(fullHref, canonicalSeriesUrl, rawSeriesSlug)) {
+                        return@forEach
+                    }
+                    val numStr = numRx.find(rawHref)?.groupValues?.getOrNull(1) ?: return@forEach
+                    val num = numStr.toDoubleOrNull() ?: return@forEach
+                    val innerHtml = m.groupValues[2]
+                    val plainInner = decodeHtmlEntities(innerHtml.replace(Regex("<[^>]+>"), " "))
+                        .replace(Regex("""\s+"""), " ")
+                        .trim()
+
+                    val prevCloseA = strippedHtml.lastIndexOf("</a>", m.range.first, ignoreCase = true)
+                        .let { if (it >= 0) it + 4 else 0 }
+                    val prevLi = strippedHtml.lastIndexOf("<li", m.range.first, ignoreCase = true)
+                    val searchFloor = maxOf(prevCloseA, m.range.first - 220).coerceAtLeast(0)
+                    val rowStart = if (prevLi >= searchFloor) prevLi else maxOf(prevCloseA, m.range.first - 80).coerceAtLeast(0)
+                    val nextOpenA = strippedHtml.indexOf("<a", m.range.last + 1, ignoreCase = true)
+                        .let { if (it >= 0) it else strippedHtml.length }
+                    val nextCloseLi = strippedHtml.indexOf("</li>", m.range.last + 1, ignoreCase = true)
+                        .let { if (it >= 0) it + 5 else strippedHtml.length }
+                    val rowEnd = minOf(nextOpenA, nextCloseLi, m.range.last + 260).coerceAtMost(strippedHtml.length)
+                    val rowHtml = strippedHtml.substring(
+                        rowStart.coerceAtMost(m.range.first),
+                        rowEnd.coerceAtLeast(m.range.last + 1)
+                    )
+                    val plainRow = decodeHtmlEntities(rowHtml.replace(Regex("<[^>]+>"), " "))
+                        .replace(Regex("""\s+"""), " ")
+                        .trim()
+
+                    val (cleanedTitle, relMsInner) = cleanChapterSubtitleAndTimestamp(plainInner)
+                    val timeAttrMs = timeDatetimeRx.find(rowHtml)?.groupValues?.getOrNull(1)
+                        ?.let(::parseFlexibleTimestamp) ?: 0L
+                    val rowRelMs = if (relMsInner > 0L) {
+                        relMsInner
+                    } else {
+                        cleanChapterSubtitleAndTimestamp(plainRow).second
+                            .takeIf { it > 0L }
+                            ?: humanDateRx.find(plainRow)?.groupValues?.getOrNull(1)
+                                ?.let(::parseFlexibleTimestamp)
+                            ?: 0L
+                    }
+                    val finalPubMs = timeAttrMs.takeIf { it > 0L } ?: rowRelMs
+                    val safeTitle = if (cleanedTitle.length in 3..80) cleanedTitle else ""
+                    val htmlLock = detectHtmlChapterLock(rowHtml, "$plainInner $plainRow")
+                    upsertChapter(num, "", safeTitle, fullHref, finalPubMs, htmlLock)
                 }
             }
 
@@ -3828,12 +3895,7 @@ class MultiSourceFetcher(
                     val href = buildChapterHref(slug, numDisplay)
                     val chTitle = optCleanString(ch, "chapter_title")
                         .ifBlank { name }
-                    val pubMs = parseIsoTimestamp(
-                        optCleanString(ch, "created_at")
-                            .ifBlank { optCleanString(ch, "createdAt") }
-                            .ifBlank { optCleanString(ch, "published_at") }
-                            .ifBlank { optCleanString(ch, "updated_at") }
-                    )
+                    val pubMs = extractChapterTimestampFromJson(ch)
                     val chId = optCleanString(ch, "id").takeIf { it.isNotBlank() }
                         ?.let { "api_${manhwaId}_$it" } ?: ""
                     val lockInfo = detectChapterLock(
@@ -4065,10 +4127,7 @@ class MultiSourceFetcher(
                                     val chTitle = optCleanString(ch, "title").ifBlank { optCleanString(ch, "name") }
                                         .replace(Regex("""^\{([^}]+)\}$"""), "($1)")
                                         .trim()
-                                    val pubMs = parseIsoTimestamp(
-                                        optCleanString(ch, "published_at")
-                                            .ifBlank { optCleanString(ch, "created_at") }
-                                    )
+                                    val pubMs = extractChapterTimestampFromJson(ch)
                                     val chId = optCleanString(ch, "id").takeIf { it.isNotBlank() }
                                         ?.let { "asura_${manhwaId}_$it" } ?: ""
                                     val lockInfo = detectChapterLock(
@@ -4269,33 +4328,7 @@ class MultiSourceFetcher(
                         }
                     }
 
-                    val sanitizedSeriesHtml = sanitizeReaderHtml(html).first
-                    val anchorRx = Regex(
-                        """<a\b[^>]*href=["']([^"']*?(?:chapter|ch|bab)[-_/\s]?\d+(?:\.\d+)?[^"'?#]*)["'][^>]*>(.*?)</a>""",
-                        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
-                    )
-                    anchorRx.findAll(sanitizedSeriesHtml).forEach { m ->
-                        val rawHref = m.groupValues[1].trim()
-                        val fullHref = when {
-                            rawHref.startsWith("http") -> rawHref
-                            rawHref.startsWith("//") -> "https:$rawHref"
-                            rawHref.startsWith("/") -> "$targetOrigin$rawHref"
-                            else -> "$targetOrigin/$rawHref"
-                        }
-                        if (!ContentQualityScorer.isChapterUrlBelongingToSeries(fullHref, canonicalSeriesUrl, rawSeriesSlug)) {
-                            return@forEach
-                        }
-                        val numStr = numRx.find(rawHref)?.groupValues?.getOrNull(1) ?: return@forEach
-                        val num = numStr.toDoubleOrNull() ?: return@forEach
-                        val innerHtml = m.groupValues[2]
-                        val plainInner = decodeHtmlEntities(innerHtml.replace(Regex("<[^>]+>"), " "))
-                            .replace(Regex("""\s+"""), " ")
-                            .trim()
-                        val (cleanedTitle, relMs) = cleanChapterSubtitleAndTimestamp(plainInner)
-                        val safeTitle = if (cleanedTitle.length in 3..80) cleanedTitle else ""
-                        val htmlLock = detectHtmlChapterLock(m.value, plainInner)
-                        upsertChapter(num, "", safeTitle, fullHref, relMs, htmlLock)
-                    }
+                    extractChaptersFromHtmlAnchors(html, targetOrigin)
 
                     val chObjRx = Regex(
                         """"(?:chapter_slug|slug)"\s*:\s*"((?:chapter|ch)[-_]?\d+(?:\.\d+)?[^"]*)"""",
@@ -4306,7 +4339,28 @@ class MultiSourceFetcher(
                         val numStr = numRx.find(slug)?.groupValues?.getOrNull(1) ?: return@forEach
                         val num = numStr.toDoubleOrNull() ?: return@forEach
                         val numDisplay = if (num % 1.0 == 0.0) num.toInt().toString() else num.toString()
-                        upsertChapter(num, "", "", buildChapterHref(slug, numDisplay), 0L)
+                        val chJson = extractEnclosingJsonObject(unescaped, m.range.first)
+                        if (chJson != null) {
+                            val objSeriesId = optCleanString(chJson, "series_id")
+                                .ifBlank { optCleanString(chJson, "seriesId") }
+                                .ifBlank { optCleanString(chJson, "postId") }
+                            if (discoveredSeriesId.isNotBlank() && objSeriesId.isNotBlank() && objSeriesId != discoveredSeriesId) {
+                                return@forEach
+                            }
+                        }
+                        val rscLock = chJson?.let { detectChapterLock(it, dateParser = ::parseFlexibleTimestamp) }
+                            ?: ChapterLockInfo()
+                        val rscPubMs = chJson?.let(::extractChapterTimestampFromJson) ?: 0L
+                        val rscTitle = chJson?.let {
+                            optCleanString(it, "chapter_title")
+                                .ifBlank { optCleanString(it, "chapter_name") }
+                                .ifBlank { optCleanString(it, "title") }
+                                .ifBlank { optCleanString(it, "name") }
+                        }.orEmpty()
+                        val rscId = chJson?.let {
+                            optCleanString(it, "id").takeIf { id -> id.isNotBlank() }?.let { id -> "rsc_${manhwaId}_$id" }
+                        }.orEmpty()
+                        upsertChapter(num, rscId, rscTitle, buildChapterHref(slug, numDisplay), rscPubMs, rscLock)
                     }
 
                     // WP-Madara AJAX chapters POST fallback when HTML still shows partial/empty list
@@ -4317,27 +4371,7 @@ class MultiSourceFetcher(
                         runCatching {
                             val ajaxResp = executePostEmpty("${pageTargetUrl.trimEnd('/')}/ajax/chapters/", referer = pageTargetUrl)
                             if (ajaxResp.code in 200..299 && ajaxResp.body.isNotBlank()) {
-                                anchorRx.findAll(sanitizeReaderHtml(ajaxResp.body).first).forEach { m ->
-                                    val rawHref = m.groupValues[1].trim()
-                                    val fullHref = when {
-                                        rawHref.startsWith("http") -> rawHref
-                                        rawHref.startsWith("//") -> "https:$rawHref"
-                                        rawHref.startsWith("/") -> "$targetOrigin$rawHref"
-                                        else -> "$targetOrigin/$rawHref"
-                                    }
-                                    if (!ContentQualityScorer.isChapterUrlBelongingToSeries(fullHref, canonicalSeriesUrl, rawSeriesSlug)) {
-                                        return@forEach
-                                    }
-                                    val numStr = numRx.find(rawHref)?.groupValues?.getOrNull(1) ?: return@forEach
-                                    val num = numStr.toDoubleOrNull() ?: return@forEach
-                                    val innerHtml = m.groupValues[2]
-                                    val plainInner = decodeHtmlEntities(innerHtml.replace(Regex("<[^>]+>"), " "))
-                                        .replace(Regex("""\s+"""), " ")
-                                        .trim()
-                                    val (cleanedTitle, relMs) = cleanChapterSubtitleAndTimestamp(plainInner)
-                                    val htmlLock = detectHtmlChapterLock(m.value, plainInner)
-                                    upsertChapter(num, "", cleanedTitle.takeIf { it.length in 3..80 }.orEmpty(), fullHref, relMs, htmlLock)
-                                }
+                                extractChaptersFromHtmlAnchors(ajaxResp.body, targetOrigin)
                             }
                         }
                     }
@@ -4373,32 +4407,7 @@ class MultiSourceFetcher(
                         }
                     }
                     if (snap.renderedHtml.isNotBlank()) {
-                        val sanitizedDom = sanitizeReaderHtml(snap.renderedHtml).first
-                        val anchorRx = Regex(
-                            """<a\b[^>]*href=["']([^"']*?(?:chapter|ch|bab)[-_/\s]?\d+(?:\.\d+)?[^"'?#]*)["'][^>]*>(.*?)</a>""",
-                            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
-                        )
-                        anchorRx.findAll(sanitizedDom).forEach { m ->
-                            val rawHref = m.groupValues[1].trim()
-                            val fullHref = when {
-                                rawHref.startsWith("http") -> rawHref
-                                rawHref.startsWith("//") -> "https:$rawHref"
-                                rawHref.startsWith("/") -> "$origin$rawHref"
-                                else -> "$origin/$rawHref"
-                            }
-                            if (!ContentQualityScorer.isChapterUrlBelongingToSeries(fullHref, canonicalSeriesUrl, rawSeriesSlug)) {
-                                return@forEach
-                            }
-                            val numStr = numRx.find(rawHref)?.groupValues?.getOrNull(1) ?: return@forEach
-                            val num = numStr.toDoubleOrNull() ?: return@forEach
-                            val innerHtml = m.groupValues[2]
-                            val plainInner = decodeHtmlEntities(innerHtml.replace(Regex("<[^>]+>"), " "))
-                                .replace(Regex("""\s+"""), " ")
-                                .trim()
-                            val (cleanedTitle, relMs) = cleanChapterSubtitleAndTimestamp(plainInner)
-                            val htmlLock = detectHtmlChapterLock(m.value, plainInner)
-                            upsertChapter(num, "", cleanedTitle.takeIf { it.length in 3..80 }.orEmpty(), fullHref, relMs, htmlLock)
-                        }
+                        extractChaptersFromHtmlAnchors(snap.renderedHtml, origin)
                     }
                 }
             }
@@ -5742,11 +5751,155 @@ internal fun hasPaywallSignal(text: String, visibleOnly: Boolean = false): Boole
     return rx.containsMatchIn(text)
 }
 
+internal fun parseFlexibleTimestamp(raw: String): Long {
+    val trimmed = raw.trim()
+    if (trimmed.isBlank() || trimmed.equals("null", ignoreCase = true)) return 0L
+
+    if (Regex("""^\d{13}$""").matches(trimmed)) {
+        val ms = trimmed.toLongOrNull() ?: 0L
+        if (ms > 946_684_800_000L) return ms
+    }
+    if (Regex("""^\d{10}$""").matches(trimmed)) {
+        val sec = trimmed.toLongOrNull() ?: 0L
+        if (sec > 946_684_800L) return sec * 1000L
+    }
+
+    // Normalize microsecond/nanosecond fractions (e.g. .123456Z or .5+07:00) to 3-digit millis
+    val normalizedFrac = trimmed.replace(
+        Regex("""\.(\d+)(?=(?:Z|[+-]\d{2}:?\d{2})?$)""", RegexOption.IGNORE_CASE)
+    ) { m ->
+        val digits = m.groupValues[1]
+        "." + digits.take(3).padEnd(3, '0')
+    }
+    // Normalize space-separated ISO offset (`2026-01-15 10:20:30+00:00`) -> `T`
+    val normalizedIso = normalizedFrac.replace(
+        Regex("""^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})"""),
+        "$1T$2"
+    )
+
+    val patterns = listOf(
+        "yyyy-MM-dd'T'HH:mm:ss.SSSXXX",
+        "yyyy-MM-dd'T'HH:mm:ssXXX",
+        "yyyy-MM-dd'T'HH:mm:ss.SSSZ",
+        "yyyy-MM-dd'T'HH:mm:ssZ",
+        "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+        "yyyy-MM-dd'T'HH:mm:ss'Z'",
+        "yyyy-MM-dd'T'HH:mm:ss.SSS",
+        "yyyy-MM-dd'T'HH:mm:ss",
+        "yyyy-MM-dd HH:mm:ss",
+        "yyyy-MM-dd",
+        "EEE, dd MMM yyyy HH:mm:ss Z",
+        "MMM d, yyyy",
+        "MMMM d, yyyy",
+        "d MMM yyyy",
+        "d MMMM yyyy"
+    )
+    for (pattern in patterns) {
+        try {
+            val fmt = SimpleDateFormat(pattern, Locale.US).apply {
+                isLenient = false
+                timeZone = TimeZone.getTimeZone("UTC")
+            }
+            val parsed = fmt.parse(normalizedIso)
+            if (parsed != null && parsed.time > 0L) return parsed.time
+        } catch (_: Exception) {
+        }
+    }
+    return 0L
+}
+
+internal fun extractChapterTimestampFromJson(obj: JSONObject?): Long {
+    if (obj == null) return 0L
+    val keys = listOf(
+        "published_at", "publishedAt", "publish_at", "publishAt",
+        "release_date", "releaseDate", "released_at", "releasedAt",
+        "created_at", "createdAt", "updated_at", "updatedAt",
+        "date", "humanDate", "human_date", "time_ago", "timeAgo"
+    )
+    for (key in keys) {
+        if (!obj.has(key) || obj.isNull(key)) continue
+        val rawVal = obj.opt(key)
+        when (rawVal) {
+            is Number -> {
+                val n = rawVal.toLong()
+                if (n > 946_684_800_000L) return n
+                if (n in 946_684_800L..9_999_999_999L) return n * 1000L
+            }
+            is String -> {
+                val clean = decodeHtmlEntities(rawVal).trim()
+                if (clean.isBlank() || clean.equals("null", ignoreCase = true)) continue
+                val ts = parseFlexibleTimestamp(clean)
+                    .takeIf { it > 0L }
+                    ?: cleanChapterSubtitleAndTimestamp(clean).second
+                if (ts > 0L) return ts
+            }
+        }
+    }
+    return 0L
+}
+
+internal fun extractEnclosingJsonObject(text: String, pos: Int): JSONObject? {
+    if (text.isBlank() || pos !in text.indices) return null
+    val minStart = (pos - 1200).coerceAtLeast(0)
+    var braceBalance = 0
+    var inStr = false
+    var objStart = -1
+    var i = if (text[pos] == '"') pos - 1 else pos
+    while (i >= minStart) {
+        val c = text[i]
+        val escaped = i > 0 && text[i - 1] == '\\' && !(i > 1 && text[i - 2] == '\\')
+        if (c == '"' && !escaped) {
+            inStr = !inStr
+        } else if (!inStr) {
+            if (c == '}') {
+                braceBalance++
+            } else if (c == '{') {
+                if (braceBalance == 0) {
+                    objStart = i
+                    break
+                }
+                braceBalance--
+            }
+        }
+        i--
+    }
+    if (objStart < 0) return null
+    val maxEnd = (objStart + 1800).coerceAtMost(text.length)
+    var depth = 0
+    inStr = false
+    var esc = false
+    for (j in objStart until maxEnd) {
+        val c = text[j]
+        if (inStr) {
+            if (esc) {
+                esc = false
+            } else if (c == '\\') {
+                esc = true
+            } else if (c == '"') {
+                inStr = false
+            }
+        } else {
+            when (c) {
+                '"' -> inStr = true
+                '{' -> depth++
+                '}' -> {
+                    depth--
+                    if (depth == 0) {
+                        val candidate = text.substring(objStart, j + 1)
+                        return runCatching { JSONObject(candidate) }.getOrNull()
+                    }
+                }
+            }
+        }
+    }
+    return null
+}
+
 internal fun detectChapterLock(
     obj: JSONObject,
     defaultLocked: Boolean = false,
     nowMs: Long = System.currentTimeMillis(),
-    dateParser: (String) -> Long = { 0L }
+    dateParser: (String) -> Long = ::parseFlexibleTimestamp
 ): ChapterLockInfo {
     fun optBool(vararg keys: String): Boolean? {
         for (k in keys) {
@@ -5779,38 +5932,77 @@ internal fun detectChapterLock(
     }
 
     val explicitUnlock = (optBool("unlocked", "is_unlocked", "isUnlocked", "is_purchased", "isPurchased") == true) ||
-        (optBool("has_access", "hasAccess") == true)
+        (optBool("has_access", "hasAccess", "can_read", "canRead") == true)
     if (explicitUnlock) {
         return ChapterLockInfo(isLocked = false, explicitlyUnlocked = true)
     }
 
-    val price = optPositiveInt("price", "coin_price", "coinPrice", "coins", "cost", "unlock_price", "unlockPrice")
+    val price = optPositiveInt(
+        "price", "coin_price", "coinPrice", "coins", "coin", "cost",
+        "unlock_price", "unlockPrice", "required_coins", "requiredCoins",
+        "coin_cost", "coinCost", "chapter_price", "chapterPrice", "credits", "points"
+    )
     val lockBool = optBool(
         "is_locked", "isLocked", "locked",
         "is_permanently_locked", "isPermanentlyLocked",
         "is_short_link_locked", "isShortLinkLocked",
         "is_paid", "isPaid",
         "is_premium", "isPremium",
-        "early_access", "earlyAccess",
-        "requires_coin", "requiresCoin",
-        "is_vip", "vip"
+        "early_access", "earlyAccess", "is_early_access", "isEarlyAccess",
+        "requires_coin", "requiresCoin", "require_coin", "requireCoin",
+        "is_vip", "vip", "members_only", "membersOnly"
     ) == true
-    val accessDenied = (optBool("has_access", "hasAccess") == false) || (optBool("is_free", "isFree") == false)
+    val accessDenied = (optBool("has_access", "hasAccess") == false) ||
+        (optBool("is_free", "isFree", "free") == false) ||
+        (optBool("is_public", "isPublic") == false) ||
+        (optBool("can_read", "canRead") == false) ||
+        (optBool("accessible", "is_accessible", "isAccessible") == false)
 
-    val unlockMs = listOf("free_at", "freeAt", "unlock_at", "unlockAt", "public_at", "publicAt", "early_access_until", "earlyAccessUntil")
-        .firstNotNullOfOrNull { key ->
-            val raw = obj.optString(key, "").trim()
-            if (raw.isBlank() || raw.equals("null", true)) null
-            else dateParser(raw).takeIf { it > 0L }
-        } ?: 0L
+    val enumLockVal = listOf(
+        "status", "access", "access_level", "accessLevel",
+        "access_type", "accessType", "access_gate", "accessGate",
+        "tier", "visibility", "lock_status", "lockStatus"
+    ).firstNotNullOfOrNull { key ->
+        val raw = if (obj.has(key) && !obj.isNull(key)) obj.optString(key, "").trim().lowercase() else ""
+        raw.takeIf { it.isNotBlank() && !it.equals("null", true) }
+    }.orEmpty()
+    val enumEarly = enumLockVal.contains("early")
+    val enumLocked = enumEarly || Regex(
+        """\b(?:locked|paid|premium|coins?|vip|members?(?:\s+only)?|private|paywall|restricted|closed|subscription|berbayar|terkunci)\b""",
+        RegexOption.IGNORE_CASE
+    ).containsMatchIn(enumLockVal) && !Regex("""\b(?:unlocked|free|public|open|published|available)\b""", RegexOption.IGNORE_CASE).containsMatchIn(enumLockVal)
+
+    val unlockMs = listOf(
+        "free_at", "freeAt", "unlock_at", "unlockAt", "public_at", "publicAt",
+        "early_access_until", "earlyAccessUntil", "free_in", "freeIn",
+        "available_at", "availableAt"
+    ).firstNotNullOfOrNull { key ->
+        if (!obj.has(key) || obj.isNull(key)) null
+        else when (val rawAny = obj.opt(key)) {
+            is Number -> {
+                val n = rawAny.toLong()
+                when {
+                    n > 946_684_800_000L -> n
+                    n in 946_684_800L..9_999_999_999L -> n * 1000L
+                    else -> null
+                }
+            }
+            is String -> {
+                val raw = rawAny.trim()
+                if (raw.isBlank() || raw.equals("null", true)) null
+                else dateParser(raw).takeIf { it > 0L }
+            }
+            else -> null
+        }
+    } ?: 0L
     val futureUnlock = unlockMs > nowMs + 60_000L
 
-    val locked = defaultLocked || lockBool || accessDenied || price > 0 || futureUnlock
+    val locked = defaultLocked || lockBool || accessDenied || price > 0 || futureUnlock || enumLocked
     if (!locked) return ChapterLockInfo(isLocked = false)
 
     val reason = when {
         price > 0 -> "$price koin"
-        futureUnlock -> "Akses awal"
+        futureUnlock || enumEarly -> "Akses awal"
         defaultLocked -> "Bab berbayar"
         lockBool -> "Terkunci"
         accessDenied -> "Akses terbatas"
@@ -5833,22 +6025,27 @@ internal fun cleanAsuraSlug(rawSlug: String): String =
 internal fun detectHtmlChapterLock(anchorHtml: String, anchorText: String): ChapterLockInfo {
     if (anchorHtml.isBlank() && anchorText.isBlank()) return ChapterLockInfo()
     val hasLockAttr = Regex(
-        """(?:data-locked\s*=\s*["']true["']|data-paid\s*=\s*["']true["']|aria-label\s*=\s*["'][^"']*(?:lock|paid|premium|coin|early[-_\s]access)[^"']*["']|class\s*=\s*["'][^"']*\b(?:lucide-lock|fa-lock|lock-icon|chapter-locked|is-locked|premium-chapter|early-access|paid-chapter)\b[^"']*["'])""",
+        """(?:data-(?:locked|is-locked|paid|premium|vip|coin)\s*=\s*["'](?:true|1|yes)["']|data-(?:lucide|icon)\s*=\s*["']lock["']|aria-label\s*=\s*["'][^"']*(?:lock|terkunci|paid|berbayar|premium|coin|koin|early[-_\s]access|akses\s+awal)[^"']*["']|title\s*=\s*["'][^"']*(?:lock|terkunci|paid|berbayar|premium|coin|koin|early[-_\s]access)[^"']*["']|class\s*=\s*["'][^"']*\b(?:lucide-lock|fa-lock|bi-lock|mdi-lock|icon-lock|lock-icon|badge-lock|chapter-locked|is-locked|locked-chapter|premium-chapter|early-access|paid-chapter)\b[^"']*["'])""",
         RegexOption.IGNORE_CASE
     ).containsMatchIn(anchorHtml)
     val hasLockSvg = anchorHtml.contains("<svg", ignoreCase = true) &&
-        Regex("""(?:lucide-lock|M7 11V7a5 5 0 0 1 10 0v4|M18 8h-1V6c0-2\.76|M12 17a2 2 0 1 0 0-4|M16\.5 10\.5V6\.75|M17 11V7A5 5 0 0 0 7 7v4)""", RegexOption.IGNORE_CASE)
-            .containsMatchIn(anchorHtml)
+        Regex(
+            """(?:lucide-lock|data-lucide\s*=\s*["']lock["']|data-icon\s*=\s*["']lock["']|<title[^>]*>\s*lock\s*</title>|M7 11V7a5 5 0 0 1 10 0v4|M18 8h-1V6c0-2\.76|M12 17a2 2 0 1 0 0-4|M16\.5 10\.5V6\.75|M17 11V7A5 5 0 0 0 7 7v4|V7a5 5 0 0 1 10 0|M5 11h14|V6a4 4 0)""",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(anchorHtml)
     val hasLockText = Regex(
-        """\b(?:locked|early[-_\s]access|premium|paid|coins?|members?\s+only|unlock\s+in)\b""",
+        """\b(?:locked|terkunci|early[-_\s]access|akses\s+awal|premium|paid|berbayar|coins?|koins?|members?\s+only|khusus\s+member|unlock\s+in|buka\s+dengan)\b""",
         RegexOption.IGNORE_CASE
     ).containsMatchIn(anchorText)
-    val coinPrice = Regex("""\b(\d{1,4})\s*coins?\b""", RegexOption.IGNORE_CASE)
+    val coinPrice = Regex("""\b(\d{1,4})\s*(?:coins?|koins?)\b""", RegexOption.IGNORE_CASE)
         .find(anchorText)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
     if (!hasLockAttr && !hasLockSvg && !hasLockText && coinPrice <= 0) return ChapterLockInfo()
     val reason = when {
         coinPrice > 0 -> "$coinPrice koin"
-        anchorText.contains("early", ignoreCase = true) -> "Akses awal"
+        anchorText.contains("early", ignoreCase = true) ||
+            anchorText.contains("akses awal", ignoreCase = true) -> "Akses awal"
+        anchorText.contains("terkunci", ignoreCase = true) ||
+            anchorText.contains("locked", ignoreCase = true) -> "Terkunci"
         hasLockAttr || hasLockSvg -> "Berbayar"
         else -> "Berbayar"
     }
@@ -5901,14 +6098,18 @@ internal fun extractBalancedJsonArraysAfterKeys(
     return results
 }
 
-internal fun sanitizeReaderHtml(html: String): Pair<String, Int> {
+internal fun sanitizeReaderHtml(html: String): Pair<String, Int> =
+    stripHtmlChrome(html, stripSvg = true)
+
+internal fun stripHtmlChrome(html: String, stripSvg: Boolean): Pair<String, Int> {
     if (html.isBlank()) return "" to 0
     var cleaned = html
     var strippedImages = 0
     val imgCountRx = Regex("""<img\b""", RegexOption.IGNORE_CASE)
 
-    // 1. Drop <head>, <script>, <style> without inflating image count
-    listOf("head", "script", "style", "noscript", "svg").forEach { tag ->
+    // 1. Drop <head>, <script>, <style>, <noscript> (and optionally <svg>)
+    val tagsToDrop = if (stripSvg) listOf("head", "script", "style", "noscript", "svg") else listOf("head", "script", "style", "noscript")
+    tagsToDrop.forEach { tag ->
         cleaned = cleaned.replace(
             Regex("""<$tag\b[^>]*>[\s\S]*?</$tag>""", RegexOption.IGNORE_CASE),
             " "

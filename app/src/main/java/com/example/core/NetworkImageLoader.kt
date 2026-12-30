@@ -263,7 +263,9 @@ object NetworkImageLoader {
         imageUrl: String,
         sourceOrChapterUrl: String = "",
         preferCompactRgb565: Boolean = false,
-        headerTier: CoverHeaderTier = CoverHeaderTier.SOURCE_REFERER_AND_ORIGIN
+        headerTier: CoverHeaderTier = CoverHeaderTier.SOURCE_REFERER_AND_ORIGIN,
+        maxWidthPx: Int? = null,
+        maxHeightPx: Int? = null
     ): ImageRequest {
         val normalizedUrl = normalizeImageUrl(imageUrl, sourceOrChapterUrl)
         val cacheKey = normalizedUrl.ifBlank { imageUrl }
@@ -275,6 +277,12 @@ object NetworkImageLoader {
             .setHeader("Accept", IMAGE_ACCEPT)
             .setHeader(INTERNAL_HEADER_MODE, headerTier.name)
             .allowRgb565(preferCompactRgb565)
+        if (maxWidthPx != null || maxHeightPx != null) {
+            val wDim = maxWidthPx?.takeIf { it > 0 }?.let { coil.size.Dimension(it) } ?: coil.size.Dimension.Undefined
+            val hDim = maxHeightPx?.takeIf { it > 0 }?.let { coil.size.Dimension(it) } ?: coil.size.Dimension.Undefined
+            builder.size(coil.size.Size(wDim, hDim))
+            builder.precision(coil.size.Precision.INEXACT)
+        }
         when (headerTier) {
             CoverHeaderTier.SOURCE_REFERER_AND_ORIGIN -> {
                 val trimmedSource = sourceOrChapterUrl.trim()

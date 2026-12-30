@@ -141,7 +141,8 @@ data class ChapterCacheMetaEntity(
     val isConfirmedComplete: Boolean = false,
     val lastFetchState: String = "EMPTY",
     val needsWebViewFallback: Boolean = false,
-    val lastRefreshFailed: Boolean = false
+    val lastRefreshFailed: Boolean = false,
+    val parserVersion: Int = 0
 )
 
 @Entity(
@@ -626,6 +627,9 @@ interface GuestDao {
     @Query("SELECT * FROM guest_bookmarks ORDER BY updatedAt DESC")
     fun observeBookmarks(): Flow<List<GuestBookmarkEntity>>
 
+    @Query("SELECT * FROM guest_bookmarks WHERE manhwaId = :manhwaId")
+    suspend fun getBookmarksForManhwa(manhwaId: String): List<GuestBookmarkEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertBookmark(bm: GuestBookmarkEntity)
 
@@ -687,7 +691,7 @@ interface GuestDao {
         ChapterCacheMetaEntity::class,
         CachedChapterPagesEntity::class
     ],
-    version = 8,
+    version = 9,
     exportSchema = false
 )
 abstract class HalamanDatabase : RoomDatabase() {
@@ -883,13 +887,26 @@ abstract class HalamanDatabase : RoomDatabase() {
             }
         }
 
+        internal val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE chapter_cache_meta ADD COLUMN parserVersion INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         fun getInstance(context: Context): HalamanDatabase =
             INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     HalamanDatabase::class.java,
                     "halaman_offline.db"
-                ).addMigrations(MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8)
+                ).addMigrations(
+                    MIGRATION_3_4,
+                    MIGRATION_4_5,
+                    MIGRATION_5_6,
+                    MIGRATION_6_7,
+                    MIGRATION_7_8,
+                    MIGRATION_8_9
+                )
                     .fallbackToDestructiveMigration(true)
                     .build()
                     .also { INSTANCE = it }

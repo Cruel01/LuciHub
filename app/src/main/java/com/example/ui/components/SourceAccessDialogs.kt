@@ -3,6 +3,7 @@ package com.example.ui.components
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
@@ -48,6 +49,8 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -62,6 +65,8 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.core.NetworkImageLoader
 import com.example.core.WebViewCookieBridge
+import com.example.core.WebViewRequestFilter
+import com.example.core.WebViewRequestFilter
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -84,15 +89,15 @@ fun SourceVerificationWebViewDialog(
         mutableStateOf(WebViewCookieBridge.hasCloudflareCookie(safeUrl))
     }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var renderProcessGone by remember(safeUrl) { mutableStateOf(false) }
+    var reloadNonce by remember(safeUrl) { mutableIntStateOf(0) }
 
-    DisposableEffect(Unit) {
+    DisposableEffect(reloadNonce) {
         onDispose {
             WebViewCookieBridge.flushCookies()
-            webViewRef?.apply {
-                stopLoading()
-                destroy()
-            }
+            val ref = webViewRef
             webViewRef = null
+            WebViewRequestFilter.disposeDeadWebView(ref)
         }
     }
 
@@ -169,7 +174,14 @@ fun SourceVerificationWebViewDialog(
                         }
                     }
                     IconButton(
-                        onClick = { webViewRef?.reload() },
+                        onClick = {
+                            if (renderProcessGone || webViewRef == null) {
+                                renderProcessGone = false
+                                reloadNonce++
+                            } else {
+                                webViewRef?.reload()
+                            }
+                        },
                         modifier = Modifier.testTag("source_webview_reload_button")
                     ) {
                         Icon(
@@ -200,55 +212,98 @@ fun SourceVerificationWebViewDialog(
                 )
             }
 
-            AndroidView(
-                factory = { ctx ->
-                    WebView(ctx).apply {
-                        settings.javaScriptEnabled = true
-                        settings.domStorageEnabled = true
-                        settings.allowFileAccess = false
-                        settings.allowContentAccess = false
-                        settings.useWideViewPort = true
-                        settings.loadWithOverviewMode = true
-                        settings.builtInZoomControls = true
-                        settings.displayZoomControls = false
-                        settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                        settings.userAgentString = NetworkImageLoader.CHROME_MOBILE_UA
-                        CookieManager.getInstance().setAcceptCookie(true)
-                        CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
-                        webChromeClient = object : WebChromeClient() {
-                            override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                                loadProgress = newProgress
-                            }
-                        }
-                        webViewClient = object : WebViewClient() {
-                            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                                loadProgress = 10
-                            }
-
-                            override fun onPageFinished(view: WebView?, url: String?) {
-                                loadProgress = 100
-                                WebViewCookieBridge.flushCookies()
-                                hasCfCookie = WebViewCookieBridge.hasCloudflareCookie(url ?: safeUrl)
-                            }
-
-                            override fun shouldOverrideUrlLoading(
-                                view: WebView?,
-                                request: WebResourceRequest?
-                            ): Boolean {
-                                val next = request?.url?.toString().orEmpty()
-                                return !next.startsWith("https://", ignoreCase = true) &&
-                                    !next.startsWith("http://", ignoreCase = true)
-                            }
-                        }
-                        loadUrl(safeUrl)
-                        webViewRef = this
+            if (renderProcessGone) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(24.dp),
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        text = "Halaman verifikasi dihentikan sistem untuk menghemat memori.",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onBackground
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Button(
+                        onClick = {
+                            renderProcessGone = false
+                            reloadNonce++
+                        },
+                        shape = RoundedCornerShape(50.dp),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("source_webview_recover_button")
+                    ) {
+                        Text("Muat Ulang Halaman")
                     }
-                },
-                update = { webView ->
-                    webViewRef = webView
-                },
-                modifier = Modifier.fillMaxSize()
-            )
+                }
+            } else {
+                key(reloadNonce) {
+                    AndroidView(
+                        factory = { ctx ->
+                            WebView(ctx).apply {
+                                settings.javaScriptEnabled = true
+                                settings.domStorageEnabled = true
+                                settings.allowFileAccess = false
+                                settings.allowContentAccess = false
+                                settings.useWideViewPort = true
+                                settings.loadWithOverviewMode = true
+                                settings.builtInZoomControls = true
+                                settings.displayZoomControls = false
+                                settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                                settings.userAgentString = NetworkImageLoader.CHROME_MOBILE_UA
+                                CookieManager.getInstance().setAcceptCookie(true)
+                                CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                                webChromeClient = object : WebChromeClient() {
+                                    override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                                        loadProgress = newProgress
+                                    }
+                                }
+                                webViewClient = object : WebViewClient() {
+                                    override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                                        loadProgress = 10
+                                    }
+
+                                    override fun onPageFinished(view: WebView?, url: String?) {
+                                        loadProgress = 100
+                                        WebViewCookieBridge.flushCookies()
+                                        hasCfCookie = WebViewCookieBridge.hasCloudflareCookie(url ?: safeUrl)
+                                    }
+
+                                    override fun shouldOverrideUrlLoading(
+                                        view: WebView?,
+                                        request: WebResourceRequest?
+                                    ): Boolean {
+                                        val next = request?.url?.toString().orEmpty()
+                                        return !next.startsWith("https://", ignoreCase = true) &&
+                                            !next.startsWith("http://", ignoreCase = true)
+                                    }
+
+                                    override fun onRenderProcessGone(
+                                        view: WebView?,
+                                        detail: RenderProcessGoneDetail?
+                                    ): Boolean {
+                                        val deadView = view ?: webViewRef
+                                        webViewRef = null
+                                        WebViewRequestFilter.disposeDeadWebView(deadView)
+                                        loadProgress = 0
+                                        renderProcessGone = true
+                                        return true
+                                    }
+                                }
+                                loadUrl(safeUrl)
+                                webViewRef = this
+                            }
+                        },
+                        update = { webView ->
+                            webViewRef = webView
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+            }
         }
     }
 }

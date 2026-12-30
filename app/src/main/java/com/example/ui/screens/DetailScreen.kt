@@ -1342,7 +1342,27 @@ private fun LuaComicChapterRow(
         }
     }
     val relTime = remember(effectivePublishedMs, isEn) {
-        formatRelativeTime(effectivePublishedMs, if (isEn) "en" else "id")
+        if (effectivePublishedMs > 0L) {
+            formatRelativeTime(effectivePublishedMs, if (isEn) "en" else "id")
+        } else {
+            ""
+        }
+    }
+    val hasOwnChapterThumb = remember(chapter.thumbnailUrl, fallbackCoverUrl) {
+        val raw = chapter.thumbnailUrl.trim()
+        raw.isNotBlank() &&
+            raw != fallbackCoverUrl.trim() &&
+            !com.example.data.network.isValirScanOgCardUrl(raw)
+    }
+    val resolvedThumbUrl = if (hasOwnChapterThumb) {
+        chapter.thumbnailUrl
+    } else {
+        fallbackCoverUrl
+    }
+    val resolvedThumbReferer = if (hasOwnChapterThumb) {
+        chapter.externalUrl.ifBlank { fallbackRefererUrl }
+    } else {
+        fallbackRefererUrl
     }
     val unlockDateShort = remember(chapter.unlockAtMillis, isEn) {
         if (chapter.unlockAtMillis > System.currentTimeMillis()) {
@@ -1383,19 +1403,23 @@ private fun LuaComicChapterRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Box(modifier = Modifier.size(width = 80.dp, height = 56.dp)) {
+            Box(
+                modifier = Modifier
+                    .size(width = 54.dp, height = 76.dp)
+                    .testTag("chapter_thumb_${chapter.id}")
+            ) {
                 ManhwaCoverImage(
-                    coverUrl = chapter.thumbnailUrl.ifBlank { fallbackCoverUrl },
+                    coverUrl = resolvedThumbUrl,
                     contentDescription = mainLabel,
                     modifier = Modifier.fillMaxSize(),
-                    cornerRadius = 12,
-                    refererUrl = chapter.externalUrl.ifBlank { fallbackRefererUrl }
+                    cornerRadius = 10,
+                    refererUrl = resolvedThumbReferer
                 )
                 if (locked) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .clip(RoundedCornerShape(12.dp))
+                            .clip(RoundedCornerShape(10.dp))
                             .background(Color.Black.copy(alpha = 0.42f)),
                         contentAlignment = Alignment.Center
                     ) {
@@ -1403,7 +1427,7 @@ private fun LuaComicChapterRow(
                             imageVector = Icons.Rounded.Lock,
                             contentDescription = null,
                             tint = Color.White,
-                            modifier = Modifier.size(20.dp)
+                            modifier = Modifier.size(18.dp)
                         )
                     }
                 }
@@ -1435,20 +1459,24 @@ private fun LuaComicChapterRow(
                     )
                 }
 
-                val metaText = if (locked && unlockDateShort.isNotBlank()) {
-                    if (isEn) "$relTime · Free $unlockDateShort" else "$relTime · Gratis $unlockDateShort"
-                } else if (locked && chapter.lockReason.isNotBlank()) {
-                    "$relTime · ${chapter.lockReason}"
-                } else {
-                    relTime
+                val metaParts = buildList {
+                    if (relTime.isNotBlank()) add(relTime)
+                    if (locked && unlockDateShort.isNotBlank()) {
+                        add(if (isEn) "Free $unlockDateShort" else "Gratis $unlockDateShort")
+                    } else if (locked && chapter.lockReason.isNotBlank()) {
+                        add(chapter.lockReason)
+                    }
                 }
-                Text(
-                    text = metaText,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                val metaText = metaParts.joinToString(" · ")
+                if (metaText.isNotBlank()) {
+                    Text(
+                        text = metaText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
 
             Row(

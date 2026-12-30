@@ -230,15 +230,17 @@ fun ReaderScreen(
     val latestContinuous by rememberUpdatedState(prefs.continuousReading)
     val latestNextChapter by rememberUpdatedState(nextChapter)
 
-    // Prefetch first few panels of the preloaded next chapter
+    // Prefetch up to 2 panels of the preloaded next chapter
     LaunchedEffect(readerState.preloadedNextImageUrls, externalLink) {
         if (readerState.preloadedNextImageUrls.isNotEmpty()) {
             val loader = context.imageLoader
-            readerState.preloadedNextImageUrls.forEach { url ->
+            readerState.preloadedNextImageUrls.take(2).forEach { url ->
                 val req = NetworkImageLoader.buildImageRequest(
                     context = context,
                     imageUrl = url,
-                    sourceOrChapterUrl = externalLink
+                    sourceOrChapterUrl = externalLink,
+                    maxWidthPx = 1280,
+                    maxHeightPx = 3200
                 )
                 loader.enqueue(req)
             }
@@ -408,8 +410,15 @@ fun ReaderScreen(
                 )
             }
         } else if (readerState.pages.isEmpty()) {
+            val isExternalRedirect = readerState.activeChapter?.let { ch ->
+                ch.sourceName.contains("MangaDex", ignoreCase = true) &&
+                    ch.externalUrl.startsWith("http", ignoreCase = true) &&
+                    !ch.externalUrl.contains("mangadex.org", ignoreCase = true) &&
+                    ch.coinPrice <= 0 &&
+                    ch.unlockAtMillis <= System.currentTimeMillis()
+            } == true
             val isPaywalled = readerState.accessStatus == ChapterAccessStatus.PAYWALLED ||
-                readerState.activeChapter?.isLocked == true
+                (!isExternalRedirect && readerState.activeChapter?.isLocked == true)
             val coinPrice = readerState.detectedCoinPrice.takeIf { it > 0 }
                 ?: readerState.activeChapter?.coinPrice ?: 0
             val unlockAt = readerState.detectedUnlockAtMillis.takeIf { it > 0L }
@@ -704,7 +713,9 @@ fun ReaderScreen(
                                     val baseReq = NetworkImageLoader.buildImageRequest(
                                         context = context,
                                         imageUrl = imageUrl,
-                                        sourceOrChapterUrl = externalLink
+                                        sourceOrChapterUrl = externalLink,
+                                        maxWidthPx = 1440,
+                                        maxHeightPx = 4096
                                     )
                                     if (retryToken > 0) {
                                         baseReq.newBuilder()
@@ -1051,7 +1062,9 @@ fun ReaderScreen(
                                 val baseReq = NetworkImageLoader.buildImageRequest(
                                     context = context,
                                     imageUrl = imageUrl,
-                                    sourceOrChapterUrl = externalLink
+                                    sourceOrChapterUrl = externalLink,
+                                    maxWidthPx = 1440,
+                                    maxHeightPx = 4096
                                 )
                                 if (retryToken > 0) {
                                     baseReq.newBuilder()

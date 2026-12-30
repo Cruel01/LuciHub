@@ -6,7 +6,9 @@ import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
 import android.view.View
+import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -100,6 +102,26 @@ object WebViewRequestFilter {
 
     fun emptyBlockedResponse(): WebResourceResponse =
         WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))
+
+    fun disposeDeadWebView(view: WebView?) {
+        if (view == null) return
+        runCatching {
+            (view.parent as? ViewGroup)?.removeView(view)
+        }
+        runCatching { view.stopLoading() }
+        runCatching { view.removeAllViews() }
+        runCatching { view.destroy() }
+    }
+
+    fun disposeDeadWebView(view: WebView?) {
+        if (view == null) return
+        runCatching {
+            (view.parent as? ViewGroup)?.removeView(view)
+        }
+        runCatching { view.stopLoading() }
+        runCatching { view.removeAllViews() }
+        runCatching { view.destroy() }
+    }
 
     fun shouldBlockRequest(url: String, headlessMode: Boolean): Boolean {
         val lower = url.lowercase()
@@ -255,6 +277,8 @@ class AndroidHeadlessWebViewProvider(
                 var activeSignal: CompletableDeferred<Boolean>? = null
                 var latestHttpStatus = 200
                 var consecutiveCf = 0
+                var rendererDead = false
+                var rendererDead = false
 
                 try {
                     val created = WebView(appContext).apply {
@@ -322,12 +346,29 @@ class AndroidHeadlessWebViewProvider(
                                     }
                                 }
                             }
+
+                            override fun onRenderProcessGone(
+                                view: WebView?,
+                                detail: RenderProcessGoneDetail?
+                            ): Boolean {
+                                rendererDead = true
+                                activeSignal?.let { sig ->
+                                    if (!sig.isCompleted) sig.complete(false)
+                                }
+                                activeSignal = null
+                                handler.removeCallbacksAndMessages(null)
+                                val deadView = view ?: webView
+                                webView = null
+                                WebViewRequestFilter.disposeDeadWebView(deadView)
+                                return true
+                            }
                         }
                     }
                     webView = created
 
                     val safeTimeout = timeoutPerUrlMs.coerceIn(3_000L, 15_000L)
                     for ((index, targetUrl) in validUrls.withIndex()) {
+                        if (rendererDead) break
                         if (index > 0 && delayBetweenMs > 0L) {
                             // Adaptive jittered delay (prevents burst rate-limits / Cloudflare flags)
                             val jitter = Random.nextLong(0L, 450L)
@@ -365,12 +406,15 @@ class AndroidHeadlessWebViewProvider(
                         }
 
                         // Clear DOM, navigation history, and form buffers between queued items while keeping the single WebView warm
-                        created.stopLoading()
-                        created.loadUrl("about:blank")
-                        created.clearHistory()
-                        created.clearFormData()
-                        if ((index + 1) % 10 == 0) {
-                            created.clearCache(false)
+                        if (rendererDead || webView == null) break
+                        runCatching {
+                            created.stopLoading()
+                            created.loadUrl("about:blank")
+                            created.clearHistory()
+                            created.clearFormData()
+                            if ((index + 1) % 10 == 0) {
+                                created.clearCache(false)
+                            }
                         }
 
                         if (snap != null) {
@@ -389,15 +433,16 @@ class AndroidHeadlessWebViewProvider(
                 } finally {
                     activeSignal = null
                     handler.removeCallbacksAndMessages(null)
-                    webView?.apply {
-                        stopLoading()
-                        loadUrl("about:blank")
-                        clearHistory()
-                        clearFormData()
-                        onPause()
-                        pauseTimers()
-                        removeAllViews()
-                        destroy()
+                    val toDestroy = webView
+                    webView = null
+                    toDestroy?.apply {
+                        runCatching { stopLoading() }
+                        runCatching { loadUrl("about:blank") }
+                        runCatching { clearHistory() }
+                        runCatching { clearFormData() }
+                        runCatching { onPause() }
+                        runCatching { pauseTimers() }
+                        WebViewRequestFilter.disposeDeadWebView(this)
                     }
                 }
                 results
@@ -413,11 +458,16 @@ class AndroidHeadlessWebViewProvider(
             if (cont.isActive) cont.resume(null)
         }
         handler.postDelayed(timeoutRunnable, 1_800L)
-        webView.evaluateJavascript(EXTRACT_SNAPSHOT_JS) { rawJson ->
+        try {
+            webView.evaluateJavascript(EXTRACT_SNAPSHOT_JS) { rawJson ->
+                handler.removeCallbacks(timeoutRunnable)
+                if (!cont.isActive) return@evaluateJavascript
+                val parsed = parseEvaluatedSnapshot(rawJson)
+                cont.resume(parsed)
+            }
+        } catch (_: Throwable) {
             handler.removeCallbacks(timeoutRunnable)
-            if (!cont.isActive) return@evaluateJavascript
-            val parsed = parseEvaluatedSnapshot(rawJson)
-            cont.resume(parsed)
+            if (cont.isActive) cont.resume(null)
         }
     }
 
