@@ -390,6 +390,19 @@ data class ChapterPagesResult(
     val filteredNoiseCount: Int = 0
 )
 
+enum class ChapterAccessState {
+    FREE,
+    PAID,
+    UPCOMING,
+    EXTERNAL,
+    UNVERIFIED;
+
+    companion object {
+        fun fromRaw(raw: String?): ChapterAccessState =
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: UNVERIFIED
+    }
+}
+
 data class ChapterSummary(
     val id: String,
     val manhwaId: String,
@@ -405,7 +418,8 @@ data class ChapterSummary(
     val isLocked: Boolean = false,
     val coinPrice: Int = 0,
     val unlockAtMillis: Long = 0L,
-    val lockReason: String = ""
+    val lockReason: String = "",
+    val accessState: ChapterAccessState = ChapterAccessState.UNVERIFIED
 )
 
 data class ChapterPage(
@@ -431,7 +445,13 @@ data class ReaderPreferences(
     val progressLinePosition: ProgressLinePosition = ProgressLinePosition.BOTTOM,
     val readingMode: ReaderReadingMode = ReaderReadingMode.VERTICAL_SCROLL,
     val lowPerformanceMode: Boolean = false,
-    val reducedMotionMode: Boolean = false
+    val reducedMotionMode: Boolean = false,
+    val fetchCursorsV1: Map<String, String> = emptyMap(),
+    val exhaustedFetchCursors: Set<String> = emptySet(),
+    val invalidFetchCursors: Map<String, String> = emptyMap(),
+    val paginationFingerprints: Map<String, List<String>> = emptyMap(),
+    val sourceWaveStatuses: Map<String, SourceWaveStatus> = emptyMap(),
+    val candidateStates: Map<String, SourceCandidateRecord> = emptyMap()
 )
 
 data class BatchDownloadState(
@@ -899,7 +919,13 @@ data class BulkGetSummary(
     val skippedEmptyCount: Int = 0,
     val rejectedJunkCount: Int = 0,
     val reachedEndSources: List<String> = emptyList(),
-    val nextPageCursors: Map<String, Int> = emptyMap()
+    val nextPageCursors: Map<String, Int> = emptyMap(),
+    val scanlationAddedCount: Int = 0,
+    val skippedExistingCount: Int = 0,
+    val paginationLoopSources: List<String> = emptyList(),
+    val invalidCursorSources: List<String> = emptyList(),
+    val unsupportedSources: List<String> = emptyList(),
+    val failedSources: List<String> = emptyList()
 )
 
 data class PendingFetchRequest(
@@ -908,7 +934,12 @@ data class PendingFetchRequest(
     val estimatedMaxItems: Int,
     val wavePageLabel: String,
     val targetGenre: String = "",
-    val selectedSourceIds: Set<String>? = null
+    val selectedSourceIds: Set<String>? = null,
+    val sourceStatuses: List<SourceWaveStatus> = emptyList(),
+    val activeSourcesCount: Int = sourceCount,
+    val exhaustedSourcesCount: Int = 0,
+    val invalidCursorSourcesCount: Int = 0,
+    val skippedOldOrPendingHint: Int = 0
 )
 
 data class DuplicateCandidate(

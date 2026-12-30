@@ -201,7 +201,8 @@ class AuditFixesAndCrashResilienceTest {
             sourceName = "MangaDex API"
         )
         assertEquals(1, chapters.size)
-        assertTrue(chapters.first().isLocked)
+        assertFalse(chapters.first().isLocked)
+        assertEquals(com.example.data.model.ChapterAccessState.EXTERNAL, chapters.first().accessState)
         assertEquals("Bab resmi eksternal", chapters.first().lockReason)
     }
 

@@ -12,10 +12,18 @@ import com.example.data.model.AiRecommendation
 import com.example.data.model.BatchDownloadState
 import com.example.data.model.BookmarkEntry
 import com.example.data.model.BulkGetSummary
+import com.example.data.model.CandidateProcessingState
+import com.example.data.model.ChapterAccessState
 import com.example.data.model.ChapterPage
 import com.example.data.model.ChapterSummary
+import com.example.data.model.CoverRecoveryKey
+import com.example.data.model.CoverRecoveryState
+import com.example.data.model.CoverRecoveryStatusEntry
+import com.example.data.model.CursorDecodeResult
+import com.example.data.model.CursorPairKey
 import com.example.data.model.DuplicateCandidate
 import com.example.data.model.DuplicateGroup
+import com.example.data.model.FetchCursor
 import com.example.data.model.FetchFailureCategory
 import com.example.data.model.ManhwaItem
 import com.example.data.model.ManhwaSource
@@ -33,8 +41,10 @@ import com.example.data.model.ReadingSession
 import com.example.data.model.ReadingShelfStatus
 import com.example.data.model.SmartSearchCandidate
 import com.example.data.model.SmartSearchGroup
+import com.example.data.model.SourceCursorStorageState
 import com.example.data.model.SourceDiagnosticProbeResult
 import com.example.data.model.SourceFetchState
+import com.example.data.model.SourceWaveStatus
 import com.example.data.model.ThemeScheduleMode
 import com.example.data.model.UserProfile
 import com.example.data.model.cleanSynopsisText
@@ -220,10 +230,12 @@ class HalamanViewModel(
     private var detailSynopsisJob: Job? = null
     private var detailCoverJob: Job? = null
     private val detailGenerationId = AtomicLong(0L)
-    private val coverBackfillCooldowns = LinkedHashMap<String, Long>()
+    private val _coverRecoveryStates = MutableStateFlow<Map<String, CoverRecoveryStatusEntry>>(emptyMap())
+    val coverRecoveryStates: StateFlow<Map<String, CoverRecoveryStatusEntry>> = _coverRecoveryStates.asStateFlow()
     private val coverRecoverySemaphore = Semaphore(2)
     private val activeCoverRecoveryKeys = java.util.Collections.synchronizedSet(mutableSetOf<String>())
     private var activeDetailManhwaId: String = ""
+    private var lastFetchTargetGenre: String = ""
 
     private val _readerState = MutableStateFlow(ReaderSessionState())
     val readerState: StateFlow<ReaderSessionState> = _readerState.asStateFlow()
@@ -462,7 +474,23 @@ class HalamanViewModel(
         _bulkGetSummary.value = null
         _showDuplicateReview.value = true
     }
-    fun dismissDuplicateReview() { _showDuplicateReview.value = false }
+    fun dismissDuplicateReview(markRejected: Boolean = false) {
+        val currentGroups = _pendingDuplicates.value
+        _showDuplicateReview.value = false
+        if (currentGroups.isNotEmpty()) {
+            viewModelScope.launch {
+                repository.markDuplicateCandidatesResolution(
+                    selectedByGroup = emptyMap(),
+                    allGroups = currentGroups,
+                    markRejectedOnDismiss = markRejected,
+                    targetGenre = lastFetchTargetGenre
+                )
+            }
+            if (markRejected) {
+                _pendingDuplicates.value = emptyList()
+            }
+        }
+    }
 
     // --- Preferences ---
     fun setThemeMode(mode: ThemeScheduleMode) {
@@ -771,43 +799,143 @@ class HalamanViewModel(
         }
     }
 
-    // --- Direct Confirmation Popup + Adaptive Wave Sync + Concise Toast ---
+    // --- Direct Confirmation Popup + Adaptive Wave Sync + Scoped Reset ---
     fun requestFetchConfirmation(
         selectedSourceIds: Set<String>? = null,
         targetGenre: String = ""
     ) {
         if (_isSyncing.value) return
-        val normalizedAll = curatedBuiltInSources(uiState.value.sources)
-        val targets = when {
-            !selectedSourceIds.isNullOrEmpty() -> normalizedAll.filter { it.id in selectedSourceIds }
-            else -> {
-                val enabledOnes = normalizedAll.filter { it.enabled }
-                enabledOnes.ifEmpty {
-                    normalizedAll.filter { it.id == "src_luacomic" || it.name.contains("lua", true) }.take(1)
+        viewModelScope.launch {
+            val freshPrefs = runCatching { prefsRepository.preferencesFlow.first() }
+                .getOrDefault(uiState.value.preferences)
+            val normalizedAll = curatedBuiltInSources(uiState.value.sources)
+            val targets = when {
+                !selectedSourceIds.isNullOrEmpty() -> normalizedAll.filter { it.id in selectedSourceIds }
+                else -> {
+                    val enabledOnes = normalizedAll.filter { it.enabled }
+                    enabledOnes.ifEmpty {
+                        normalizedAll.filter { it.id == "src_luacomic" || it.name.contains("lua", true) }.take(1)
+                    }
                 }
             }
+            val genreNorm = CursorPairKey.normalizeGenre(targetGenre)
+            val perSourceStatuses = targets.map { src ->
+                val pairKey = CursorPairKey.encode(src.id, targetGenre)
+                val storedWave = freshPrefs.sourceWaveStatuses[pairKey]
+                val rawCursor = freshPrefs.fetchCursorsV1[pairKey]
+                val invalidReason = freshPrefs.invalidFetchCursors[pairKey]
+                val decoded = FetchCursor.deserialize(rawCursor, src)
+                when {
+                    invalidReason != null || decoded is CursorDecodeResult.Invalid -> SourceWaveStatus(
+                        sourceId = src.id,
+                        sourceName = src.name,
+                        genre = genreNorm,
+                        cursor = null,
+                        cursorInvalidReason = invalidReason
+                            ?: (decoded as? CursorDecodeResult.Invalid)?.reason
+                            ?: "Cursor tidak dapat dibaca",
+                        storageState = SourceCursorStorageState.CURSOR_INVALID
+                    )
+                    pairKey in freshPrefs.exhaustedFetchCursors -> SourceWaveStatus(
+                        sourceId = src.id,
+                        sourceName = src.name,
+                        genre = genreNorm,
+                        cursor = (decoded as? CursorDecodeResult.Valid)?.cursor,
+                        storageState = SourceCursorStorageState.EXHAUSTED
+                    )
+                    storedWave != null -> storedWave.copy(
+                        sourceName = src.name,
+                        cursor = (decoded as? CursorDecodeResult.Valid)?.cursor ?: storedWave.cursor
+                    )
+                    else -> SourceWaveStatus(
+                        sourceId = src.id,
+                        sourceName = src.name,
+                        genre = genreNorm,
+                        cursor = (decoded as? CursorDecodeResult.Valid)?.cursor,
+                        storageState = SourceCursorStorageState.READY
+                    )
+                }
+            }
+            val activeCount = perSourceStatuses.count {
+                it.storageState == SourceCursorStorageState.READY ||
+                    it.storageState == SourceCursorStorageState.TRANSIENT_FAILURE
+            }
+            val exhaustedCount = perSourceStatuses.count {
+                it.storageState == SourceCursorStorageState.EXHAUSTED
+            }
+            val invalidCount = perSourceStatuses.count {
+                it.storageState == SourceCursorStorageState.CURSOR_INVALID
+            }
+            val targetIds = targets.map { it.id }.toSet()
+            val skippedOldOrPendingHint = freshPrefs.candidateStates.values.count {
+                it.sourceId in targetIds &&
+                    (genreNorm == CursorPairKey.ALL_GENRES_KEY || it.genreKey == genreNorm) &&
+                    (it.state == CandidateProcessingState.ACCEPTED ||
+                        it.state == CandidateProcessingState.PENDING_REVIEW ||
+                        it.state == CandidateProcessingState.REJECTED)
+            }
+            val summaryName = when (targets.size) {
+                0 -> "Luacomic"
+                1 -> targets.first().name
+                2 -> "${targets[0].name} & ${targets[1].name}"
+                else -> "${targets.size} situs (${targets.take(2).joinToString(", ") { it.name }}, dll.)"
+            }
+            val startPages = perSourceStatuses.map { it.cursor?.approxPageNumber() ?: 1 }
+            val minPage = startPages.minOrNull() ?: 1
+            val maxPage = startPages.maxOrNull() ?: 1
+            val wavePageLabel = if (minPage == maxPage) "Hal. $minPage" else "Hal. $minPage–$maxPage"
+            _pendingFetch.value = PendingFetchRequest(
+                sourcesSummary = summaryName,
+                sourceCount = targets.size.coerceAtLeast(1),
+                estimatedMaxItems = DEFAULT_WAVE_CAPACITY,
+                wavePageLabel = wavePageLabel,
+                targetGenre = targetGenre,
+                selectedSourceIds = selectedSourceIds,
+                sourceStatuses = perSourceStatuses,
+                activeSourcesCount = activeCount,
+                exhaustedSourcesCount = exhaustedCount,
+                invalidCursorSourcesCount = invalidCount,
+                skippedOldOrPendingHint = skippedOldOrPendingHint
+            )
         }
-        val summaryName = when (targets.size) {
-            0 -> "Luacomic"
-            1 -> targets.first().name
-            2 -> "${targets[0].name} & ${targets[1].name}"
-            else -> "${targets.size} situs (${targets.take(2).joinToString(", ") { it.name }}, dll.)"
+    }
+
+    fun resetSourcePagination(
+        sourceId: String,
+        targetGenre: String = "",
+        resetRejectedCandidates: Boolean = false
+    ) {
+        viewModelScope.launch {
+            prefsRepository.resetPaginationForPair(
+                sourceId = sourceId,
+                targetGenre = targetGenre,
+                resetRejectedCandidates = resetRejectedCandidates
+            )
+            // Refresh pending confirmation dialog immediately if open
+            _pendingFetch.value?.let { req ->
+                if (req.targetGenre.equals(targetGenre, ignoreCase = true) || targetGenre.isBlank()) {
+                    requestFetchConfirmation(
+                        selectedSourceIds = req.selectedSourceIds,
+                        targetGenre = req.targetGenre
+                    )
+                }
+            }
+            val sourceName = uiState.value.sources.firstOrNull { it.id == sourceId }?.name ?: sourceId
+            _messages.tryEmit("Pagination $sourceName direset ke Hal. 1.")
         }
-        val cursors = uiState.value.preferences.fetchPageCursors
-        val startPages = targets.map { src ->
-            cursors[ReaderPreferencesRepository.cursorKey(src.id, targetGenre)] ?: 1
+    }
+
+    fun resetAllPagination() {
+        viewModelScope.launch {
+            prefsRepository.clearFetchPageCursors()
+            _pendingFetch.value?.let { req ->
+                requestFetchConfirmation(
+                    selectedSourceIds = req.selectedSourceIds,
+                    targetGenre = req.targetGenre
+                )
+            }
+            _messages.tryEmit("Semua pagination sumber direset ke Hal. 1.")
         }
-        val minPage = startPages.minOrNull() ?: 1
-        val maxPage = startPages.maxOrNull() ?: 1
-        val wavePageLabel = if (minPage == maxPage) "Hal. $minPage" else "Hal. $minPage–$maxPage"
-        _pendingFetch.value = PendingFetchRequest(
-            sourcesSummary = summaryName,
-            sourceCount = targets.size.coerceAtLeast(1),
-            estimatedMaxItems = DEFAULT_WAVE_CAPACITY,
-            wavePageLabel = wavePageLabel,
-            targetGenre = targetGenre,
-            selectedSourceIds = selectedSourceIds
-        )
     }
 
     fun dismissFetchConfirmation() {
@@ -830,15 +958,12 @@ class HalamanViewModel(
         targetGenre: String = ""
     ) {
         if (_isSyncing.value) return
+        lastFetchTargetGenre = targetGenre
         viewModelScope.launch {
             _isSyncing.value = true
             _syncReport.value = null
             try {
                 repository.ensureDefaultSourcesPresent(uiState.value.sources)
-                val cursors = uiState.value.preferences.fetchPageCursors
-                val pageBySourceId = uiState.value.sources.associate { src ->
-                    src.id to (cursors[ReaderPreferencesRepository.cursorKey(src.id, targetGenre)] ?: 1)
-                }
                 val (summary, duplicates) = repository.syncSourcesAndMerge(
                     sources = uiState.value.sources,
                     existingLibrary = uiState.value.library,
@@ -847,25 +972,33 @@ class HalamanViewModel(
                     selectedSourceIds = selectedSourceIds,
                     targetGenre = targetGenre,
                     maxItemsPerSource = DEFAULT_WAVE_CAPACITY,
-                    pageBySourceId = pageBySourceId,
+                    pageBySourceId = emptyMap(),
                     validateReadableChapters = false
                 )
-                if (summary.nextPageCursors.isNotEmpty()) {
-                    prefsRepository.updateFetchPageCursors(summary.nextPageCursors)
-                }
                 _pendingDuplicates.value = duplicates
                 _bulkGetSummary.value = summary
                 _lastSyncDiagnostics.value = summary
                 _syncReport.value = null
-                val msg = if (summary.succeededSources == 0) {
-                    "Belum bisa mengambil bacaan baru. Periksa koneksi atau buka Pengaturan untuk detail."
+                val msg = if (summary.succeededSources == 0 && summary.newlyAddedCount == 0) {
+                    when {
+                        summary.invalidCursorSources.isNotEmpty() ->
+                            "Cursor tidak valid pada ${summary.invalidCursorSources.joinToString(", ")}. Reset ke Hal. 1 untuk lanjut."
+                        summary.paginationLoopSources.isNotEmpty() ->
+                            "Loop paginasi terdeteksi pada ${summary.paginationLoopSources.joinToString(", ")}. Reset pagination untuk ulang."
+                        else ->
+                            "Belum bisa mengambil bacaan baru. Periksa koneksi atau buka Pengaturan untuk detail."
+                    }
                 } else {
                     val parts = mutableListOf<String>()
                     parts += "+${summary.newlyAddedCount} judul baru"
                     if (summary.updatedCount > 0) parts += "${summary.updatedCount} diperbarui"
+                    if (summary.skippedExistingCount > 0) parts += "${summary.skippedExistingCount} lama dilewati"
                     if (summary.rejectedJunkCount > 0) parts += "${summary.rejectedJunkCount} disaring"
                     if (summary.skippedEmptyCount > 0) parts += "${summary.skippedEmptyCount} tanpa bab dilewati"
                     if (duplicates.isNotEmpty()) parts += "${duplicates.size} duplikat siap ditinjau"
+                    if (summary.invalidCursorSources.isNotEmpty()) {
+                        parts += "Cursor invalid: ${summary.invalidCursorSources.joinToString(", ")}"
+                    }
                     val endSuffix = if (summary.reachedEndSources.isNotEmpty()) {
                         " · Semua halaman ${summary.reachedEndSources.joinToString(", ")} sudah diambil"
                     } else ""
@@ -1185,12 +1318,19 @@ class HalamanViewModel(
     }
 
     fun resolveDuplicates(selectedCandidates: Map<String, DuplicateCandidate>) {
+        val currentGroups = _pendingDuplicates.value
         viewModelScope.launch {
             var saved = 0
             selectedCandidates.values.forEach { candidate ->
                 val res = repository.saveSelectedDuplicateCandidate(candidate)
                 if (res.isSuccess) saved++
             }
+            repository.markDuplicateCandidatesResolution(
+                selectedByGroup = selectedCandidates,
+                allGroups = currentGroups,
+                markRejectedOnDismiss = false,
+                targetGenre = lastFetchTargetGenre
+            )
             _pendingDuplicates.value = emptyList()
             _showDuplicateReview.value = false
             _messages.tryEmit("$saved judul duplikat disimpan sesuai sumber pilihanmu.")
@@ -1388,6 +1528,40 @@ class HalamanViewModel(
         )
     }
 
+    private fun updateCoverRecoveryState(entry: CoverRecoveryStatusEntry) {
+        val current = _coverRecoveryStates.value.toMutableMap()
+        current[entry.key] = entry
+        if (current.size > 96) {
+            val oldest = current.entries.minByOrNull { it.value.lastAttemptAtMillis }?.key
+            if (oldest != null) current.remove(oldest)
+        }
+        _coverRecoveryStates.value = current
+    }
+
+    private fun canStartCoverRecovery(
+        identityKey: String,
+        forceIgnoreCooldown: Boolean
+    ): Pair<Boolean, Int> {
+        val now = System.currentTimeMillis()
+        val existing = _coverRecoveryStates.value[identityKey]
+        if (existing != null) {
+            if (existing.state == CoverRecoveryState.RECOVERING) return false to existing.attemptCount
+            if (!forceIgnoreCooldown && existing.state == CoverRecoveryState.FAILED_PERMANENT) {
+                return false to existing.attemptCount
+            }
+            if (!forceIgnoreCooldown && now < existing.nextRetryAfterMillis) {
+                return false to existing.attemptCount
+            }
+        }
+        return true to (existing?.attemptCount ?: 0)
+    }
+
+    private fun computeCoverBackoffMs(attemptCount: Int): Long = when (attemptCount) {
+        1 -> 5L * 60L * 1000L
+        2 -> 15L * 60L * 1000L
+        else -> 45L * 60L * 1000L
+    }
+
     private fun triggerDetailCoverBackfill(
         manhwa: ManhwaItem,
         generation: Long,
@@ -1396,21 +1570,51 @@ class HalamanViewModel(
     ) {
         val rawUrl = manhwa.sourceUrls.firstOrNull { it.startsWith("http", ignoreCase = true) } ?: return
         val canonical = MangaRouteParser.parse(rawUrl).canonicalSeriesUrl.ifBlank { rawUrl.trim() }
-        val identityKey = "${manhwa.primarySourceId}|${canonical.lowercase()}"
+        val identityKey = CoverRecoveryKey.build(manhwa.primarySourceId, canonical)
+        val (allowed, prevAttempts) = canStartCoverRecovery(identityKey, forceIgnoreCooldown)
+        if (!allowed) return
+        val nextAttempt = prevAttempts + 1
         val now = System.currentTimeMillis()
-        val lastAttempt = synchronized(coverBackfillCooldowns) { coverBackfillCooldowns[identityKey] ?: 0L }
-        val cooldownMs = 15L * 60L * 1000L // 15 minutes per (sourceId + canonicalSeriesUrl)
-        if (!forceIgnoreCooldown && now - lastAttempt < cooldownMs) return
-        synchronized(coverBackfillCooldowns) {
-            coverBackfillCooldowns[identityKey] = now
-            while (coverBackfillCooldowns.size > 64) {
-                val oldestKey = coverBackfillCooldowns.keys.firstOrNull() ?: break
-                coverBackfillCooldowns.remove(oldestKey)
-            }
-        }
+        updateCoverRecoveryState(
+            CoverRecoveryStatusEntry(
+                key = identityKey,
+                state = CoverRecoveryState.RECOVERING,
+                attemptCount = nextAttempt,
+                lastAttemptAtMillis = now,
+                nextRetryAfterMillis = 0L
+            )
+        )
         detailCoverJob?.cancel()
         detailCoverJob = viewModelScope.launch {
-            val enriched = repository.backfillManhwaSeriesMetadata(manhwa, uiState.value.sources) ?: return@launch
+            val enriched = try {
+                repository.backfillManhwaSeriesMetadata(manhwa, uiState.value.sources)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                updateCoverRecoveryState(
+                    CoverRecoveryStatusEntry(
+                        key = identityKey,
+                        state = CoverRecoveryState.FAILED_TEMPORARY,
+                        attemptCount = nextAttempt,
+                        lastAttemptAtMillis = now,
+                        nextRetryAfterMillis = now + computeCoverBackoffMs(nextAttempt),
+                        lastError = e.localizedMessage.orEmpty()
+                    )
+                )
+                return@launch
+            }
+            if (enriched == null) {
+                updateCoverRecoveryState(
+                    CoverRecoveryStatusEntry(
+                        key = identityKey,
+                        state = if (nextAttempt >= 3) CoverRecoveryState.FAILED_PERMANENT else CoverRecoveryState.FAILED_TEMPORARY,
+                        attemptCount = nextAttempt,
+                        lastAttemptAtMillis = now,
+                        nextRetryAfterMillis = now + computeCoverBackoffMs(nextAttempt)
+                    )
+                )
+                return@launch
+            }
             // Race guard: never mutate UI/storage if user already navigated to another Detail screen
             if (detailGenerationId.get() != generation || activeDetailManhwaId != manhwa.id) return@launch
             val candidateCover = enriched.coverUrl?.trim()?.takeIf {
@@ -1450,6 +1654,19 @@ class HalamanViewModel(
                     _hydratedDetailSynopsis.value = synToWrite
                 }
             }
+            updateCoverRecoveryState(
+                CoverRecoveryStatusEntry(
+                    key = identityKey,
+                    state = if (coverToWrite != null || manhwa.coverUrl.isNotBlank()) {
+                        CoverRecoveryState.SUCCESS
+                    } else {
+                        CoverRecoveryState.FAILED_TEMPORARY
+                    },
+                    attemptCount = if (coverToWrite != null) 0 else nextAttempt,
+                    lastAttemptAtMillis = now,
+                    nextRetryAfterMillis = if (coverToWrite != null) 0L else now + computeCoverBackoffMs(nextAttempt)
+                )
+            )
         }
     }
 
@@ -1474,29 +1691,52 @@ class HalamanViewModel(
         ) {
             return
         }
-        val identityKey = "${manhwa.primarySourceId}|${canonical.lowercase()}"
-        val now = System.currentTimeMillis()
-        val cooldownMs = 15L * 60L * 1000L
-        val allowed = synchronized(coverBackfillCooldowns) {
-            val lastAttempt = coverBackfillCooldowns[identityKey] ?: 0L
-            if (now - lastAttempt < cooldownMs) {
-                false
-            } else {
-                coverBackfillCooldowns[identityKey] = now
-                while (coverBackfillCooldowns.size > 64) {
-                    val oldestKey = coverBackfillCooldowns.keys.firstOrNull() ?: break
-                    coverBackfillCooldowns.remove(oldestKey)
-                }
-                true
-            }
-        }
+        val identityKey = CoverRecoveryKey.build(manhwa.primarySourceId, canonical)
+        val (allowed, prevAttempts) = canStartCoverRecovery(identityKey, forceIgnoreCooldown = false)
         if (!allowed || !activeCoverRecoveryKeys.add(identityKey)) return
+        val nextAttempt = prevAttempts + 1
+        val now = System.currentTimeMillis()
+        updateCoverRecoveryState(
+            CoverRecoveryStatusEntry(
+                key = identityKey,
+                state = CoverRecoveryState.RECOVERING,
+                attemptCount = nextAttempt,
+                lastAttemptAtMillis = now
+            )
+        )
 
         viewModelScope.launch {
             try {
                 coverRecoverySemaphore.withPermit {
-                    val enriched = repository.backfillManhwaSeriesMetadata(manhwa, uiState.value.sources)
-                        ?: return@withPermit
+                    val enriched = try {
+                        repository.backfillManhwaSeriesMetadata(manhwa, uiState.value.sources)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        updateCoverRecoveryState(
+                            CoverRecoveryStatusEntry(
+                                key = identityKey,
+                                state = CoverRecoveryState.FAILED_TEMPORARY,
+                                attemptCount = nextAttempt,
+                                lastAttemptAtMillis = now,
+                                nextRetryAfterMillis = now + computeCoverBackoffMs(nextAttempt),
+                                lastError = e.localizedMessage.orEmpty()
+                            )
+                        )
+                        return@withPermit
+                    }
+                    if (enriched == null) {
+                        updateCoverRecoveryState(
+                            CoverRecoveryStatusEntry(
+                                key = identityKey,
+                                state = if (nextAttempt >= 3) CoverRecoveryState.FAILED_PERMANENT else CoverRecoveryState.FAILED_TEMPORARY,
+                                attemptCount = nextAttempt,
+                                lastAttemptAtMillis = now,
+                                nextRetryAfterMillis = now + computeCoverBackoffMs(nextAttempt)
+                            )
+                        )
+                        return@withPermit
+                    }
                     val candidateCover = enriched.coverUrl?.trim()?.takeIf {
                         it.startsWith("https://", ignoreCase = true) || it.startsWith("http://", ignoreCase = true)
                     }
@@ -1531,6 +1771,19 @@ class HalamanViewModel(
                             expectedOldCoverUrl = manhwa.coverUrl
                         )
                     }
+                    updateCoverRecoveryState(
+                        CoverRecoveryStatusEntry(
+                            key = identityKey,
+                            state = if (coverToWrite != null || manhwa.coverUrl.isNotBlank()) {
+                                CoverRecoveryState.SUCCESS
+                            } else {
+                                CoverRecoveryState.FAILED_TEMPORARY
+                            },
+                            attemptCount = if (coverToWrite != null) 0 else nextAttempt,
+                            lastAttemptAtMillis = now,
+                            nextRetryAfterMillis = if (coverToWrite != null) 0L else now + computeCoverBackoffMs(nextAttempt)
+                        )
+                    )
                 }
             } finally {
                 activeCoverRecoveryKeys.remove(identityKey)
@@ -1682,13 +1935,25 @@ class HalamanViewModel(
             }
             if (chapterSwitchSeq != token) return@launch
             val pages = loadResult.pages
-            val effectiveChapter = if (loadResult.status == com.example.data.model.ChapterAccessStatus.PAYWALLED && !targetChapter.isLocked) {
-                targetChapter.copy(
+            val effectiveChapter = if (loadResult.status == com.example.data.model.ChapterAccessStatus.PAYWALLED &&
+                (!targetChapter.isLocked || targetChapter.accessState != ChapterAccessState.PAID)
+            ) {
+                val paidChapter = targetChapter.copy(
                     isLocked = true,
+                    accessState = ChapterAccessState.PAID,
                     coinPrice = loadResult.coinPrice,
                     unlockAtMillis = loadResult.unlockAtMillis,
                     lockReason = loadResult.message
                 )
+                repository.updateChapterAccessState(
+                    manhwaId = manhwa.id,
+                    chapter = paidChapter,
+                    accessState = ChapterAccessState.PAID,
+                    coinPrice = loadResult.coinPrice,
+                    unlockAtMillis = loadResult.unlockAtMillis,
+                    lockReason = loadResult.message
+                )
+                paidChapter
             } else {
                 targetChapter
             }
@@ -1765,13 +2030,25 @@ class HalamanViewModel(
             )
             val loadResult = repository.loadChapterPagesDetailed(manhwa, chapter)
             if (chapterSwitchSeq != token) return@launch
-            val effectiveChapter = if (loadResult.status == com.example.data.model.ChapterAccessStatus.PAYWALLED && !chapter.isLocked) {
-                chapter.copy(
+            val effectiveChapter = if (loadResult.status == com.example.data.model.ChapterAccessStatus.PAYWALLED &&
+                (!chapter.isLocked || chapter.accessState != ChapterAccessState.PAID)
+            ) {
+                val paidChapter = chapter.copy(
                     isLocked = true,
+                    accessState = ChapterAccessState.PAID,
                     coinPrice = loadResult.coinPrice,
                     unlockAtMillis = loadResult.unlockAtMillis,
                     lockReason = loadResult.message
                 )
+                repository.updateChapterAccessState(
+                    manhwaId = manhwa.id,
+                    chapter = paidChapter,
+                    accessState = ChapterAccessState.PAID,
+                    coinPrice = loadResult.coinPrice,
+                    unlockAtMillis = loadResult.unlockAtMillis,
+                    lockReason = loadResult.message
+                )
+                paidChapter
             } else {
                 chapter
             }
@@ -1834,6 +2111,55 @@ class HalamanViewModel(
             } catch (_: Exception) {
                 // Silent background preload failure
             }
+        }
+    }
+
+    /**
+     * Promotes chapter access state strictly from reader proof, keeping access state
+     * independent from per-image download errors:
+     * - Explicit paywall -> [ChapterAccessState.PAID]
+     * - At least 1 loaded panel / text page with no paywall -> [ChapterAccessState.FREE]
+     *   (even e.g. 19/20 panels loaded with 1 broken image)
+     * - 0 panels & no paywall (timeout/network error) -> stays [ChapterAccessState.UNVERIFIED]
+     */
+    fun reportChapterAccessProof(
+        manhwaId: String,
+        chapter: ChapterSummary,
+        loadedPanelCount: Int,
+        totalPanelCount: Int,
+        isPaywallDetected: Boolean
+    ) {
+        val nextState = when {
+            isPaywallDetected -> ChapterAccessState.PAID
+            chapter.accessState == ChapterAccessState.EXTERNAL -> return
+            chapter.accessState == ChapterAccessState.UPCOMING -> return
+            loadedPanelCount > 0 && chapter.accessState == ChapterAccessState.UNVERIFIED -> ChapterAccessState.FREE
+            else -> return
+        }
+        val effectiveLocked = nextState == ChapterAccessState.PAID
+        val updatedChapter = chapter.copy(
+            accessState = nextState,
+            isLocked = effectiveLocked,
+            coinPrice = if (nextState == ChapterAccessState.FREE) 0 else chapter.coinPrice,
+            unlockAtMillis = if (nextState == ChapterAccessState.FREE) 0L else chapter.unlockAtMillis,
+            lockReason = if (nextState == ChapterAccessState.FREE) "" else chapter.lockReason
+        )
+        _detailChapters.value = _detailChapters.value.map {
+            if (it.id == chapter.id) updatedChapter else it
+        }
+        val rs = _readerState.value
+        if (rs.manhwa?.id == manhwaId) {
+            _readerState.value = rs.copy(
+                chapters = rs.chapters.map { if (it.id == chapter.id) updatedChapter else it },
+                activeChapter = if (rs.activeChapter?.id == chapter.id) updatedChapter else rs.activeChapter
+            )
+        }
+        viewModelScope.launch {
+            repository.updateChapterAccessState(
+                manhwaId = manhwaId,
+                chapter = updatedChapter,
+                accessState = nextState
+            )
         }
     }
 
@@ -1978,8 +2304,12 @@ class HalamanViewModel(
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
-            val repo = HalamanRepository(application.applicationContext, isGuest = isGuest)
             val prefs = ReaderPreferencesRepository(application.applicationContext)
+            val repo = HalamanRepository(
+                application.applicationContext,
+                isGuest = isGuest,
+                paginationStore = prefs
+            )
             return HalamanViewModel(uid, repo, prefs, isGuest = isGuest) as T
         }
     }

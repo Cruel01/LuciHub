@@ -54,7 +54,8 @@ class GuestLocalRepository(
     private val guestDao: GuestDao,
     private val offlineDao: OfflineDao,
     private val fetcher: MultiSourceFetcher,
-    private val aiService: GeminiAiService
+    private val aiService: GeminiAiService,
+    private val paginationStore: WavePaginationStore = InMemoryWavePaginationStore()
 ) {
     private val guestValidSearchCache: MutableMap<String, Map<String, List<SmartSearchCandidate>>> =
         java.util.Collections.synchronizedMap(
@@ -469,130 +470,25 @@ class GuestLocalRepository(
         pageBySourceId: Map<String, Int> = emptyMap(),
         validateReadableChapters: Boolean = false
     ): Pair<BulkGetSummary, List<DuplicateGroup>> {
-        val normalizedAll = curatedBuiltInSources(sources.map(::normalizeLegacySourceInMemory))
-        val targetSources = when {
-            !selectedSourceIds.isNullOrEmpty() -> normalizedAll.filter { it.id in selectedSourceIds }
-            else -> {
-                val enabledOnes = normalizedAll.filter { it.enabled }
-                enabledOnes.ifEmpty {
-                    normalizedAll.filter { it.id == "src_luacomic" || it.name.contains("lua", true) }.take(1)
-                }
+        val port = object : WaveLibraryPort {
+            override suspend fun updateSourceSyncStatus(source: ManhwaSource, statusMessage: String) {
+                guestDao.upsertSource(
+                    GuestSourceEntity(
+                        id = source.id,
+                        name = source.name,
+                        baseUrl = source.baseUrl,
+                        adapterType = source.adapterType,
+                        enabled = source.enabled,
+                        lastSyncStatus = statusMessage.take(300)
+                    )
+                )
             }
-        }
-        val safeMax = maxItemsPerSource.coerceIn(1, DEFAULT_WAVE_CAPACITY)
-        val fetchResults = fetcher.fetchSourcesConcurrently(
-            sources = targetSources,
-            query = query,
-            preferredLang = preferredLang,
-            targetGenre = targetGenre,
-            maxItemsPerSource = safeMax,
-            pageBySourceId = pageBySourceId
-        )
-        val resultBySourceId = fetchResults.associateBy { it.sourceId }
 
-        for (src in targetSources) {
-            val res = resultBySourceId[src.id] ?: continue
-            guestDao.upsertSource(
-                GuestSourceEntity(
-                    id = src.id,
-                    name = src.name,
-                    baseUrl = src.baseUrl,
-                    adapterType = src.adapterType,
-                    enabled = src.enabled,
-                    lastSyncStatus = res.statusMessage.take(300)
-                )
-            )
-        }
-
-        val rawDrafts = fetchResults
-            .filter { it.success }
-            .flatMap { it.items }
-            .distinctBy { "${it.sourceName.lowercase()}::${it.normalizedKey.ifBlank { normalizeTitleKey(it.title) }}" }
-            .take(DEFAULT_WAVE_CAPACITY)
-        val totalRejectedJunk = fetchResults.sumOf { it.rejectedJunkCount }
-        val (allDrafts, skippedEmptyCount) = if (validateReadableChapters && rawDrafts.isNotEmpty()) {
-            fetcher.filterReadableDrafts(rawDrafts, preferredLang = preferredLang)
-        } else {
-            rawDrafts to 0
-        }
-        val groupedByKey = allDrafts
-            .filter { it.normalizedKey.isNotBlank() || normalizeTitleKey(it.title).isNotBlank() }
-            .groupBy { it.normalizedKey.ifBlank { normalizeTitleKey(it.title) } }
-
-        val existingByKey = existingLibrary.associateBy { it.normalizedKey }
-        val duplicateGroups = mutableListOf<DuplicateGroup>()
-        var newlyAddedCount = 0
-        var updatedCount = 0
-
-        for ((key, drafts) in groupedByKey) {
-            val distinctSources = drafts.distinctBy { it.sourceName.lowercase() }
-            val existing = existingByKey[key]
-            val hasConflictWithExisting = existing != null &&
-                distinctSources.any { d -> existing.sourceNames.none { it.equals(d.sourceName, ignoreCase = true) } }
-
-            if (distinctSources.size >= 2 || hasConflictWithExisting) {
-                val candidates = mutableListOf<DuplicateCandidate>()
-                if (existing != null) {
-                    candidates.add(
-                        DuplicateCandidate(
-                            candidateId = "existing_${existing.id}",
-                            existingManhwaId = existing.id,
-                            title = existing.title,
-                            normalizedKey = key,
-                            synopsis = cleanSynopsisText(existing.synopsis),
-                            coverUrl = existing.coverUrl,
-                            author = existing.author,
-                            coverRefererUrl = existing.coverRefererUrl,
-                            status = existing.statusEnum(),
-                            rating = existing.rating,
-                            totalChapters = existing.totalChapters,
-                            rawTags = existing.rawTags,
-                            sourceId = existing.primarySourceId,
-                            sourceName = existing.sourceNames.firstOrNull() ?: "Tersimpan",
-                            sourceUrl = existing.sourceUrls.firstOrNull().orEmpty(),
-                            externalId = existing.externalId,
-                            lastUpdatedMillis = existing.effectiveUpdatedMillis(),
-                            latestChapterLabel = existing.latestChapterLabel,
-                            recentChaptersSummary = existing.recentChaptersSummary
-                        )
-                    )
-                }
-                distinctSources.forEach { d ->
-                    candidates.add(
-                        DuplicateCandidate(
-                            candidateId = "${d.sourceName}_${d.externalId.ifBlank { key }}",
-                            existingManhwaId = null,
-                            title = d.title,
-                            normalizedKey = key,
-                            synopsis = cleanSynopsisText(d.synopsis),
-                            coverUrl = d.coverUrl,
-                            author = d.author,
-                            coverRefererUrl = d.coverRefererUrl.ifBlank {
-                                MangaRouteParser.pickBestCoverReferer(d.coverUrl, "", listOf(d.sourceUrl))
-                            },
-                            status = d.status,
-                            rating = d.rating,
-                            totalChapters = d.totalChapters,
-                            rawTags = d.rawTags,
-                            sourceId = d.sourceId,
-                            sourceName = d.sourceName,
-                            sourceUrl = d.sourceUrl,
-                            externalId = d.externalId,
-                            lastUpdatedMillis = d.lastUpdatedMillis,
-                            latestChapterLabel = d.latestChapterLabel,
-                            recentChaptersSummary = d.recentChaptersSummary
-                        )
-                    )
-                }
-                duplicateGroups.add(
-                    DuplicateGroup(
-                        normalizedKey = key,
-                        displayTitle = distinctSources.first().title,
-                        candidates = candidates.distinctBy { it.sourceName.lowercase() }
-                    )
-                )
-            } else {
-                val draft = distinctSources.first()
+            override suspend fun persistSingleDraft(
+                key: String,
+                draft: com.example.data.network.FetchedManhwaDraft,
+                existing: ManhwaItem?
+            ): ManhwaItem {
                 val id = sanitizeId(existing?.id ?: "mh_${draft.sourceName}_${draft.externalId.ifBlank { key }}")
                 val current = existing?.let { guestDao.getManhwa(it.id) }
                 val resolvedReferer = draft.coverRefererUrl.ifBlank {
@@ -600,82 +496,56 @@ class GuestLocalRepository(
                         MangaRouteParser.pickBestCoverReferer(draft.coverUrl, "", listOf(draft.sourceUrl))
                     }
                 }
-                guestDao.upsertManhwa(
-                    GuestManhwaEntity(
-                        id = id,
-                        title = draft.title.take(200),
-                        normalizedKey = key.take(200),
-                        synopsis = cleanSynopsisText(draft.synopsis).ifBlank { current?.synopsis.orEmpty() }.take(4000),
-                        coverUrl = draft.coverUrl.ifBlank { current?.coverUrl.orEmpty() }.take(600),
-                        coverRefererUrl = resolvedReferer.take(600),
-                        author = draft.author.ifBlank { current?.author.orEmpty() }.take(120),
-                        status = draft.status.name,
-                        rating = maxOf(current?.rating ?: 0.0, draft.rating.coerceIn(0.0, 10.0)),
-                        totalChapters = maxOf(current?.totalChapters ?: 0L, draft.totalChapters.coerceIn(0L, 50000L)),
-                        rawTagsCsv = GuestManhwaEntity.encodeList((current?.toDomain()?.rawTags.orEmpty() + draft.rawTags).take(40)),
-                        normalizedGenresCsv = current?.normalizedGenresCsv.orEmpty(),
-                        sourceNamesCsv = draft.sourceName,
-                        sourceUrlsCsv = draft.sourceUrl,
-                        primarySourceId = draft.sourceId,
-                        externalId = draft.externalId.ifBlank { current?.externalId.orEmpty() },
-                        favorite = current?.favorite ?: false,
-                        manualEntry = false,
-                        updatedAt = System.currentTimeMillis(),
-                        lastUpdatedMillis = draft.lastUpdatedMillis.takeIf { it > 0L } ?: System.currentTimeMillis(),
-                        latestChapterLabel = draft.latestChapterLabel.ifBlank { current?.latestChapterLabel.orEmpty() },
-                        recentChaptersSummary = draft.recentChaptersSummary.ifBlank { current?.recentChaptersSummary.orEmpty() },
-                        altTitlesCsv = GuestManhwaEntity.encodeList(
-                            TitleMatchHelper.mergeAltTitles(
-                                draft.title,
-                                current?.toDomain()?.altTitles.orEmpty(),
-                                draft.altTitles
-                            )
-                        ),
-                        readingStatus = current?.readingStatus ?: ReadingShelfStatus.NONE.name
-                    )
+                val entity = GuestManhwaEntity(
+                    id = id,
+                    title = draft.title.take(200),
+                    normalizedKey = key.take(200),
+                    synopsis = cleanSynopsisText(draft.synopsis).ifBlank { current?.synopsis.orEmpty() }.take(4000),
+                    coverUrl = draft.coverUrl.ifBlank { current?.coverUrl.orEmpty() }.take(600),
+                    coverRefererUrl = resolvedReferer.take(600),
+                    author = draft.author.ifBlank { current?.author.orEmpty() }.take(120),
+                    status = draft.status.name,
+                    rating = maxOf(current?.rating ?: 0.0, draft.rating.coerceIn(0.0, 10.0)),
+                    totalChapters = maxOf(current?.totalChapters ?: 0L, draft.totalChapters.coerceIn(0L, 50000L)),
+                    rawTagsCsv = GuestManhwaEntity.encodeList((current?.toDomain()?.rawTags.orEmpty() + draft.rawTags).take(40)),
+                    normalizedGenresCsv = current?.normalizedGenresCsv.orEmpty(),
+                    sourceNamesCsv = draft.sourceName,
+                    sourceUrlsCsv = draft.sourceUrl,
+                    primarySourceId = draft.sourceId,
+                    externalId = draft.externalId.ifBlank { current?.externalId.orEmpty() },
+                    favorite = current?.favorite ?: false,
+                    manualEntry = false,
+                    updatedAt = System.currentTimeMillis(),
+                    lastUpdatedMillis = draft.lastUpdatedMillis.takeIf { it > 0L } ?: System.currentTimeMillis(),
+                    latestChapterLabel = draft.latestChapterLabel.ifBlank { current?.latestChapterLabel.orEmpty() },
+                    recentChaptersSummary = draft.recentChaptersSummary.ifBlank { current?.recentChaptersSummary.orEmpty() },
+                    altTitlesCsv = GuestManhwaEntity.encodeList(
+                        TitleMatchHelper.mergeAltTitles(
+                            draft.title,
+                            current?.toDomain()?.altTitles.orEmpty(),
+                            draft.altTitles
+                        )
+                    ),
+                    readingStatus = current?.readingStatus ?: ReadingShelfStatus.NONE.name
                 )
-                if (existing != null) updatedCount++ else newlyAddedCount++
+                guestDao.upsertManhwa(entity)
+                return entity.toDomain()
             }
         }
-
-        val nextPageCursors = fetchResults
-            .filter { it.success }
-            .associate { ReaderPreferencesRepository.cursorKey(it.sourceId, targetGenre) to it.nextPageSuggestion }
-        val reachedEndSources = fetchResults
-            .filter { it.success && it.reachedEnd && it.items.isNotEmpty() }
-            .map { it.sourceName }
-
-        val summary = BulkGetSummary(
-            totalSources = targetSources.size,
-            succeededSources = fetchResults.count { it.success },
-            savedUniqueCount = newlyAddedCount + updatedCount,
-            duplicateGroupCount = duplicateGroups.size,
-            sourceStatuses = fetchResults.map {
-                SourceStatusSummary(
-                    sourceName = it.sourceName,
-                    success = it.success,
-                    itemCount = it.items.size,
-                    message = it.statusMessage,
-                    httpCode = it.httpCode,
-                    endpointUrl = it.endpointUrl,
-                    errorDetail = it.errorDetail,
-                    rejectedJunkCount = it.rejectedJunkCount,
-                    fetchState = it.fetchState,
-                    failureCategory = it.failureCategory,
-                    finalUrl = it.finalUrl,
-                    contentType = it.contentType,
-                    responseSnippet = it.responseSnippet
-                )
-            },
+        return WaveFetchCoordinator.runWave(
+            fetcher = fetcher,
+            store = paginationStore,
+            libraryPort = port,
+            sources = sources,
+            existingLibrary = existingLibrary,
+            query = query,
+            preferredLang = preferredLang,
+            selectedSourceIds = selectedSourceIds,
             targetGenre = targetGenre,
-            newlyAddedCount = newlyAddedCount,
-            updatedCount = updatedCount,
-            skippedEmptyCount = skippedEmptyCount,
-            rejectedJunkCount = totalRejectedJunk,
-            reachedEndSources = reachedEndSources,
-            nextPageCursors = nextPageCursors
+            maxNewGroups = maxItemsPerSource,
+            pageBySourceId = pageBySourceId,
+            validateReadableChapters = validateReadableChapters
         )
-        return summary to duplicateGroups
     }
 
     suspend fun reloadExistingReadings(

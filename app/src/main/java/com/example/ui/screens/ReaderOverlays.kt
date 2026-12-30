@@ -47,6 +47,7 @@ import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.OpenInBrowser
@@ -57,6 +58,7 @@ import java.util.Locale
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -199,7 +201,22 @@ internal fun ReaderChapterPickerSheet(
                 ) {
                     items(chapters, key = { it.id }) { chapter ->
                         val isActive = chapter.id == activeChapterId
-                        val locked = chapter.isLocked
+                        val accessState = when {
+                            chapter.accessState == com.example.data.model.ChapterAccessState.EXTERNAL ->
+                                com.example.data.model.ChapterAccessState.EXTERNAL
+                            chapter.accessState == com.example.data.model.ChapterAccessState.UPCOMING ->
+                                com.example.data.model.ChapterAccessState.UPCOMING
+                            chapter.accessState == com.example.data.model.ChapterAccessState.PAID || chapter.isLocked ->
+                                com.example.data.model.ChapterAccessState.PAID
+                            chapter.accessState == com.example.data.model.ChapterAccessState.UNVERIFIED ->
+                                com.example.data.model.ChapterAccessState.UNVERIFIED
+                            else -> com.example.data.model.ChapterAccessState.FREE
+                        }
+                        val isPaid = accessState == com.example.data.model.ChapterAccessState.PAID
+                        val isUpcoming = accessState == com.example.data.model.ChapterAccessState.UPCOMING
+                        val isExternal = accessState == com.example.data.model.ChapterAccessState.EXTERNAL
+                        val isUnverified = accessState == com.example.data.model.ChapterAccessState.UNVERIFIED
+                        val isDimmed = isPaid || isUpcoming
                         val unlockShort = remember(chapter.unlockAtMillis) {
                             if (chapter.unlockAtMillis > System.currentTimeMillis()) {
                                 SimpleDateFormat("d MMM", Locale.forLanguageTag("id-ID"))
@@ -210,12 +227,12 @@ internal fun ReaderChapterPickerSheet(
                             shape = RoundedCornerShape(16.dp),
                             color = when {
                                 isActive -> MaterialTheme.colorScheme.primaryContainer
-                                locked -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f)
+                                isDimmed -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f)
                                 else -> MaterialTheme.colorScheme.surfaceVariant
                             },
                             border = when {
                                 isActive -> BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.6f))
-                                locked -> BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+                                isDimmed -> BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
                                 else -> null
                             },
                             modifier = Modifier
@@ -238,7 +255,7 @@ internal fun ReaderChapterPickerSheet(
                                         style = MaterialTheme.typography.titleSmall,
                                         color = when {
                                             isActive -> MaterialTheme.colorScheme.onPrimaryContainer
-                                            locked -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                                            isDimmed -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
                                             else -> MaterialTheme.colorScheme.onSurface
                                         },
                                         maxLines = 1,
@@ -246,9 +263,14 @@ internal fun ReaderChapterPickerSheet(
                                     )
                                     val metaParts = buildList {
                                         if (chapter.sourceName.isNotBlank()) add(chapter.sourceName)
-                                        if (chapter.pageCount > 0 && !locked) add("${chapter.pageCount} hal")
-                                        if (locked && unlockShort.isNotBlank()) add("Gratis $unlockShort")
-                                        else if (locked && chapter.lockReason.isNotBlank()) add(chapter.lockReason)
+                                        if (chapter.pageCount > 0 && !isDimmed && !isExternal) add("${chapter.pageCount} hal")
+                                        when {
+                                            isPaid && unlockShort.isNotBlank() -> add("Gratis $unlockShort")
+                                            isPaid && chapter.lockReason.isNotBlank() -> add(chapter.lockReason)
+                                            isUpcoming && unlockShort.isNotBlank() -> add("Gratis $unlockShort")
+                                            isExternal -> add("Situs resmi")
+                                            isUnverified -> add("Belum dicek")
+                                        }
                                     }
                                     if (metaParts.isNotEmpty()) {
                                         Text(
@@ -264,34 +286,98 @@ internal fun ReaderChapterPickerSheet(
                                         )
                                     }
                                 }
-                                if (locked) {
-                                    Surface(
-                                        shape = RoundedCornerShape(50.dp),
-                                        color = MaterialTheme.colorScheme.surface,
-                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
-                                        modifier = Modifier.testTag("reader_chapter_locked_${chapter.id}")
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                when (accessState) {
+                                    com.example.data.model.ChapterAccessState.PAID,
+                                    com.example.data.model.ChapterAccessState.UPCOMING,
+                                    com.example.data.model.ChapterAccessState.EXTERNAL -> {
+                                        val badgeIcon = when (accessState) {
+                                            com.example.data.model.ChapterAccessState.EXTERNAL -> Icons.Rounded.OpenInBrowser
+                                            com.example.data.model.ChapterAccessState.UPCOMING -> Icons.Rounded.Schedule
+                                            else -> Icons.Rounded.Lock
+                                        }
+                                        val badgeText = when (accessState) {
+                                            com.example.data.model.ChapterAccessState.EXTERNAL -> "Resmi"
+                                            com.example.data.model.ChapterAccessState.UPCOMING ->
+                                                if (unlockShort.isNotBlank()) "Gratis $unlockShort" else "Segera"
+                                            else -> if (chapter.coinPrice > 0) "${chapter.coinPrice} koin" else "Berbayar"
+                                        }
+                                        val badgeTint = when (accessState) {
+                                            com.example.data.model.ChapterAccessState.EXTERNAL -> MaterialTheme.colorScheme.secondary
+                                            com.example.data.model.ChapterAccessState.UPCOMING -> MaterialTheme.colorScheme.tertiary
+                                            else -> MaterialTheme.colorScheme.primary
+                                        }
+                                        Surface(
+                                            shape = RoundedCornerShape(50.dp),
+                                            color = MaterialTheme.colorScheme.surface,
+                                            border = BorderStroke(1.dp, badgeTint.copy(alpha = 0.4f)),
+                                            modifier = Modifier.testTag("reader_chapter_locked_${chapter.id}")
                                         ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.Lock,
-                                                contentDescription = "Bab berbayar",
-                                                tint = MaterialTheme.colorScheme.primary,
-                                                modifier = Modifier.size(12.dp)
-                                            )
-                                            Text(
-                                                text = if (chapter.coinPrice > 0) "${chapter.coinPrice} koin" else "Berbayar",
-                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                                color = MaterialTheme.colorScheme.primary,
-                                                maxLines = 1
-                                            )
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = badgeIcon,
+                                                    contentDescription = badgeText,
+                                                    tint = badgeTint,
+                                                    modifier = Modifier.size(12.dp)
+                                                )
+                                                Text(
+                                                    text = badgeText,
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                                    color = badgeTint,
+                                                    maxLines = 1
+                                                )
+                                            }
+                                        }
+                                    }
+                                    com.example.data.model.ChapterAccessState.UNVERIFIED -> {
+                                        Surface(
+                                            shape = RoundedCornerShape(50.dp),
+                                            color = MaterialTheme.colorScheme.surface,
+                                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)),
+                                            modifier = Modifier.testTag("reader_chapter_unverified_${chapter.id}")
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.HelpOutline,
+                                                    contentDescription = "Belum dicek",
+                                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.size(12.dp)
+                                                )
+                                                Text(
+                                                    text = "Cek",
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1
+                                                )
+                                            }
+                                        }
+                                    }
+                                    com.example.data.model.ChapterAccessState.FREE -> {
+                                        if (!isActive && !chapter.offlineSaved) {
+                                            Surface(
+                                                shape = RoundedCornerShape(50.dp),
+                                                color = MaterialTheme.colorScheme.surface,
+                                                modifier = Modifier.testTag("reader_chapter_free_${chapter.id}")
+                                            ) {
+                                                Text(
+                                                    text = "Gratis",
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                                    color = MaterialTheme.colorScheme.primary,
+                                                    maxLines = 1,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                                )
+                                            }
                                         }
                                     }
                                 }
-                                if (chapter.offlineSaved && !locked) {
+                                if (chapter.offlineSaved && !isDimmed && !isExternal) {
                                     Icon(
                                         imageVector = Icons.Rounded.CloudDone,
                                         contentDescription = "Tersimpan offline",
@@ -1008,9 +1094,11 @@ internal fun ReaderWebViewFallback(
                         }
                     },
                     update = { webView ->
-                        webViewRef = webView
-                        if (webView.url != chapterUrl && chapterUrl.startsWith("http")) {
-                            webView.loadUrl(chapterUrl)
+                        if (!renderProcessGone) {
+                            webViewRef = webView
+                            if (webView.url != chapterUrl && chapterUrl.startsWith("http")) {
+                                webView.loadUrl(chapterUrl)
+                            }
                         }
                     },
                     modifier = Modifier.fillMaxSize()

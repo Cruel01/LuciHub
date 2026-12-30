@@ -158,8 +158,17 @@ fun ReaderScreen(
     onAutoScrollSpeedChange: (Int) -> Unit = {},
     onProgressLineChange: (ProgressLinePosition) -> Unit = {},
     onReadingModeChange: (ReaderReadingMode) -> Unit = {},
-    onResetReaderSettings: () -> Unit = {}
+    onResetReaderSettings: () -> Unit = {},
+    onReportChapterAccessProof: (
+        manhwaId: String,
+        chapter: ChapterSummary,
+        loadedPanelCount: Int,
+        totalPanelCount: Int,
+        isPaywallDetected: Boolean
+    ) -> Unit = { _, _, _, _, _ -> }
 ) {
+    val currentOnReportProof by rememberUpdatedState(onReportChapterAccessProof)
+    var proofReportedForChapterId by remember(readerState.activeChapter?.id) { mutableStateOf(false) }
     val currentOnExitAndSave by rememberUpdatedState(onExitAndSave)
     var exitSaved by remember(readerState.manhwa?.id) { mutableStateOf(false) }
 
@@ -756,6 +765,14 @@ fun ReaderScreen(
                                                 failedPageReasons[idx] = "Server mengirim gambar kosong/spacer (${w}×${h}px)."
                                             } else {
                                                 failedPageReasons.remove(idx)
+                                                if (!proofReportedForChapterId) {
+                                                    val mId = readerState.manhwa?.id
+                                                    val ch = readerState.activeChapter
+                                                    if (mId != null && ch != null) {
+                                                        proofReportedForChapterId = true
+                                                        currentOnReportProof(mId, ch, 1, readerState.pages.size, false)
+                                                    }
+                                                }
                                             }
                                         },
                                         onError = { errorState ->
@@ -820,6 +837,16 @@ fun ReaderScreen(
                                     )
                                 }
                             } else if (!page.textParagraph.isNullOrBlank()) {
+                                LaunchedEffect(readerState.activeChapter?.id, idx) {
+                                    if (!proofReportedForChapterId) {
+                                        val mId = readerState.manhwa?.id
+                                        val ch = readerState.activeChapter
+                                        if (mId != null && ch != null) {
+                                            proofReportedForChapterId = true
+                                            currentOnReportProof(mId, ch, 1, readerState.pages.size, false)
+                                        }
+                                    }
+                                }
                                 Column(
                                     modifier = Modifier
                                         .widthIn(max = 680.dp)
@@ -1107,6 +1134,14 @@ fun ReaderScreen(
                                             failedPageReasons[idx] = "Server mengirim gambar kosong/spacer (${w}×${h}px)."
                                         } else {
                                             failedPageReasons.remove(idx)
+                                            if (!proofReportedForChapterId) {
+                                                val mId = readerState.manhwa?.id
+                                                val ch = readerState.activeChapter
+                                                if (mId != null && ch != null) {
+                                                    proofReportedForChapterId = true
+                                                    currentOnReportProof(mId, ch, 1, readerState.pages.size, false)
+                                                }
+                                            }
                                         }
                                     },
                                     onError = { errorState ->
@@ -1176,6 +1211,16 @@ fun ReaderScreen(
                                 )
                             }
                         } else if (!page.textParagraph.isNullOrBlank()) {
+                            LaunchedEffect(readerState.activeChapter?.id, idx) {
+                                if (!proofReportedForChapterId) {
+                                    val mId = readerState.manhwa?.id
+                                    val ch = readerState.activeChapter
+                                    if (mId != null && ch != null) {
+                                        proofReportedForChapterId = true
+                                        currentOnReportProof(mId, ch, 1, readerState.pages.size, false)
+                                    }
+                                }
+                            }
                             Surface(
                                 color = Color.Transparent,
                                 modifier = Modifier

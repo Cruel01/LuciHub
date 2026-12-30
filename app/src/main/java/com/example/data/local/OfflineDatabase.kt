@@ -17,6 +17,7 @@ import com.example.data.model.AdapterType
 import com.example.data.model.AiRecommendation
 import com.example.data.model.BookmarkEntry
 import com.example.data.model.BookmarkType
+import com.example.data.model.ChapterAccessState
 import com.example.data.model.ChapterSummary
 import com.example.data.model.ManhwaItem
 import com.example.data.model.ManhwaSource
@@ -79,25 +80,34 @@ data class CachedChapterEntity(
     val coinPrice: Int,
     val unlockAtMillis: Long,
     val lockReason: String,
-    val cachedAtMillis: Long = System.currentTimeMillis()
+    val cachedAtMillis: Long = System.currentTimeMillis(),
+    val accessState: String = ChapterAccessState.UNVERIFIED.name
 ) {
-    fun toDomain(offlineSaved: Boolean): ChapterSummary = ChapterSummary(
-        id = chapterId,
-        manhwaId = manhwaId,
-        number = number,
-        title = title,
-        sourceName = sourceName,
-        externalUrl = externalUrl,
-        pageCount = pageCount,
-        offlineSaved = offlineSaved,
-        languageCode = languageCode,
-        publishedAtMillis = publishedAtMillis,
-        thumbnailUrl = thumbnailUrl,
-        isLocked = isLocked,
-        coinPrice = coinPrice,
-        unlockAtMillis = unlockAtMillis,
-        lockReason = lockReason
-    )
+    fun toDomain(offlineSaved: Boolean): ChapterSummary {
+        val resolvedAccess = ChapterAccessState.fromRaw(accessState)
+        val effectiveLocked = when (resolvedAccess) {
+            ChapterAccessState.PAID, ChapterAccessState.UPCOMING -> true
+            ChapterAccessState.FREE, ChapterAccessState.EXTERNAL, ChapterAccessState.UNVERIFIED -> false
+        }
+        return ChapterSummary(
+            id = chapterId,
+            manhwaId = manhwaId,
+            number = number,
+            title = title,
+            sourceName = sourceName,
+            externalUrl = externalUrl,
+            pageCount = pageCount,
+            offlineSaved = offlineSaved,
+            languageCode = languageCode,
+            publishedAtMillis = publishedAtMillis,
+            thumbnailUrl = thumbnailUrl,
+            isLocked = effectiveLocked,
+            coinPrice = coinPrice,
+            unlockAtMillis = unlockAtMillis,
+            lockReason = lockReason,
+            accessState = resolvedAccess
+        )
+    }
 
     companion object {
         fun fromDomain(
@@ -123,7 +133,8 @@ data class CachedChapterEntity(
                 coinPrice = ch.coinPrice,
                 unlockAtMillis = ch.unlockAtMillis,
                 lockReason = ch.lockReason,
-                cachedAtMillis = cachedAtMillis
+                cachedAtMillis = cachedAtMillis,
+                accessState = ch.accessState.name
             )
     }
 }
@@ -470,6 +481,30 @@ interface OfflineDao {
 
     @Query(
         """
+        UPDATE cached_chapters
+        SET accessState = :accessState,
+            isLocked = :isLocked,
+            coinPrice = :coinPrice,
+            unlockAtMillis = :unlockAtMillis,
+            lockReason = :lockReason
+        WHERE manhwaId = :manhwaId
+          AND chapterId = :chapterId
+          AND (:sourceId = '' OR sourceId = :sourceId)
+        """
+    )
+    suspend fun updateChapterAccessState(
+        manhwaId: String,
+        chapterId: String,
+        sourceId: String = "",
+        accessState: String,
+        isLocked: Boolean,
+        coinPrice: Int = 0,
+        unlockAtMillis: Long = 0L,
+        lockReason: String = ""
+    )
+
+    @Query(
+        """
         DELETE FROM cached_chapters
         WHERE manhwaId = :manhwaId AND sourceId = :sourceId AND canonicalSeriesUrl = :canonicalSeriesUrl
         """
@@ -691,7 +726,7 @@ interface GuestDao {
         ChapterCacheMetaEntity::class,
         CachedChapterPagesEntity::class
     ],
-    version = 9,
+    version = 10,
     exportSchema = false
 )
 abstract class HalamanDatabase : RoomDatabase() {
@@ -893,6 +928,58 @@ abstract class HalamanDatabase : RoomDatabase() {
             }
         }
 
+        internal val MIGRATION_9_10 = object : Migration(9, 10) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE cached_chapters ADD COLUMN accessState TEXT NOT NULL DEFAULT 'UNVERIFIED'")
+                db.execSQL(
+                    """
+                    UPDATE cached_chapters
+                    SET accessState = CASE
+                        WHEN unlockAtMillis > (strftime('%s','now') * 1000) THEN 'UPCOMING'
+                        WHEN coinPrice <= 0
+                             AND (lower(externalUrl) LIKE 'http://%' OR lower(externalUrl) LIKE 'https://%')
+                             AND lower(externalUrl) NOT LIKE '%mangadex.org%'
+                             AND (
+                                 lower(sourceName) LIKE '%mangadex%'
+                                 OR lower(lockReason) LIKE '%eksternal%'
+                                 OR lower(lockReason) LIKE '%official%'
+                             )
+                        THEN 'EXTERNAL'
+                        WHEN coinPrice > 0
+                             OR lower(lockReason) LIKE '%koin%'
+                             OR lower(lockReason) LIKE '%coin%'
+                             OR lower(lockReason) LIKE '%berbayar%'
+                             OR lower(lockReason) LIKE '%premium%'
+                             OR lower(lockReason) LIKE '%paywall%'
+                             OR lower(lockReason) LIKE '%terkunci%'
+                             OR lower(lockReason) LIKE '%locked%'
+                             OR lower(lockReason) LIKE '%early%'
+                             OR lower(lockReason) LIKE '%awal%'
+                        THEN 'PAID'
+                        WHEN isLocked = 0
+                             AND coinPrice <= 0
+                             AND (
+                                 EXISTS (
+                                     SELECT 1 FROM cached_chapter_pages p
+                                     WHERE p.manhwaId = cached_chapters.manhwaId
+                                       AND p.chapterId = cached_chapters.chapterId
+                                       AND LENGTH(TRIM(p.pagesPayload)) > 2
+                                 )
+                                 OR EXISTS (
+                                     SELECT 1 FROM offline_chapters o
+                                     WHERE o.manhwaId = cached_chapters.manhwaId
+                                       AND o.chapterId = cached_chapters.chapterId
+                                       AND LENGTH(TRIM(o.pagesPayload)) > 2
+                                 )
+                             )
+                        THEN 'FREE'
+                        ELSE 'UNVERIFIED'
+                    END
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun getInstance(context: Context): HalamanDatabase =
             INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -905,7 +992,8 @@ abstract class HalamanDatabase : RoomDatabase() {
                     MIGRATION_5_6,
                     MIGRATION_6_7,
                     MIGRATION_7_8,
-                    MIGRATION_8_9
+                    MIGRATION_8_9,
+                    MIGRATION_9_10
                 )
                     .fallbackToDestructiveMigration(true)
                     .build()

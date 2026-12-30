@@ -113,16 +113,6 @@ object WebViewRequestFilter {
         runCatching { view.destroy() }
     }
 
-    fun disposeDeadWebView(view: WebView?) {
-        if (view == null) return
-        runCatching {
-            (view.parent as? ViewGroup)?.removeView(view)
-        }
-        runCatching { view.stopLoading() }
-        runCatching { view.removeAllViews() }
-        runCatching { view.destroy() }
-    }
-
     fun shouldBlockRequest(url: String, headlessMode: Boolean): Boolean {
         val lower = url.lowercase()
         if (!lower.startsWith("http://") && !lower.startsWith("https://")) return false
@@ -278,7 +268,6 @@ class AndroidHeadlessWebViewProvider(
                 var latestHttpStatus = 200
                 var consecutiveCf = 0
                 var rendererDead = false
-                var rendererDead = false
 
                 try {
                     val created = WebView(appContext).apply {
@@ -388,9 +377,9 @@ class AndroidHeadlessWebViewProvider(
                             }
 
                             delay(350L)
-                            var snapshot = evalSnapshot(created, handler)
+                            var snapshot = if (!rendererDead) evalSnapshot(created, handler) else null
                             var pollCount = 0
-                            while (pollCount < 3 &&
+                            while (!rendererDead && pollCount < 3 &&
                                 snapshot != null &&
                                 !snapshot.isCloudflareChallenge &&
                                 snapshot.interceptedJson.isEmpty() &&
@@ -399,7 +388,7 @@ class AndroidHeadlessWebViewProvider(
                                 !snapshot.renderedHtml.contains("/manga/", ignoreCase = true)
                             ) {
                                 delay(450L)
-                                snapshot = evalSnapshot(created, handler) ?: snapshot
+                                snapshot = if (!rendererDead) evalSnapshot(created, handler) ?: snapshot else null
                                 pollCount++
                             }
                             snapshot

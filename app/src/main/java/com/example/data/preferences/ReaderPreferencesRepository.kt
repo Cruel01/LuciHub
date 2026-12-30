@@ -10,19 +10,54 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.BuildConfig
+import com.example.data.model.CandidateProcessingState
+import com.example.data.model.CursorDecodeResult
+import com.example.data.model.CursorPairKey
+import com.example.data.model.FetchCursor
+import com.example.data.model.ManhwaSource
 import com.example.data.model.ProgressLinePosition
 import com.example.data.model.ReaderPreferences
 import com.example.data.model.ReaderReadingMode
 import com.example.data.model.ReaderSurfaceMode
+import com.example.data.model.SourceCandidateRecord
+import com.example.data.model.SourceCursorStorageState
+import com.example.data.model.SourceWaveStatus
 import com.example.data.model.ThemeScheduleMode
+import com.example.data.repository.WavePaginationStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import org.json.JSONArray
+import org.json.JSONObject
 
 private val Context.halamanDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "halaman_reader_prefs"
 )
 
-class ReaderPreferencesRepository(private val context: Context) {
+data class PairCursorState(
+    val pairKey: String,
+    val cursor: FetchCursor?,
+    val storageState: SourceCursorStorageState,
+    val invalidReason: String = "",
+    val recentFingerprints: List<String> = emptyList(),
+    val lastStatusMessage: String = ""
+)
+
+data class PairCursorCommit(
+    val pairKey: String,
+    val nextCursor: FetchCursor?,
+    val storageState: SourceCursorStorageState,
+    val sourceId: String = "",
+    val sourceName: String = "",
+    val genre: String = CursorPairKey.ALL_GENRES_KEY,
+    val invalidReason: String = "",
+    val newFingerprint: String? = null,
+    val lastPageItemsCount: Int = 0,
+    val errorMessage: String = "",
+    val sourceConfigFingerprint: String = ""
+)
+
+class ReaderPreferencesRepository(private val context: Context) : WavePaginationStore {
     private object Keys {
         val THEME_MODE = stringPreferencesKey("theme_mode")
         val DAY_START_HOUR = intPreferencesKey("day_start_hour")
@@ -36,6 +71,14 @@ class ReaderPreferencesRepository(private val context: Context) {
         val GITHUB_RELEASES_REPO = stringPreferencesKey("github_releases_repo")
         val RECENT_SEARCHES = stringPreferencesKey("recent_searches")
         val FETCH_PAGE_CURSORS = stringPreferencesKey("fetch_page_cursors")
+        val FETCH_CURSORS_V1_JSON = stringPreferencesKey("fetch_cursors_v1_json")
+        val EXHAUSTED_CURSORS_JSON = stringPreferencesKey("exhausted_cursors_json")
+        val INVALID_CURSORS_JSON = stringPreferencesKey("invalid_cursors_json")
+        val PAGINATION_FINGERPRINTS_JSON = stringPreferencesKey("pagination_fingerprints_json")
+        val SOURCE_CONFIG_FINGERPRINTS_JSON = stringPreferencesKey("source_config_fingerprints_json")
+        val ADAPTER_VERSION_KEY = intPreferencesKey("pagination_adapter_version")
+        val CANDIDATE_STATES_JSON = stringPreferencesKey("candidate_states_json")
+        val SOURCE_WAVE_STATUSES_JSON = stringPreferencesKey("source_wave_statuses_json")
         val CONTINUOUS_READING = booleanPreferencesKey("continuous_reading")
         val AUTO_SCROLL_SPEED = intPreferencesKey("auto_scroll_speed_px_per_sec")
         val PROGRESS_LINE_POSITION = stringPreferencesKey("progress_line_position")
@@ -62,7 +105,25 @@ class ReaderPreferencesRepository(private val context: Context) {
             .map { it.trim() }
             .filter { it.isNotBlank() }
             .take(10)
-        val parsedCursors = parseCursors(prefs[Keys.FETCH_PAGE_CURSORS].orEmpty())
+
+        val v1Raw = parseStringMapJson(prefs[Keys.FETCH_CURSORS_V1_JSON].orEmpty())
+        val legacyInt = parseLegacyCursors(prefs[Keys.FETCH_PAGE_CURSORS].orEmpty())
+        val mergedCursorsV1 = mergeLegacyAndV1Cursors(v1Raw, legacyInt)
+        val exhaustedSet = parseStringSetJson(prefs[Keys.EXHAUSTED_CURSORS_JSON].orEmpty())
+        val invalidMap = parseStringMapJson(prefs[Keys.INVALID_CURSORS_JSON].orEmpty()).toMutableMap()
+        val fingerprintsMap = parseFingerprintMapJson(prefs[Keys.PAGINATION_FINGERPRINTS_JSON].orEmpty())
+        val waveStatuses = parseWaveStatusesJson(prefs[Keys.SOURCE_WAVE_STATUSES_JSON].orEmpty())
+        val candidateStates = parseCandidateStatesJson(prefs[Keys.CANDIDATE_STATES_JSON].orEmpty())
+
+        val approxPageMap = mutableMapOf<String, Int>()
+        mergedCursorsV1.forEach { (k, rawCursor) ->
+            when (val decoded = FetchCursor.deserialize(rawCursor)) {
+                is CursorDecodeResult.Valid -> approxPageMap[k] = decoded.cursor.approxPageNumber()
+                is CursorDecodeResult.Invalid -> if (!invalidMap.containsKey(k)) invalidMap[k] = decoded.reason
+                CursorDecodeResult.Empty -> Unit
+            }
+        }
+
         ReaderPreferences(
             themeMode = ThemeScheduleMode.fromRaw(prefs[Keys.THEME_MODE]),
             dayStartHour = prefs[Keys.DAY_START_HOUR] ?: 6,
@@ -74,13 +135,19 @@ class ReaderPreferencesRepository(private val context: Context) {
             chapterPageSize = (prefs[Keys.CHAPTER_PAGE_SIZE] ?: 20).coerceIn(10, 100),
             githubReleasesRepo = BuildConfig.GITHUB_RELEASES_REPO,
             recentSearches = parsedHistory,
-            fetchPageCursors = parsedCursors,
+            fetchPageCursors = approxPageMap,
             continuousReading = prefs[Keys.CONTINUOUS_READING] ?: false,
             autoScrollSpeedPxPerSec = (prefs[Keys.AUTO_SCROLL_SPEED] ?: 180).coerceIn(60, 420),
             progressLinePosition = ProgressLinePosition.fromRaw(prefs[Keys.PROGRESS_LINE_POSITION]),
             readingMode = ReaderReadingMode.fromRaw(prefs[Keys.READER_READING_MODE]),
             lowPerformanceMode = prefs[Keys.LOW_PERFORMANCE_MODE] ?: false,
-            reducedMotionMode = prefs[Keys.REDUCED_MOTION_MODE] ?: false
+            reducedMotionMode = prefs[Keys.REDUCED_MOTION_MODE] ?: false,
+            fetchCursorsV1 = mergedCursorsV1,
+            exhaustedFetchCursors = exhaustedSet,
+            invalidFetchCursors = invalidMap,
+            paginationFingerprints = fingerprintsMap,
+            sourceWaveStatuses = waveStatuses,
+            candidateStates = candidateStates
         )
     }
 
@@ -204,29 +271,321 @@ class ReaderPreferencesRepository(private val context: Context) {
         }
     }
 
+    override suspend fun readPairCursorState(source: ManhwaSource, targetGenre: String): PairCursorState {
+        val pairKey = cursorKey(source.id, targetGenre)
+        val prefs = context.halamanDataStore.data.first()
+        val storedAdapterVer = prefs[Keys.ADAPTER_VERSION_KEY] ?: 0
+        val v1Map = parseStringMapJson(prefs[Keys.FETCH_CURSORS_V1_JSON].orEmpty())
+        val legacyMap = parseLegacyCursors(prefs[Keys.FETCH_PAGE_CURSORS].orEmpty())
+        val mergedRawMap = mergeLegacyAndV1Cursors(v1Map, legacyMap)
+        val exhaustedSet = parseStringSetJson(prefs[Keys.EXHAUSTED_CURSORS_JSON].orEmpty())
+        val invalidMap = parseStringMapJson(prefs[Keys.INVALID_CURSORS_JSON].orEmpty())
+        val sourceConfigFps = parseStringMapJson(prefs[Keys.SOURCE_CONFIG_FINGERPRINTS_JSON].orEmpty())
+        val fpMap = parseFingerprintMapJson(prefs[Keys.PAGINATION_FINGERPRINTS_JSON].orEmpty())
+        val waveStatus = parseWaveStatusesJson(prefs[Keys.SOURCE_WAVE_STATUSES_JSON].orEmpty())[pairKey]
+
+        val currentSourceConfigFp = computeSourceConfigFingerprint(source)
+        val recordedSourceConfigFp = sourceConfigFps[source.id]
+        val adapterOrConfigChanged = (storedAdapterVer != CURRENT_PAGINATION_ADAPTER_VERSION) ||
+            (!recordedSourceConfigFp.isNullOrBlank() && recordedSourceConfigFp != currentSourceConfigFp)
+        val effectiveFingerprints = if (adapterOrConfigChanged) emptyList() else fpMap[pairKey].orEmpty()
+
+        val rawToken = mergedRawMap[pairKey]
+        if (invalidMap.containsKey(pairKey)) {
+            return PairCursorState(
+                pairKey = pairKey,
+                cursor = null,
+                storageState = SourceCursorStorageState.CURSOR_INVALID,
+                invalidReason = invalidMap[pairKey].orEmpty().ifBlank { "Cursor tersimpan tidak valid" },
+                recentFingerprints = effectiveFingerprints,
+                lastStatusMessage = waveStatus?.errorMessage.orEmpty()
+            )
+        }
+
+        val decoded = FetchCursor.deserialize(rawToken, source)
+        return when (decoded) {
+            is CursorDecodeResult.Invalid -> PairCursorState(
+                pairKey = pairKey,
+                cursor = null,
+                storageState = SourceCursorStorageState.CURSOR_INVALID,
+                invalidReason = decoded.reason,
+                recentFingerprints = effectiveFingerprints,
+                lastStatusMessage = decoded.reason
+            )
+            is CursorDecodeResult.Valid -> PairCursorState(
+                pairKey = pairKey,
+                cursor = decoded.cursor,
+                storageState = when {
+                    pairKey in exhaustedSet -> SourceCursorStorageState.EXHAUSTED
+                    waveStatus != null && waveStatus.storageState != SourceCursorStorageState.CURSOR_INVALID -> waveStatus.storageState
+                    else -> SourceCursorStorageState.READY
+                },
+                recentFingerprints = effectiveFingerprints,
+                lastStatusMessage = waveStatus?.errorMessage.orEmpty()
+            )
+            CursorDecodeResult.Empty -> PairCursorState(
+                pairKey = pairKey,
+                cursor = null,
+                storageState = when {
+                    pairKey in exhaustedSet -> SourceCursorStorageState.EXHAUSTED
+                    waveStatus != null && waveStatus.storageState != SourceCursorStorageState.CURSOR_INVALID -> waveStatus.storageState
+                    else -> SourceCursorStorageState.READY
+                },
+                recentFingerprints = effectiveFingerprints,
+                lastStatusMessage = waveStatus?.errorMessage.orEmpty()
+            )
+        }
+    }
+
+    /**
+     * Atomically commits cursor, exhausted flag, invalid flag, wave status, and bounded fingerprint
+     * history (window max 8) for a single `(sourceId, genre)` pair in one DataStore transaction.
+     * Fingerprints are appended ONLY when [PairCursorCommit.newFingerprint] is passed after persistence succeeds.
+     */
+    override suspend fun commitPairCursorAtomically(commit: PairCursorCommit) {
+        context.halamanDataStore.edit { prefs ->
+            val v1Map = parseStringMapJson(prefs[Keys.FETCH_CURSORS_V1_JSON].orEmpty()).toMutableMap()
+            val exhaustedSet = parseStringSetJson(prefs[Keys.EXHAUSTED_CURSORS_JSON].orEmpty()).toMutableSet()
+            val invalidMap = parseStringMapJson(prefs[Keys.INVALID_CURSORS_JSON].orEmpty()).toMutableMap()
+            val fpMap = parseFingerprintMapJson(prefs[Keys.PAGINATION_FINGERPRINTS_JSON].orEmpty()).toMutableMap()
+            val waveMap = parseWaveStatusesJson(prefs[Keys.SOURCE_WAVE_STATUSES_JSON].orEmpty()).toMutableMap()
+            val sourceConfigFps = parseStringMapJson(prefs[Keys.SOURCE_CONFIG_FINGERPRINTS_JSON].orEmpty()).toMutableMap()
+
+            val prevVersion = prefs[Keys.ADAPTER_VERSION_KEY] ?: 0
+            if (prevVersion != CURRENT_PAGINATION_ADAPTER_VERSION) {
+                fpMap.clear()
+                prefs[Keys.ADAPTER_VERSION_KEY] = CURRENT_PAGINATION_ADAPTER_VERSION
+            }
+            if (commit.sourceId.isNotBlank() && commit.sourceConfigFingerprint.isNotBlank()) {
+                val oldFp = sourceConfigFps[commit.sourceId]
+                if (!oldFp.isNullOrBlank() && oldFp != commit.sourceConfigFingerprint) {
+                    val keysForSource = fpMap.keys.filter {
+                        CursorPairKey.decode(it)?.first == commit.sourceId
+                    }
+                    keysForSource.forEach { fpMap.remove(it) }
+                }
+                sourceConfigFps[commit.sourceId] = commit.sourceConfigFingerprint
+            }
+
+            if (commit.nextCursor != null) {
+                v1Map[commit.pairKey] = commit.nextCursor.serialize()
+            } else if (commit.storageState == SourceCursorStorageState.CURSOR_INVALID) {
+                // Keep corrupted raw payload flagged until user explicitly resets it
+            }
+
+            when (commit.storageState) {
+                SourceCursorStorageState.EXHAUSTED -> {
+                    exhaustedSet.add(commit.pairKey)
+                    invalidMap.remove(commit.pairKey)
+                }
+                SourceCursorStorageState.CURSOR_INVALID -> {
+                    invalidMap[commit.pairKey] = commit.invalidReason.ifBlank { "Cursor tidak dapat dibaca" }
+                }
+                else -> {
+                    exhaustedSet.remove(commit.pairKey)
+                    invalidMap.remove(commit.pairKey)
+                }
+            }
+
+            val fp = commit.newFingerprint?.trim().orEmpty()
+            if (fp.isNotBlank()) {
+                val updatedWindow = (fpMap[commit.pairKey].orEmpty().filterNot { it == fp } + fp)
+                    .takeLast(MAX_FINGERPRINT_WINDOW)
+                fpMap[commit.pairKey] = updatedWindow
+            }
+
+            waveMap[commit.pairKey] = SourceWaveStatus(
+                sourceId = commit.sourceId.ifBlank { CursorPairKey.decode(commit.pairKey)?.first.orEmpty() },
+                sourceName = commit.sourceName,
+                genre = commit.genre,
+                cursor = commit.nextCursor,
+                cursorInvalidReason = commit.invalidReason,
+                storageState = commit.storageState,
+                lastPageItemsCount = commit.lastPageItemsCount,
+                errorMessage = commit.errorMessage,
+                updatedAtMillis = System.currentTimeMillis()
+            )
+
+            prefs[Keys.FETCH_CURSORS_V1_JSON] = encodeStringMapJson(v1Map)
+            prefs[Keys.EXHAUSTED_CURSORS_JSON] = encodeStringSetJson(exhaustedSet)
+            prefs[Keys.INVALID_CURSORS_JSON] = encodeStringMapJson(invalidMap)
+            prefs[Keys.PAGINATION_FINGERPRINTS_JSON] = encodeFingerprintMapJson(fpMap)
+            prefs[Keys.SOURCE_WAVE_STATUSES_JSON] = encodeWaveStatusesJson(waveMap)
+            prefs[Keys.SOURCE_CONFIG_FINGERPRINTS_JSON] = encodeStringMapJson(sourceConfigFps)
+        }
+    }
+
+    /**
+     * Single logical reset for `(sourceId, genre)`: clears cursor, exhausted state,
+     * `CURSOR_INVALID` flag, wave status, and bounded fingerprint history together in one edit.
+     * Optionally clears [CandidateProcessingState.REJECTED] records for that pair when requested.
+     */
+    override suspend fun resetPaginationForPair(
+        sourceId: String,
+        targetGenre: String,
+        resetRejectedCandidates: Boolean
+    ) {
+        val pairKey = cursorKey(sourceId, targetGenre)
+        val genreNorm = CursorPairKey.normalizeGenre(targetGenre)
+        context.halamanDataStore.edit { prefs ->
+            val v1Map = parseStringMapJson(prefs[Keys.FETCH_CURSORS_V1_JSON].orEmpty()).toMutableMap()
+            val legacyMap = parseLegacyCursors(prefs[Keys.FETCH_PAGE_CURSORS].orEmpty()).toMutableMap()
+            val exhaustedSet = parseStringSetJson(prefs[Keys.EXHAUSTED_CURSORS_JSON].orEmpty()).toMutableSet()
+            val invalidMap = parseStringMapJson(prefs[Keys.INVALID_CURSORS_JSON].orEmpty()).toMutableMap()
+            val fpMap = parseFingerprintMapJson(prefs[Keys.PAGINATION_FINGERPRINTS_JSON].orEmpty()).toMutableMap()
+            val waveMap = parseWaveStatusesJson(prefs[Keys.SOURCE_WAVE_STATUSES_JSON].orEmpty()).toMutableMap()
+
+            v1Map.remove(pairKey)
+            legacyMap.remove(pairKey)
+            legacyMap.remove("${sourceId.trim()}|$genreNorm")
+            exhaustedSet.remove(pairKey)
+            invalidMap.remove(pairKey)
+            fpMap.remove(pairKey)
+            waveMap.remove(pairKey)
+
+            prefs[Keys.FETCH_CURSORS_V1_JSON] = encodeStringMapJson(v1Map)
+            prefs[Keys.FETCH_PAGE_CURSORS] = legacyMap.entries.joinToString(cursorEntrySep) { "${it.key}$cursorKvSep${it.value}" }
+            prefs[Keys.EXHAUSTED_CURSORS_JSON] = encodeStringSetJson(exhaustedSet)
+            prefs[Keys.INVALID_CURSORS_JSON] = encodeStringMapJson(invalidMap)
+            prefs[Keys.PAGINATION_FINGERPRINTS_JSON] = encodeFingerprintMapJson(fpMap)
+            prefs[Keys.SOURCE_WAVE_STATUSES_JSON] = encodeWaveStatusesJson(waveMap)
+
+            if (resetRejectedCandidates) {
+                val candMap = parseCandidateStatesJson(prefs[Keys.CANDIDATE_STATES_JSON].orEmpty()).toMutableMap()
+                val toRemove = candMap.values
+                    .filter {
+                        it.sourceId == sourceId.trim() &&
+                            (genreNorm == CursorPairKey.ALL_GENRES_KEY || it.genreKey == genreNorm) &&
+                            it.state == CandidateProcessingState.REJECTED
+                    }
+                    .map { it.candidateKey }
+                toRemove.forEach { candMap.remove(it) }
+                prefs[Keys.CANDIDATE_STATES_JSON] = encodeCandidateStatesJson(candMap)
+            }
+        }
+    }
+
+    /**
+     * Explicit rescan helper: resets fingerprint history for `(sourceId, genre)` or all pairs
+     * so sources recovered from temporary pagination issues can be re-evaluated cleanly.
+     */
+    override suspend fun resetFingerprintHistory(sourceId: String?, targetGenre: String?) {
+        context.halamanDataStore.edit { prefs ->
+            val fpMap = parseFingerprintMapJson(prefs[Keys.PAGINATION_FINGERPRINTS_JSON].orEmpty()).toMutableMap()
+            val waveMap = parseWaveStatusesJson(prefs[Keys.SOURCE_WAVE_STATUSES_JSON].orEmpty()).toMutableMap()
+            if (sourceId.isNullOrBlank()) {
+                fpMap.clear()
+                waveMap.entries.forEach { (k, st) ->
+                    if (st.storageState == SourceCursorStorageState.PAGINATION_LOOP) {
+                        waveMap[k] = st.copy(storageState = SourceCursorStorageState.READY, errorMessage = "")
+                    }
+                }
+            } else {
+                val pairKey = cursorKey(sourceId, targetGenre.orEmpty())
+                fpMap.remove(pairKey)
+                waveMap[pairKey]?.let { st ->
+                    if (st.storageState == SourceCursorStorageState.PAGINATION_LOOP) {
+                        waveMap[pairKey] = st.copy(storageState = SourceCursorStorageState.READY, errorMessage = "")
+                    }
+                }
+            }
+            prefs[Keys.PAGINATION_FINGERPRINTS_JSON] = encodeFingerprintMapJson(fpMap)
+            prefs[Keys.SOURCE_WAVE_STATUSES_JSON] = encodeWaveStatusesJson(waveMap)
+        }
+    }
+
+    override suspend fun upsertCandidateStates(records: List<SourceCandidateRecord>) {
+        if (records.isEmpty()) return
+        context.halamanDataStore.edit { prefs ->
+            val map = parseCandidateStatesJson(prefs[Keys.CANDIDATE_STATES_JSON].orEmpty()).toMutableMap()
+            records.forEach { rec ->
+                map[rec.candidateKey] = rec
+            }
+            // Keep bounded size (3000 most recent records) while retaining all ACCEPTED/REJECTED/PENDING_REVIEW
+            val compacted = if (map.size > MAX_CANDIDATE_RECORDS) {
+                map.values.sortedByDescending { it.updatedAtMillis }.take(MAX_CANDIDATE_RECORDS)
+                    .associateBy { it.candidateKey }
+            } else {
+                map
+            }
+            prefs[Keys.CANDIDATE_STATES_JSON] = encodeCandidateStatesJson(compacted)
+        }
+    }
+
+    override suspend fun readCandidateStates(): Map<String, SourceCandidateRecord> {
+        val prefs = context.halamanDataStore.data.first()
+        return parseCandidateStatesJson(prefs[Keys.CANDIDATE_STATES_JSON].orEmpty())
+    }
+
+    suspend fun markCorruptCursorRawForTest(sourceId: String, targetGenre: String, rawCorrupt: String, reason: String = "Cursor korup") {
+        val pairKey = cursorKey(sourceId, targetGenre)
+        context.halamanDataStore.edit { prefs ->
+            val v1Map = parseStringMapJson(prefs[Keys.FETCH_CURSORS_V1_JSON].orEmpty()).toMutableMap()
+            val invalidMap = parseStringMapJson(prefs[Keys.INVALID_CURSORS_JSON].orEmpty()).toMutableMap()
+            v1Map[pairKey] = rawCorrupt
+            invalidMap[pairKey] = reason
+            prefs[Keys.FETCH_CURSORS_V1_JSON] = encodeStringMapJson(v1Map)
+            prefs[Keys.INVALID_CURSORS_JSON] = encodeStringMapJson(invalidMap)
+        }
+    }
+
     suspend fun updateFetchPageCursors(updates: Map<String, Int>) {
         if (updates.isEmpty()) return
         context.halamanDataStore.edit { prefs ->
-            val current = parseCursors(prefs[Keys.FETCH_PAGE_CURSORS].orEmpty()).toMutableMap()
+            val v1Map = parseStringMapJson(prefs[Keys.FETCH_CURSORS_V1_JSON].orEmpty()).toMutableMap()
+            val invalidMap = parseStringMapJson(prefs[Keys.INVALID_CURSORS_JSON].orEmpty()).toMutableMap()
             updates.forEach { (k, page) ->
-                val cleanKey = k.trim()
+                val cleanKey = migrateLegacyRawPairKey(k.trim())
                 if (cleanKey.isNotBlank()) {
-                    current[cleanKey] = page.coerceAtLeast(1)
+                    v1Map[cleanKey] = FetchCursor.PageNumber(page.coerceAtLeast(1)).serialize()
+                    invalidMap.remove(cleanKey)
                 }
             }
-            prefs[Keys.FETCH_PAGE_CURSORS] = current.entries
-                .take(40)
-                .joinToString(cursorEntrySep) { "${it.key}$cursorKvSep${it.value}" }
+            prefs[Keys.FETCH_CURSORS_V1_JSON] = encodeStringMapJson(v1Map)
+            prefs[Keys.INVALID_CURSORS_JSON] = encodeStringMapJson(invalidMap)
         }
     }
 
     suspend fun clearFetchPageCursors() {
         context.halamanDataStore.edit { prefs ->
             prefs.remove(Keys.FETCH_PAGE_CURSORS)
+            prefs.remove(Keys.FETCH_CURSORS_V1_JSON)
+            prefs.remove(Keys.EXHAUSTED_CURSORS_JSON)
+            prefs.remove(Keys.INVALID_CURSORS_JSON)
+            prefs.remove(Keys.PAGINATION_FINGERPRINTS_JSON)
+            prefs.remove(Keys.SOURCE_WAVE_STATUSES_JSON)
         }
     }
 
-    private fun parseCursors(raw: String): Map<String, Int> {
+    private fun mergeLegacyAndV1Cursors(
+        v1Map: Map<String, String>,
+        legacyMap: Map<String, Int>
+    ): Map<String, String> {
+        val out = v1Map.toMutableMap()
+        legacyMap.forEach { (rawKey, page) ->
+            val encodedKey = migrateLegacyRawPairKey(rawKey)
+            if (!out.containsKey(encodedKey)) {
+                out[encodedKey] = FetchCursor.PageNumber(page.coerceAtLeast(1)).serialize()
+            }
+        }
+        return out
+    }
+
+    private fun migrateLegacyRawPairKey(rawKey: String): String {
+        if (rawKey.isBlank()) return ""
+        val decoded = CursorPairKey.decode(rawKey)
+        if (decoded != null) {
+            return CursorPairKey.encode(decoded.first, decoded.second)
+        }
+        val sep = rawKey.lastIndexOf('|')
+        return if (sep > 0) {
+            CursorPairKey.encode(rawKey.substring(0, sep), rawKey.substring(sep + 1))
+        } else {
+            CursorPairKey.encode(rawKey, CursorPairKey.ALL_GENRES_KEY)
+        }
+    }
+
+    private fun parseLegacyCursors(raw: String): Map<String, Int> {
         if (raw.isBlank()) return emptyMap()
         return raw.split(cursorEntrySep)
             .mapNotNull { entry ->
@@ -238,10 +597,116 @@ class ReaderPreferencesRepository(private val context: Context) {
             .toMap()
     }
 
-    companion object {
-        fun cursorKey(sourceId: String, targetGenre: String): String {
-            val g = targetGenre.trim().lowercase().ifBlank { "all" }
-            return "${sourceId.trim()}|$g"
+    private fun parseStringMapJson(raw: String): Map<String, String> {
+        if (raw.isBlank()) return emptyMap()
+        return runCatching {
+            val obj = JSONObject(raw)
+            buildMap {
+                obj.keys().forEach { k ->
+                    put(k, obj.optString(k, ""))
+                }
+            }
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun encodeStringMapJson(map: Map<String, String>): String {
+        val obj = JSONObject()
+        map.forEach { (k, v) -> obj.put(k, v) }
+        return obj.toString()
+    }
+
+    private fun parseStringSetJson(raw: String): Set<String> {
+        if (raw.isBlank()) return emptySet()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildSet {
+                for (i in 0 until arr.length()) {
+                    val v = arr.optString(i, "").trim()
+                    if (v.isNotBlank()) add(v)
+                }
+            }
+        }.getOrDefault(emptySet())
+    }
+
+    private fun encodeStringSetJson(set: Set<String>): String =
+        JSONArray().apply { set.forEach { put(it) } }.toString()
+
+    private fun parseFingerprintMapJson(raw: String): Map<String, List<String>> {
+        if (raw.isBlank()) return emptyMap()
+        return runCatching {
+            val obj = JSONObject(raw)
+            buildMap {
+                obj.keys().forEach { k ->
+                    val arr = obj.optJSONArray(k) ?: return@forEach
+                    val list = buildList {
+                        for (i in 0 until arr.length()) {
+                            val s = arr.optString(i, "").trim()
+                            if (s.isNotBlank()) add(s)
+                        }
+                    }.takeLast(MAX_FINGERPRINT_WINDOW)
+                    if (list.isNotEmpty()) put(k, list)
+                }
+            }
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun encodeFingerprintMapJson(map: Map<String, List<String>>): String {
+        val obj = JSONObject()
+        map.forEach { (k, list) ->
+            val arr = JSONArray()
+            list.takeLast(MAX_FINGERPRINT_WINDOW).forEach { arr.put(it) }
+            obj.put(k, arr)
         }
+        return obj.toString()
+    }
+
+    private fun parseWaveStatusesJson(raw: String): Map<String, SourceWaveStatus> {
+        if (raw.isBlank()) return emptyMap()
+        return runCatching {
+            val obj = JSONObject(raw)
+            buildMap {
+                obj.keys().forEach { k ->
+                    val stObj = obj.optJSONObject(k) ?: return@forEach
+                    SourceWaveStatus.fromJson(stObj)?.let { put(k, it) }
+                }
+            }
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun encodeWaveStatusesJson(map: Map<String, SourceWaveStatus>): String {
+        val obj = JSONObject()
+        map.forEach { (k, v) -> obj.put(k, v.toJson()) }
+        return obj.toString()
+    }
+
+    private fun parseCandidateStatesJson(raw: String): Map<String, SourceCandidateRecord> {
+        if (raw.isBlank()) return emptyMap()
+        return runCatching {
+            val obj = JSONObject(raw)
+            buildMap {
+                obj.keys().forEach { k ->
+                    val recObj = obj.optJSONObject(k) ?: return@forEach
+                    SourceCandidateRecord.fromJson(recObj)?.let { put(k, it) }
+                }
+            }
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun encodeCandidateStatesJson(map: Map<String, SourceCandidateRecord>): String {
+        val obj = JSONObject()
+        map.forEach { (k, v) -> obj.put(k, v.toJson()) }
+        return obj.toString()
+    }
+
+    companion object {
+        const val MAX_FINGERPRINT_WINDOW = 8
+        const val CURRENT_PAGINATION_ADAPTER_VERSION = 2
+        const val MAX_CANDIDATE_RECORDS = 3000
+
+        fun cursorKey(sourceId: String, targetGenre: String): String =
+            CursorPairKey.encode(sourceId, targetGenre)
+
+        fun computeSourceConfigFingerprint(source: ManhwaSource): String =
+            "${source.baseUrl.trim().lowercase()}|${source.adapterType.trim().uppercase()}"
     }
 }

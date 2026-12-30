@@ -386,7 +386,8 @@ private fun HalamanAuthenticatedApp(
                                         }
                                     },
                                     onCoverLoadFailed = { item, kind -> vm.recoverSavedItemCover(item, failureKind = kind, allowReplaceCover = true) },
-                                    onRequestMissingCovers = vm::enqueueMissingCoverRecovery
+                                    onRequestMissingCovers = vm::enqueueMissingCoverRecovery,
+                                    onResetSourcePagination = { srcId, genre -> vm.resetSourcePagination(srcId, genre) }
                                 )
 
                                 2 -> LibraryScreen(
@@ -509,7 +510,8 @@ private fun HalamanAuthenticatedApp(
                                         onAutoScrollSpeedChange = vm::setAutoScrollSpeed,
                                         onProgressLineChange = vm::setProgressLinePosition,
                                         onReadingModeChange = vm::setReadingMode,
-                                        onResetReaderSettings = vm::resetReaderSettings
+                                        onResetReaderSettings = vm::resetReaderSettings,
+                                        onReportChapterAccessProof = vm::reportChapterAccessProof
                                     )
                                 }
 
@@ -618,7 +620,9 @@ private fun HalamanAuthenticatedApp(
                 FetchConfirmationDialog(
                     request = req,
                     onConfirm = vm::confirmPendingFetch,
-                    onDismiss = vm::dismissFetchConfirmation
+                    onDismiss = vm::dismissFetchConfirmation,
+                    onResetSourcePagination = { srcId, genre -> vm.resetSourcePagination(srcId, genre) },
+                    onResetAllPagination = vm::resetAllPagination
                 )
             }
 

@@ -56,9 +56,12 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.DownloadDone
+import androidx.compose.material.icons.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.LibraryAddCheck
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SwapVert
 import java.text.SimpleDateFormat
@@ -95,6 +98,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -110,9 +114,12 @@ import com.example.core.LocalAppStrings
 import com.example.core.formatRelativeTime
 import com.example.data.local.LocalResumeEntity
 import com.example.data.model.BatchDownloadState
+import com.example.data.model.ChapterAccessState
 import com.example.data.model.ChapterSummary
 import com.example.data.model.ManhwaItem
+import com.example.data.model.PaginationUrlValidator
 import com.example.data.model.ReadingShelfStatus
+import com.example.data.model.ValidatedPaginationUrl
 import com.example.data.model.cleanChapterSubtitleAndTimestamp
 import com.example.data.model.cleanSynopsisText
 import com.example.data.model.decodeHtmlEntities
@@ -174,6 +181,7 @@ fun DetailScreen(
     val isEn = strings.langCode == "en"
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
+    val uriHandler = LocalUriHandler.current
 
     var showRawTagsDialog by remember { mutableStateOf(false) }
     var expandSynopsis by remember { mutableStateOf(false) }
@@ -653,7 +661,7 @@ fun DetailScreen(
 
                     // Batch selection controls bar
                     if (batchSelectMode) {
-                        val unsavedOnPage = pagedChapters.filter { !it.offlineSaved && !it.isLocked }.map { it.id }.toSet()
+                        val unsavedOnPage = pagedChapters.filter { canChapterDownloadOffline(it) }.map { it.id }.toSet()
                         Surface(
                             shape = RoundedCornerShape(18.dp),
                             color = MaterialTheme.colorScheme.surfaceVariant,
@@ -689,7 +697,7 @@ fun DetailScreen(
                                     icon = Icons.Rounded.Download,
                                     enabled = selectedChapterIds.isNotEmpty(),
                                     onClick = {
-                                        val chosen = chapters.filter { it.id in selectedChapterIds && !it.offlineSaved && !it.isLocked }
+                                        val chosen = chapters.filter { it.id in selectedChapterIds && canChapterDownloadOffline(it) }
                                         onDownloadChaptersBatch(manhwa, chosen)
                                         batchSelectMode = false
                                         selectedChapterIds = emptySet()
@@ -978,8 +986,13 @@ fun DetailScreen(
                         selected = isSelected,
                         onOpen = {
                             if (batchSelectMode) {
-                                if (!ch.offlineSaved && !ch.isLocked) {
+                                if (canChapterDownloadOffline(ch)) {
                                     selectedChapterIds = if (isSelected) selectedChapterIds - ch.id else selectedChapterIds + ch.id
+                                }
+                            } else if (ch.accessState == ChapterAccessState.EXTERNAL) {
+                                when (val validated = PaginationUrlValidator.validate(ch.externalUrl)) {
+                                    is ValidatedPaginationUrl.Valid -> runCatching { uriHandler.openUri(validated.normalizedUrl) }
+                                    is ValidatedPaginationUrl.Rejected -> onStartOrResumeReader(manhwa, ch.id)
                                 }
                             } else {
                                 onStartOrResumeReader(manhwa, ch.id)
@@ -1348,29 +1361,24 @@ private fun LuaComicChapterRow(
             ""
         }
     }
-    val hasOwnChapterThumb = remember(chapter.thumbnailUrl, fallbackCoverUrl) {
-        val raw = chapter.thumbnailUrl.trim()
-        raw.isNotBlank() &&
-            raw != fallbackCoverUrl.trim() &&
-            !com.example.data.network.isValirScanOgCardUrl(raw)
-    }
-    val resolvedThumbUrl = if (hasOwnChapterThumb) {
-        chapter.thumbnailUrl
-    } else {
-        fallbackCoverUrl
-    }
-    val resolvedThumbReferer = if (hasOwnChapterThumb) {
-        chapter.externalUrl.ifBlank { fallbackRefererUrl }
-    } else {
-        fallbackRefererUrl
-    }
     val unlockDateShort = remember(chapter.unlockAtMillis, isEn) {
         if (chapter.unlockAtMillis > System.currentTimeMillis()) {
             val locale = if (isEn) Locale.ENGLISH else Locale.forLanguageTag("id-ID")
             SimpleDateFormat("d MMM", locale).format(Date(chapter.unlockAtMillis))
         } else ""
     }
-    val locked = chapter.isLocked
+    val effectiveAccessState = when {
+        chapter.accessState == ChapterAccessState.EXTERNAL -> ChapterAccessState.EXTERNAL
+        chapter.accessState == ChapterAccessState.UPCOMING -> ChapterAccessState.UPCOMING
+        chapter.accessState == ChapterAccessState.PAID || chapter.isLocked -> ChapterAccessState.PAID
+        chapter.accessState == ChapterAccessState.UNVERIFIED -> ChapterAccessState.UNVERIFIED
+        else -> ChapterAccessState.FREE
+    }
+    val isPaid = effectiveAccessState == ChapterAccessState.PAID
+    val isUpcoming = effectiveAccessState == ChapterAccessState.UPCOMING
+    val isExternal = effectiveAccessState == ChapterAccessState.EXTERNAL
+    val isUnverified = effectiveAccessState == ChapterAccessState.UNVERIFIED
+    val isDownloadBlocked = isPaid || isUpcoming || isExternal
     val paidBadgeText = remember(chapter.coinPrice, isEn) {
         when {
             chapter.coinPrice > 0 && isEn -> "${chapter.coinPrice} coins"
@@ -1379,15 +1387,25 @@ private fun LuaComicChapterRow(
             else -> "Berbayar"
         }
     }
+    val upcomingBadgeText = remember(unlockDateShort, isEn) {
+        when {
+            unlockDateShort.isNotBlank() && isEn -> "Free $unlockDateShort"
+            unlockDateShort.isNotBlank() -> "Gratis $unlockDateShort"
+            isEn -> "Upcoming"
+            else -> "Segera"
+        }
+    }
+    val externalBadgeText = if (isEn) "Official" else "Resmi"
+    val unverifiedBadgeText = if (isEn) "Unverified" else "Belum dicek"
 
     Surface(
         shape = RoundedCornerShape(18.dp),
-        color = if (locked) {
+        color = if (isPaid || isUpcoming) {
             MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.78f)
         } else {
             MaterialTheme.colorScheme.surfaceVariant
         },
-        border = if (locked) {
+        border = if (isPaid || isUpcoming) {
             BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
         } else null,
         modifier = modifier
@@ -1408,14 +1426,20 @@ private fun LuaComicChapterRow(
                     .size(width = 54.dp, height = 76.dp)
                     .testTag("chapter_thumb_${chapter.id}")
             ) {
+                // Single cover source: every chapter row always uses the series cover & referer
                 ManhwaCoverImage(
-                    coverUrl = resolvedThumbUrl,
+                    coverUrl = fallbackCoverUrl,
                     contentDescription = mainLabel,
                     modifier = Modifier.fillMaxSize(),
                     cornerRadius = 10,
-                    refererUrl = resolvedThumbReferer
+                    refererUrl = fallbackRefererUrl
                 )
-                if (locked) {
+                if (isPaid || isUpcoming || isExternal) {
+                    val overlayIcon = when {
+                        isExternal -> Icons.Rounded.OpenInBrowser
+                        isUpcoming -> Icons.Rounded.Schedule
+                        else -> Icons.Rounded.Lock
+                    }
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
@@ -1424,7 +1448,7 @@ private fun LuaComicChapterRow(
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.Lock,
+                            imageVector = overlayIcon,
                             contentDescription = null,
                             tint = Color.White,
                             modifier = Modifier.size(18.dp)
@@ -1440,7 +1464,7 @@ private fun LuaComicChapterRow(
                 Text(
                     text = mainLabel,
                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                    color = if (locked) {
+                    color = if (isPaid || isUpcoming) {
                         MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f)
                     } else {
                         MaterialTheme.colorScheme.onSurface
@@ -1453,7 +1477,7 @@ private fun LuaComicChapterRow(
                     Text(
                         text = cleanSubtitle,
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (locked) 0.58f else 0.78f),
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (isPaid || isUpcoming) 0.58f else 0.78f),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -1461,10 +1485,17 @@ private fun LuaComicChapterRow(
 
                 val metaParts = buildList {
                     if (relTime.isNotBlank()) add(relTime)
-                    if (locked && unlockDateShort.isNotBlank()) {
-                        add(if (isEn) "Free $unlockDateShort" else "Gratis $unlockDateShort")
-                    } else if (locked && chapter.lockReason.isNotBlank()) {
-                        add(chapter.lockReason)
+                    when {
+                        isPaid && unlockDateShort.isNotBlank() ->
+                            add(if (isEn) "Free $unlockDateShort" else "Gratis $unlockDateShort")
+                        isPaid && chapter.lockReason.isNotBlank() ->
+                            add(chapter.lockReason)
+                        isUpcoming && chapter.lockReason.isNotBlank() ->
+                            add(chapter.lockReason)
+                        isExternal ->
+                            add(if (isEn) "Opens official site" else "Buka situs resmi")
+                        isUnverified ->
+                            add(unverifiedBadgeText)
                     }
                 }
                 val metaText = metaParts.joinToString(" · ")
@@ -1485,16 +1516,31 @@ private fun LuaComicChapterRow(
             ) {
                 if (selectionMode) {
                     Checkbox(
-                        checked = !locked && (chapter.offlineSaved || selected),
-                        enabled = !chapter.offlineSaved && !locked,
+                        checked = !isDownloadBlocked && (chapter.offlineSaved || selected),
+                        enabled = !chapter.offlineSaved && !isDownloadBlocked,
                         onCheckedChange = { onOpen() },
                         modifier = Modifier.testTag("batch_check_${chapter.id}")
                     )
-                } else if (locked) {
+                } else if (isPaid || isUpcoming || isExternal) {
+                    val badgeIcon = when {
+                        isExternal -> Icons.Rounded.OpenInBrowser
+                        isUpcoming -> Icons.Rounded.Schedule
+                        else -> Icons.Rounded.Lock
+                    }
+                    val badgeText = when {
+                        isExternal -> externalBadgeText
+                        isUpcoming -> upcomingBadgeText
+                        else -> paidBadgeText
+                    }
+                    val badgeTint = when {
+                        isExternal -> MaterialTheme.colorScheme.secondary
+                        isUpcoming -> MaterialTheme.colorScheme.tertiary
+                        else -> MaterialTheme.colorScheme.primary
+                    }
                     Surface(
                         shape = RoundedCornerShape(50.dp),
                         color = MaterialTheme.colorScheme.surface,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.38f)),
+                        border = BorderStroke(1.dp, badgeTint.copy(alpha = 0.42f)),
                         modifier = Modifier.testTag("chapter_locked_badge_${chapter.id}")
                     ) {
                         Row(
@@ -1503,15 +1549,15 @@ private fun LuaComicChapterRow(
                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.Lock,
-                                contentDescription = paidBadgeText,
-                                tint = MaterialTheme.colorScheme.primary,
+                                imageVector = badgeIcon,
+                                contentDescription = badgeText,
+                                tint = badgeTint,
                                 modifier = Modifier.size(13.dp)
                             )
                             Text(
-                                text = paidBadgeText,
+                                text = badgeText,
                                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                color = MaterialTheme.colorScheme.primary,
+                                color = badgeTint,
                                 maxLines = 1
                             )
                         }
@@ -1541,21 +1587,52 @@ private fun LuaComicChapterRow(
                     }
                     Surface(
                         shape = RoundedCornerShape(50.dp),
-                        color = MaterialTheme.colorScheme.surface
+                        color = MaterialTheme.colorScheme.surface,
+                        border = if (isUnverified) {
+                            BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
+                        } else null
                     ) {
-                        Text(
-                            text = freeLabel,
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                            color = MaterialTheme.colorScheme.primary,
-                            maxLines = 1,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                        )
+                        if (isUnverified) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.HelpOutline,
+                                    contentDescription = unverifiedBadgeText,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(12.dp)
+                                )
+                                Text(
+                                    text = if (isEn) "Check" else "Cek",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1
+                                )
+                            }
+                        } else {
+                            Text(
+                                text = freeLabel,
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
                     }
                 }
             }
         }
     }
 }
+
+private fun canChapterDownloadOffline(chapter: ChapterSummary): Boolean =
+    !chapter.offlineSaved &&
+        !chapter.isLocked &&
+        chapter.accessState != ChapterAccessState.PAID &&
+        chapter.accessState != ChapterAccessState.UPCOMING &&
+        chapter.accessState != ChapterAccessState.EXTERNAL
 
 /**
  * Smart ellipsis pagination bar: < 1 2 3 4 ... 20 > with direct page jump box.

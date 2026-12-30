@@ -27,6 +27,7 @@ import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -174,7 +175,8 @@ class RoomAndRepositoryIntegrationTest {
                 HalamanDatabase.MIGRATION_5_6,
                 HalamanDatabase.MIGRATION_6_7,
                 HalamanDatabase.MIGRATION_7_8,
-                HalamanDatabase.MIGRATION_8_9
+                HalamanDatabase.MIGRATION_8_9,
+                HalamanDatabase.MIGRATION_9_10
             )
             .allowMainThreadQueries()
             .build()
@@ -355,18 +357,19 @@ class RoomAndRepositoryIntegrationTest {
                 .build()
         }).build()
 
+        val paginationStore = com.example.data.repository.InMemoryWavePaginationStore()
         val repo = GuestLocalRepository(
             guestDao = db.guestDao(),
             offlineDao = db.offlineDao(),
             fetcher = MultiSourceFetcher(client),
-            aiService = GeminiAiService()
+            aiService = GeminiAiService(),
+            paginationStore = paginationStore
         )
-        val prefsRepo = ReaderPreferencesRepository(context)
         assertTrue(repo.ensureInitialized().isSuccess)
         val sources = repo.observeSources().first()
-        val luaKey = ReaderPreferencesRepository.cursorKey("src_luacomic", "")
+        val luaSource = sources.first { it.id == "src_luacomic" }
 
-        // Wave 1 (pages 1..2 @ 30 => capped at 50 new items, cursor advances to 3)
+        // Wave 1 (page 1: 30 items, page 2: 30 items -> capped at 50 new groups, cursor HELD at page 2)
         val (sum1, dup1) = repo.syncSourcesAndMerge(
             sources = sources,
             existingLibrary = emptyList(),
@@ -377,32 +380,41 @@ class RoomAndRepositoryIntegrationTest {
         assertTrue(dup1.isEmpty())
         assertEquals(50, sum1.newlyAddedCount)
         assertEquals(0, sum1.updatedCount)
-        assertEquals(3, sum1.nextPageCursors[luaKey])
         assertTrue(sum1.reachedEndSources.isEmpty())
 
-        prefsRepo.updateFetchPageCursors(sum1.nextPageCursors)
-        val savedCursor = prefsRepo.preferencesFlow.first().fetchPageCursors[luaKey]
-        assertEquals(3, savedCursor)
+        val stateAfterWave1 = paginationStore.readPairCursorState(luaSource, "")
+        assertEquals(com.example.data.model.FetchCursor.PageNumber(2), stateAfterWave1.cursor)
 
-        // Wave 2 (starts from page 3 => 10 new items, reaches end, resets cursor to 1)
+        // Wave 2 (resumes at held page 2 -> skips 20 saved items, adds 10 from page 2 + 10 from page 3 -> exhausted)
         val existingAfterWave1 = repo.observeLibrary().first()
         assertEquals(50, existingAfterWave1.size)
         val (sum2, dup2) = repo.syncSourcesAndMerge(
             sources = sources,
             existingLibrary = existingAfterWave1,
             query = "",
-            pageBySourceId = mapOf("src_luacomic" to (savedCursor ?: 1)),
             validateReadableChapters = false
         )
         assertTrue(dup2.isEmpty())
-        assertEquals(10, sum2.newlyAddedCount)
+        assertEquals(20, sum2.newlyAddedCount)
         assertEquals(0, sum2.updatedCount)
-        assertEquals(1, sum2.nextPageCursors[luaKey])
         assertTrue(sum2.reachedEndSources.contains("Luacomic"))
-        assertEquals(60, repo.observeLibrary().first().size)
+        assertEquals(70, repo.observeLibrary().first().size)
 
-        // Validation enabled: titles without readable chapter panels are skipped automatically
-        val (sumValidated, _) = repo.syncSourcesAndMerge(
+        // Exhausted source never silently resets cursor to page 1
+        val stateAfterWave2 = paginationStore.readPairCursorState(luaSource, "")
+        assertEquals(com.example.data.model.SourceCursorStorageState.EXHAUSTED, stateAfterWave2.storageState)
+        assertNotEquals(com.example.data.model.FetchCursor.PageNumber(1), stateAfterWave2.cursor)
+
+        // Validation enabled on a fresh reset store: titles without readable chapter panels are skipped
+        val valStore = com.example.data.repository.InMemoryWavePaginationStore()
+        val valRepo = GuestLocalRepository(
+            guestDao = db.guestDao(),
+            offlineDao = db.offlineDao(),
+            fetcher = MultiSourceFetcher(client),
+            aiService = GeminiAiService(),
+            paginationStore = valStore
+        )
+        val (sumValidated, _) = valRepo.syncSourcesAndMerge(
             sources = sources,
             existingLibrary = emptyList(),
             query = "",

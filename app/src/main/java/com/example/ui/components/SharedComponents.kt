@@ -671,8 +671,11 @@ fun ThemeQuickToggleIcon(
 fun FetchConfirmationDialog(
     request: PendingFetchRequest,
     onConfirm: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    onResetSourcePagination: (sourceId: String, targetGenre: String) -> Unit = { _, _ -> },
+    onResetAllPagination: () -> Unit = {}
 ) {
+    val hasActiveSources = request.activeSourcesCount > 0
     AlertDialog(
         onDismissRequest = onDismiss,
         shape = RoundedCornerShape(28.dp),
@@ -690,10 +693,13 @@ fun FetchConfirmationDialog(
             }
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 Text(
                     text = buildAnnotatedString {
-                        append("Anda akan melakukan fetch untuk ")
+                        append("Anda akan mengambil gelombang baru dari ")
                         withStyle(
                             SpanStyle(
                                 fontWeight = FontWeight.SemiBold,
@@ -702,9 +708,9 @@ fun FetchConfirmationDialog(
                         ) {
                             append(request.sourcesSummary)
                         }
-                        append(", sebanyak hingga ")
+                        append(", hingga ")
                         withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) {
-                            append("±${request.estimatedMaxItems} judul")
+                            append("±${request.estimatedMaxItems} judul baru")
                         }
                         append(" (${request.wavePageLabel}).")
                     },
@@ -718,8 +724,113 @@ fun FetchConfirmationDialog(
                         color = MaterialTheme.colorScheme.primary
                     )
                 }
+                if (request.exhaustedSourcesCount > 0 || request.invalidCursorSourcesCount > 0 || request.skippedOldOrPendingHint > 0) {
+                    val hintParts = buildList {
+                        add("${request.activeSourcesCount} aktif")
+                        if (request.exhaustedSourcesCount > 0) add("${request.exhaustedSourcesCount} selesai")
+                        if (request.invalidCursorSourcesCount > 0) add("${request.invalidCursorSourcesCount} cursor invalid")
+                        if (request.skippedOldOrPendingHint > 0) add("${request.skippedOldOrPendingHint} riwayat kandidat tersimpan")
+                    }
+                    Text(
+                        text = hintParts.joinToString(" · "),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (request.invalidCursorSourcesCount > 0) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        modifier = Modifier.testTag("fetch_confirm_summary_counts")
+                    )
+                }
+                if (request.sourceStatuses.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        request.sourceStatuses.forEach { st ->
+                            val isInvalid = st.storageState == com.example.data.model.SourceCursorStorageState.CURSOR_INVALID
+                            val isExhausted = st.storageState == com.example.data.model.SourceCursorStorageState.EXHAUSTED
+                            val isLoop = st.storageState == com.example.data.model.SourceCursorStorageState.PAGINATION_LOOP
+                            val canReset = isInvalid || isExhausted || isLoop || (st.cursor != null && st.cursor.approxPageNumber() > 1)
+                            val label = when (st.storageState) {
+                                com.example.data.model.SourceCursorStorageState.CURSOR_INVALID ->
+                                    "Cursor tidak dapat dibaca"
+                                com.example.data.model.SourceCursorStorageState.EXHAUSTED ->
+                                    "Selesai (halaman akhir)"
+                                com.example.data.model.SourceCursorStorageState.PAGINATION_LOOP ->
+                                    "Loop paginasi terdeteksi"
+                                com.example.data.model.SourceCursorStorageState.TRANSIENT_FAILURE ->
+                                    "Gagal sementara · ${st.cursor?.displayPageLabel() ?: "Hal. 1"}"
+                                com.example.data.model.SourceCursorStorageState.UNSUPPORTED ->
+                                    "Tidak didukung"
+                                com.example.data.model.SourceCursorStorageState.READY ->
+                                    st.cursor?.displayPageLabel() ?: "Hal. 1"
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (isInvalid) {
+                                    MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f)
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("fetch_confirm_source_${st.sourceId}")
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = st.sourceName.ifBlank { st.sourceId },
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = label,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = when {
+                                                isInvalid -> MaterialTheme.colorScheme.error
+                                                isLoop -> MaterialTheme.colorScheme.error
+                                                isExhausted -> MaterialTheme.colorScheme.tertiary
+                                                else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                            maxLines = 2
+                                        )
+                                    }
+                                    if (canReset) {
+                                        TextButton(
+                                            onClick = { onResetSourcePagination(st.sourceId, request.targetGenre) },
+                                            modifier = Modifier
+                                                .heightIn(min = 48.dp)
+                                                .testTag("fetch_confirm_reset_${st.sourceId}")
+                                        ) {
+                                            Text(
+                                                text = "Reset ke Hal. 1",
+                                                style = MaterialTheme.typography.labelSmall
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (request.invalidCursorSourcesCount > 0 || request.exhaustedSourcesCount > 0) {
+                    TextButton(
+                        onClick = onResetAllPagination,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("fetch_confirm_reset_all_button")
+                    ) {
+                        Text("Reset semua halaman ke Hal. 1")
+                    }
+                }
                 Text(
-                    text = "Maksimal 50 judul per gelombang agar stabil. Judul yang bab sampelnya kosong atau tidak bisa diakses akan dilewati otomatis.",
+                    text = "Judul lama dilewati otomatis. Jika semua sumber sudah di halaman akhir atau cursor invalid, reset halaman diperlukan untuk mulai dari Hal. 1.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -728,6 +839,7 @@ fun FetchConfirmationDialog(
         confirmButton = {
             Button(
                 onClick = onConfirm,
+                enabled = hasActiveSources,
                 shape = RoundedCornerShape(50.dp),
                 modifier = Modifier
                     .heightIn(min = 48.dp)

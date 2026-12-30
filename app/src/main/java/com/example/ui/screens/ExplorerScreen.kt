@@ -102,6 +102,7 @@ import com.example.core.formatRelativeTime
 import com.example.data.model.AdapterType
 import com.example.data.model.CanonicalGenres
 import com.example.data.model.ChapterCountKind
+import com.example.data.model.CursorPairKey
 import com.example.data.model.ManhwaItem
 import com.example.data.model.ManhwaSource
 import com.example.data.model.ManhwaStatus
@@ -110,6 +111,8 @@ import com.example.data.model.MatchTier
 import com.example.data.model.ReloadScopeMode
 import com.example.data.model.SmartSearchCandidate
 import com.example.data.model.SmartSearchGroup
+import com.example.data.model.SourceCursorStorageState
+import com.example.data.model.SourceWaveStatus
 import com.example.data.model.TitleMatchHelper
 import com.example.data.model.curatedBuiltInSources
 import com.example.data.model.formatChapterCountLabel
@@ -175,7 +178,8 @@ fun ExplorerScreen(
         cb(Result.failure(UnsupportedOperationException("Impor URL belum dihubungkan.")))
     },
     onCoverLoadFailed: (ManhwaItem, com.example.core.ImageFailureKind) -> Unit = { _, _ -> },
-    onRequestMissingCovers: (List<ManhwaItem>) -> Unit = {}
+    onRequestMissingCovers: (List<ManhwaItem>) -> Unit = {},
+    onResetSourcePagination: (sourceId: String, targetGenre: String) -> Unit = { _, _ -> }
 ) {
     val strings = LocalAppStrings.current
     val missingCoverIdsKey = remember(state.library) {
@@ -194,6 +198,7 @@ fun ExplorerScreen(
     var showFilterSheet by remember { mutableStateOf(false) }
     var showDeleteAllDialog by remember { mutableStateOf(false) }
     var showReloadDialog by remember { mutableStateOf(false) }
+    var showFabActionDialog by remember { mutableStateOf(false) }
     var showImportUrlDialog by remember { mutableStateOf(false) }
     var importInitialUrl by remember { mutableStateOf("") }
     var webViewVerifyTarget by remember { mutableStateOf<Triple<String, String, Boolean>?>(null) }
@@ -1152,9 +1157,9 @@ fun ExplorerScreen(
             }
         }
 
-        // Floating Reload pill opens scope confirmation popup (All / By Site / By Genre)
+        // Floating action pill offers choice between fetching a new wave or reloading saved readings
         FloatingActionButton(
-            onClick = { if (!state.isSyncingSources) showReloadDialog = true },
+            onClick = { if (!state.isSyncingSources) showFabActionDialog = true },
             containerColor = MaterialTheme.colorScheme.primary,
             contentColor = MaterialTheme.colorScheme.onPrimary,
             shape = RoundedCornerShape(50.dp),
@@ -1185,6 +1190,71 @@ fun ExplorerScreen(
                 )
             }
         }
+    }
+
+    if (showFabActionDialog) {
+        val isEn = strings.langCode == "en"
+        AlertDialog(
+            onDismissRequest = { showFabActionDialog = false },
+            shape = RoundedCornerShape(28.dp),
+            title = {
+                Text(
+                    text = if (isEn) "Explorer Actions" else "Aksi Jelajah",
+                    style = MaterialTheme.typography.titleLarge
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = if (isEn) {
+                            "Choose whether to fetch a new wave of titles from active sources or reload your saved readings."
+                        } else {
+                            "Pilih untuk mengambil gelombang judul baru dari sumber aktif atau memuat ulang bacaan yang sudah tersimpan."
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Button(
+                        onClick = {
+                            showFabActionDialog = false
+                            onRequestFetchConfirmation()
+                        },
+                        shape = RoundedCornerShape(50.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("explorer_fab_action_fetch_new")
+                    ) {
+                        Icon(Icons.Rounded.LibraryAdd, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(if (isEn) "Fetch New Wave" else "Ambil Gelombang Baru")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            showFabActionDialog = false
+                            showReloadDialog = true
+                        },
+                        shape = RoundedCornerShape(50.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("explorer_fab_action_reload_saved")
+                    ) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(if (isEn) "Reload Saved Readings" else "Reload Bacaan Tersimpan")
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = { showFabActionDialog = false },
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
+                    Text(if (isEn) "Cancel" else "Batal")
+                }
+            }
+        )
     }
 
     if (showReloadDialog) {
@@ -1233,7 +1303,9 @@ fun ExplorerScreen(
             onOpenSourceWebView = { src ->
                 onDismissSourcesSheet()
                 webViewVerifyTarget = Triple(src.name, src.baseUrl, false)
-            }
+            },
+            sourceWaveStatuses = state.preferences.sourceWaveStatuses,
+            onResetSourcePagination = onResetSourcePagination
         )
     }
 
@@ -2203,7 +2275,9 @@ private fun ManageSourcesSheet(
     onRestoreDefaults: () -> Unit,
     onFetchNewReadings: (targetGenre: String) -> Unit,
     onOpenImportUrl: () -> Unit,
-    onOpenSourceWebView: (ManhwaSource) -> Unit
+    onOpenSourceWebView: (ManhwaSource) -> Unit,
+    sourceWaveStatuses: Map<String, SourceWaveStatus> = emptyMap(),
+    onResetSourcePagination: (sourceId: String, targetGenre: String) -> Unit = { _, _ -> }
 ) {
     var selectedGenre by remember { mutableStateOf("") }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -2313,73 +2387,126 @@ private fun ManageSourcesSheet(
             sources.forEach { src ->
                 val isMangaDex = src.adapter() == AdapterType.MANGADEX ||
                     src.name.contains("mangadex", true)
+                val pairKey = CursorPairKey.encode(src.id, selectedGenre)
+                val waveStatus = sourceWaveStatuses[pairKey]
+                val hasNonDefaultCursor = waveStatus != null && (
+                    waveStatus.cursor != null ||
+                        waveStatus.storageState != SourceCursorStorageState.READY
+                    )
                 Surface(
                     shape = RoundedCornerShape(18.dp),
                     color = MaterialTheme.colorScheme.surfaceVariant,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(src.name, style = MaterialTheme.typography.titleSmall)
-                            Text(
-                                src.baseUrl,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            val displayStatus = if (isMangaDex && src.lastSyncStatus.contains("Belum", true)) {
-                                "Perlu VPN/WARP"
-                            } else src.lastSyncStatus
-                            Text(
-                                displayStatus,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = when {
-                                    displayStatus.contains("Berhasil", true) || displayStatus.contains("Ditemukan", true) ->
-                                        MaterialTheme.colorScheme.tertiary
-                                    displayStatus.contains("Belum", true) ||
-                                        displayStatus.contains("Siap", true) ||
-                                        displayStatus.contains("Nonaktif", true) ||
-                                        displayStatus.contains("VPN", true) ||
-                                        displayStatus.contains("Diperbarui", true) ->
-                                        MaterialTheme.colorScheme.onSurfaceVariant
-                                    else -> MaterialTheme.colorScheme.error
-                                },
-                                maxLines = 2
-                            )
-                            val hasCfSession = remember(src.baseUrl) {
-                                !isMangaDex && WebViewCookieBridge.hasCloudflareCookie(src.baseUrl)
-                            }
-                            if (hasCfSession) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(src.name, style = MaterialTheme.typography.titleSmall)
                                 Text(
-                                    text = "Sesi WebView/Cloudflare aktif",
+                                    src.baseUrl,
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.tertiary
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
+                                val displayStatus = if (isMangaDex && src.lastSyncStatus.contains("Belum", true)) {
+                                    "Perlu VPN/WARP"
+                                } else src.lastSyncStatus
+                                Text(
+                                    displayStatus,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = when {
+                                        displayStatus.contains("Berhasil", true) || displayStatus.contains("Ditemukan", true) ->
+                                            MaterialTheme.colorScheme.tertiary
+                                        displayStatus.contains("Belum", true) ||
+                                            displayStatus.contains("Siap", true) ||
+                                            displayStatus.contains("Nonaktif", true) ||
+                                            displayStatus.contains("VPN", true) ||
+                                            displayStatus.contains("Diperbarui", true) ->
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        else -> MaterialTheme.colorScheme.error
+                                    },
+                                    maxLines = 2
+                                )
+                                val hasCfSession = remember(src.baseUrl) {
+                                    !isMangaDex && WebViewCookieBridge.hasCloudflareCookie(src.baseUrl)
+                                }
+                                if (hasCfSession) {
+                                    Text(
+                                        text = "Sesi WebView/Cloudflare aktif",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.tertiary
+                                    )
+                                }
                             }
+                            if (!isMangaDex) {
+                                IconButton(
+                                    onClick = { onOpenSourceWebView(src) },
+                                    modifier = Modifier.testTag("source_webview_${src.id}")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Public,
+                                        contentDescription = "Buka WebView ${src.name}",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+                            IosSwitch(
+                                checked = src.enabled,
+                                onCheckedChange = { onToggleEnabled(src, it) },
+                                modifier = Modifier.testTag("source_switch_${src.id}")
+                            )
                         }
-                        if (!isMangaDex) {
-                            IconButton(
-                                onClick = { onOpenSourceWebView(src) },
-                                modifier = Modifier.testTag("source_webview_${src.id}")
+                        if (hasNonDefaultCursor && waveStatus != null) {
+                            val waveLabel = when (waveStatus.storageState) {
+                                SourceCursorStorageState.EXHAUSTED -> "Selesai (semua halaman habis)"
+                                SourceCursorStorageState.PAGINATION_LOOP -> "Loop paginasi terdeteksi"
+                                SourceCursorStorageState.TRANSIENT_FAILURE -> "Gagal sementara"
+                                SourceCursorStorageState.CURSOR_INVALID ->
+                                    "Cursor tidak dapat dibaca" + if (waveStatus.cursorInvalidReason.isNotBlank()) ": ${waveStatus.cursorInvalidReason}" else ""
+                                SourceCursorStorageState.UNSUPPORTED -> "Paginasi tidak didukung"
+                                SourceCursorStorageState.READY ->
+                                    "Posisi gelombang: ${waveStatus.cursor?.displayPageLabel() ?: "Hal. 1"}"
+                            }
+                            val waveColor = when (waveStatus.storageState) {
+                                SourceCursorStorageState.CURSOR_INVALID,
+                                SourceCursorStorageState.PAGINATION_LOOP -> MaterialTheme.colorScheme.error
+                                SourceCursorStorageState.EXHAUSTED -> MaterialTheme.colorScheme.onSurfaceVariant
+                                else -> MaterialTheme.colorScheme.primary
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Public,
-                                    contentDescription = "Buka WebView ${src.name}",
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(20.dp)
+                                Text(
+                                    text = waveLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = waveColor,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
                                 )
+                                TextButton(
+                                    onClick = { onResetSourcePagination(src.id, selectedGenre) },
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("source_reset_pagination_${src.id}")
+                                ) {
+                                    Text(
+                                        text = "Reset pagination",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold)
+                                    )
+                                }
                             }
                         }
-                        IosSwitch(
-                            checked = src.enabled,
-                            onCheckedChange = { onToggleEnabled(src, it) },
-                            modifier = Modifier.testTag("source_switch_${src.id}")
-                        )
                     }
                 }
             }
