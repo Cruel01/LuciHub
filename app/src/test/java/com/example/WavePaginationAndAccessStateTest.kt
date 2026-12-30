@@ -305,9 +305,9 @@ class WavePaginationAndAccessStateTest {
 
     @Test
     fun paginationLoop_holdsCursorAndMarksLoopState() = runBlocking {
-        // Server always returns identical page regardless of offset
+        // Server always returns identical 10-item page (< 30 quota) regardless of offset so page 2 triggers loop
         val client = fakeMangaDexClient {
-            200 to buildMangaDexListJson("LoopItem", 1, 30, total = 300)
+            200 to buildMangaDexListJson("LoopItem", 1, 10, total = 300)
         }
         val fetcher = MultiSourceFetcher(client = client)
         val store = InMemoryWavePaginationStore()
@@ -608,4 +608,300 @@ class WavePaginationAndAccessStateTest {
         assertEquals(CoverRecoveryState.IDLE, com.example.data.model.CoverRecoveryStatusEntry(key = k1).state)
         assertNotNull(normalizeTitleKey("Golden Spoon"))
     }
+
+    private fun buildHeanCmsPageJson(
+        prefix: String,
+        ids: List<Int>,
+        currentPage: Int,
+        lastPage: Int
+    ): String {
+        val data = ids.joinToString(",") { id ->
+            """
+            {
+              "id": $id,
+              "title": "$prefix Series $id",
+              "series_type": "Comic",
+              "thumbnail": "https://media.luacomic.org/uploads/$prefix-$id.jpg",
+              "series_slug": "$prefix-series-$id",
+              "tags": [{"name": "Action"}],
+              "total_chapters": 20
+            }
+            """.trimIndent()
+        }
+        return """
+            {
+              "meta": {
+                "current_page": $currentPage,
+                "last_page": $lastPage
+              },
+              "data": [$data]
+            }
+        """.trimIndent()
+    }
+
+    @Test
+    fun fiveConsecutiveSingleSourceFetches_return30DistinctNewTitlesEachWithZeroRepeats() = runBlocking {
+        val luaSource = ManhwaSource(
+            id = "src_luacomic",
+            name = "Luacomic",
+            baseUrl = "https://luacomic.org",
+            adapterType = AdapterType.HEAN_CMS.name,
+            enabled = true
+        )
+        val requestedPages = mutableListOf<Int>()
+        val client = fakeMangaDexClient { url ->
+            val page = Regex("page=(\\d+)").find(url)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 1
+            requestedPages.add(page)
+            val start = (page - 1) * 30 + 1
+            val ids = if (page in 1..5) (start until start + 30).toList() else emptyList()
+            200 to buildHeanCmsPageJson("Lua", ids, currentPage = page, lastPage = 5)
+        }
+        val fetcher = MultiSourceFetcher(client = client)
+        val store = InMemoryWavePaginationStore()
+        val port = FakeWaveLibraryPort()
+
+        val allSeenIds = mutableSetOf<String>()
+        val progressEvents = mutableListOf<com.example.data.model.WaveFetchProgress>()
+        for (wave in 1..5) {
+            val (summary, _) = WaveFetchCoordinator.runWave(
+                fetcher = fetcher,
+                store = store,
+                libraryPort = port,
+                sources = listOf(luaSource),
+                existingLibrary = port.persisted.values.toList(),
+                selectedSourceIds = setOf(luaSource.id),
+                maxNewGroups = com.example.data.network.DEFAULT_WAVE_CAPACITY,
+                onProgress = { progressEvents.add(it) }
+            )
+            assertEquals("Wave $wave must add exactly 30 NEW titles", 30, summary.newlyAddedCount)
+            assertEquals("Wave $wave total library size", wave * 30, port.persisted.size)
+            val beforeSize = allSeenIds.size
+            allSeenIds.addAll(port.persisted.keys)
+            assertEquals("Wave $wave introduced duplicates", 30, allSeenIds.size - beforeSize)
+            if (wave < 5) {
+                assertTrue("Wave $wave should not be exhausted yet", summary.reachedEndSources.isEmpty())
+            } else {
+                assertTrue("Wave 5 should exhaust catalog", summary.reachedEndSources.contains("Luacomic"))
+            }
+        }
+        assertEquals(150, allSeenIds.size)
+        assertEquals(listOf(1, 2, 3, 4, 5), requestedPages)
+        assertTrue(progressEvents.any { it.targetCount == 30 && it.newlyAddedCount == 30 })
+    }
+
+    @Test
+    fun mixedOldAndNewPages_autoSkipsOldAdvancesAndHoldsCursorMidPage() = runBlocking {
+        val luaSource = ManhwaSource(
+            id = "src_luacomic",
+            name = "Luacomic",
+            baseUrl = "https://luacomic.org",
+            adapterType = AdapterType.HEAN_CMS.name,
+            enabled = true
+        )
+        // Page 1: 1..30 (all already saved)
+        // Page 2: 21..50 (10 old: 21..30, 20 new: 31..50)
+        // Page 3: 51..80 (30 new: 51..80)
+        val client = fakeMangaDexClient { url ->
+            val page = Regex("page=(\\d+)").find(url)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 1
+            val ids = when (page) {
+                1 -> (1..30).toList()
+                2 -> (21..50).toList()
+                3 -> (51..80).toList()
+                else -> emptyList()
+            }
+            200 to buildHeanCmsPageJson("Mix", ids, currentPage = page, lastPage = 3)
+        }
+        val fetcher = MultiSourceFetcher(client = client)
+        val store = InMemoryWavePaginationStore()
+        val port = FakeWaveLibraryPort()
+        // Seed items 1..30 into existing library
+        val initialLibrary = (1..30).map { id ->
+            val title = "Mix Series $id"
+            ManhwaItem(
+                id = "saved_$id",
+                title = title,
+                normalizedKey = normalizeTitleKey(title),
+                primarySourceId = luaSource.id,
+                sourceNames = listOf(luaSource.name),
+                sourceUrls = listOf("https://luacomic.org/series/mix-series-$id"),
+                externalId = "mix-series-$id"
+            )
+        }
+        initialLibrary.forEach { port.persisted[it.normalizedKey] = it }
+
+        // Fetch 1: auto-skips page 1 (30 old), takes 20 from page 2 + 10 from page 3 = 30 NEW, holds cursor at page 3
+        val (sum1, _) = WaveFetchCoordinator.runWave(
+            fetcher = fetcher,
+            store = store,
+            libraryPort = port,
+            sources = listOf(luaSource),
+            existingLibrary = port.persisted.values.toList(),
+            selectedSourceIds = setOf(luaSource.id)
+        )
+        assertEquals(30, sum1.newlyAddedCount)
+        assertEquals(40, sum1.skippedExistingCount)
+        assertEquals(60, port.persisted.size)
+        assertEquals(FetchCursor.PageNumber(3), store.readPairCursorState(luaSource, "").cursor)
+
+        // Fetch 2: resumes held page 3, skips 10 already saved (51..60), saves 20 new (61..80) -> EXHAUSTED
+        val (sum2, _) = WaveFetchCoordinator.runWave(
+            fetcher = fetcher,
+            store = store,
+            libraryPort = port,
+            sources = listOf(luaSource),
+            existingLibrary = port.persisted.values.toList(),
+            selectedSourceIds = setOf(luaSource.id)
+        )
+        assertEquals(20, sum2.newlyAddedCount)
+        assertEquals(10, sum2.skippedExistingCount)
+        assertEquals(80, port.persisted.size)
+        assertTrue(sum2.reachedEndSources.contains("Luacomic"))
+    }
+
+    @Test
+    fun switchingActiveFetchSource_preservesIndependentCursors() = runBlocking {
+        val luaSource = ManhwaSource(
+            id = "src_luacomic",
+            name = "Luacomic",
+            baseUrl = "https://luacomic.org",
+            adapterType = AdapterType.HEAN_CMS.name,
+            enabled = true
+        )
+        val valirSource = ManhwaSource(
+            id = "src_valirscan",
+            name = "Valirscan",
+            baseUrl = "https://valirscans.org",
+            adapterType = AdapterType.HEAN_CMS.name,
+            enabled = true
+        )
+        val client = fakeMangaDexClient { url ->
+            val page = Regex("page=(\\d+)").find(url)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 1
+            val prefix = if (url.contains("valirscans")) "Valir" else "Lua"
+            val start = (page - 1) * 30 + 1
+            val ids = if (page in 1..3) (start until start + 30).toList() else emptyList()
+            200 to buildHeanCmsPageJson(prefix, ids, currentPage = page, lastPage = 3)
+        }
+        val fetcher = MultiSourceFetcher(client = client)
+        val store = InMemoryWavePaginationStore()
+        val port = FakeWaveLibraryPort()
+        val allSources = listOf(luaSource, valirSource)
+
+        // Fetch 1 from Luacomic (page 1 -> cursor page 2)
+        WaveFetchCoordinator.runWave(
+            fetcher, store, port, allSources, port.persisted.values.toList(),
+            selectedSourceIds = setOf(luaSource.id)
+        )
+        assertEquals(FetchCursor.PageNumber(2), store.readPairCursorState(luaSource, "").cursor)
+        assertNull(store.readPairCursorState(valirSource, "").cursor)
+
+        // Switch to Valirscan (page 1 -> cursor page 2)
+        WaveFetchCoordinator.runWave(
+            fetcher, store, port, allSources, port.persisted.values.toList(),
+            selectedSourceIds = setOf(valirSource.id)
+        )
+        assertEquals(FetchCursor.PageNumber(2), store.readPairCursorState(valirSource, "").cursor)
+        // Luacomic cursor untouched!
+        assertEquals(FetchCursor.PageNumber(2), store.readPairCursorState(luaSource, "").cursor)
+
+        // Switch back to Luacomic -> continues cleanly at page 2 -> cursor page 3
+        val (luaWave2, _) = WaveFetchCoordinator.runWave(
+            fetcher, store, port, allSources, port.persisted.values.toList(),
+            selectedSourceIds = setOf(luaSource.id)
+        )
+        assertEquals(30, luaWave2.newlyAddedCount)
+        assertEquals(FetchCursor.PageNumber(3), store.readPairCursorState(luaSource, "").cursor)
+        assertEquals(90, port.persisted.size)
+    }
+
+    @Test
+    fun serverEchoingStaleCurrentPage_triggersImmediatePaginationLoop() = runBlocking {
+        val luaSource = ManhwaSource(
+            id = "src_luacomic",
+            name = "Luacomic",
+            baseUrl = "https://luacomic.org",
+            adapterType = AdapterType.HEAN_CMS.name,
+            enabled = true
+        )
+        val client = fakeMangaDexClient { url ->
+            val page = Regex("page=(\\d+)").find(url)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 1
+            // Server returns different IDs so fingerprint differs, BUT echoes current_page = 1 on page=2!
+            val start = if (page == 1) 1 else 500
+            200 to buildHeanCmsPageJson("Stale", (start until start + 10).toList(), currentPage = 1, lastPage = 5)
+        }
+        val fetcher = MultiSourceFetcher(client = client)
+        val result = fetcher.fetchCatalogPage(
+            source = luaSource,
+            cursor = FetchCursor.PageNumber(2)
+        )
+        assertEquals(com.example.data.model.PageStatus.PAGINATION_LOOP, result.status)
+        assertTrue(result.errorMessage.contains("mengabaikan", ignoreCase = true))
+    }
+
+    @Test
+    fun threeLayerDeduplication_matchesAltTitleCanonicalUrlAndExternalId() = runBlocking {
+        val luaSource = ManhwaSource(
+            id = "src_luacomic",
+            name = "Luacomic",
+            baseUrl = "https://luacomic.org",
+            adapterType = AdapterType.HEAN_CMS.name,
+            enabled = true
+        )
+        val existing = listOf(
+            ManhwaItem(
+                id = "m_alt",
+                title = "Original Korean Name",
+                normalizedKey = normalizeTitleKey("Original Korean Name"),
+                altTitles = listOf("Alt Match Title"),
+                primarySourceId = luaSource.id,
+                sourceNames = listOf(luaSource.name),
+                sourceUrls = listOf("https://luacomic.org/series/orig-1"),
+                externalId = "orig-1"
+            ),
+            ManhwaItem(
+                id = "m_url",
+                title = "Completely Different Displayed Name",
+                normalizedKey = normalizeTitleKey("Completely Different Displayed Name"),
+                primarySourceId = luaSource.id,
+                sourceNames = listOf(luaSource.name),
+                sourceUrls = listOf("https://www.luacomic.org/series/url-slug/?ref=home"),
+                externalId = "other-id"
+            ),
+            ManhwaItem(
+                id = "m_ext",
+                title = "Another Renamed Series",
+                normalizedKey = normalizeTitleKey("Another Renamed Series"),
+                primarySourceId = luaSource.id,
+                sourceNames = listOf(luaSource.name),
+                sourceUrls = listOf("https://luacomic.org/series/old-slug"),
+                externalId = "ext-999"
+            )
+        )
+        val payload = """
+            {
+              "meta": { "current_page": 1, "last_page": 1 },
+              "data": [
+                {"id": 101, "title": "Alt Match Title", "series_type": "Comic", "thumbnail": "https://media.luacomic.org/1.jpg", "series_slug": "alt-match"},
+                {"id": 102, "title": "Renamed For Url", "series_type": "Comic", "thumbnail": "https://media.luacomic.org/2.jpg", "url": "https://luacomic.org/series/url-slug"},
+                {"id": "ext-999", "title": "Renamed For ExtId", "series_type": "Comic", "thumbnail": "https://media.luacomic.org/3.jpg"},
+                {"id": 104, "title": "Genuinely Brand New Series", "series_type": "Comic", "thumbnail": "https://media.luacomic.org/4.jpg", "series_slug": "brand-new"}
+              ]
+            }
+        """.trimIndent()
+        val fetcher = MultiSourceFetcher(client = fakeMangaDexClient { 200 to payload })
+        val store = InMemoryWavePaginationStore()
+        val port = FakeWaveLibraryPort()
+
+        val (summary, _) = WaveFetchCoordinator.runWave(
+            fetcher = fetcher,
+            store = store,
+            libraryPort = port,
+            sources = listOf(luaSource),
+            existingLibrary = existing,
+            selectedSourceIds = setOf(luaSource.id)
+        )
+        assertEquals(1, summary.newlyAddedCount)
+        assertEquals(3, summary.skippedExistingCount)
+        assertEquals(listOf("Genuinely Brand New Series"), port.persisted.values.map { it.title })
+    }
 }
+

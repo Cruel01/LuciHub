@@ -21,6 +21,7 @@ import com.example.data.model.CoverRecoveryState
 import com.example.data.model.CoverRecoveryStatusEntry
 import com.example.data.model.CursorDecodeResult
 import com.example.data.model.CursorPairKey
+import com.example.data.model.DEFAULT_ACTIVE_FETCH_SOURCE_ID
 import com.example.data.model.DuplicateCandidate
 import com.example.data.model.DuplicateGroup
 import com.example.data.model.FetchCursor
@@ -47,6 +48,7 @@ import com.example.data.model.SourceFetchState
 import com.example.data.model.SourceWaveStatus
 import com.example.data.model.ThemeScheduleMode
 import com.example.data.model.UserProfile
+import com.example.data.model.WaveFetchProgress
 import com.example.data.model.cleanSynopsisText
 import com.example.data.model.curatedBuiltInSources
 import com.example.BuildConfig
@@ -159,7 +161,8 @@ data class HalamanUiState(
     val smartSearchVariants: List<String> = emptyList(),
     val savingSmartCandidateId: String? = null,
     val batchDownload: BatchDownloadState = BatchDownloadState(),
-    val pendingFetch: PendingFetchRequest? = null
+    val pendingFetch: PendingFetchRequest? = null,
+    val waveFetchProgress: WaveFetchProgress? = null
 )
 
 class HalamanViewModel(
@@ -206,6 +209,7 @@ class HalamanViewModel(
     private var metadataEnrichmentJob: Job? = null
     private val _batchDownload = MutableStateFlow(BatchDownloadState())
     private val _pendingFetch = MutableStateFlow<PendingFetchRequest?>(null)
+    private val _waveFetchProgress = MutableStateFlow<WaveFetchProgress?>(null)
     private var batchDownloadJob: Job? = null
 
     private val _detailChapters = MutableStateFlow<List<ChapterSummary>>(emptyList())
@@ -376,13 +380,15 @@ class HalamanViewModel(
         initialValue = HalamanUiState(isGuest = isGuest)
     )
 
+    private val fetchMetaFlow = combine(_pendingFetch, _waveFetchProgress, ::Pair)
+
     val uiState: StateFlow<HalamanUiState> = combine(
         baseUiState,
         updateFlagsFlow,
         smartSearchFlow,
         _batchDownload,
-        _pendingFetch
-    ) { base, upd, smart, batch, pendingFetch ->
+        fetchMetaFlow
+    ) { base, upd, smart, batch, fetchMeta ->
         base.copy(
             availableUpdate = upd.availableUpdate,
             isCheckingUpdate = upd.isChecking,
@@ -395,7 +401,8 @@ class HalamanViewModel(
             smartSearchVariants = smart.variants,
             savingSmartCandidateId = smart.savingCandidateId,
             batchDownload = batch,
-            pendingFetch = pendingFetch
+            pendingFetch = fetchMeta.first,
+            waveFetchProgress = fetchMeta.second
         )
     }.stateIn(
         scope = viewModelScope,
@@ -799,7 +806,32 @@ class HalamanViewModel(
         }
     }
 
-    // --- Direct Confirmation Popup + Adaptive Wave Sync + Scoped Reset ---
+    private fun resolveSingleActiveSource(
+        normalizedAll: List<ManhwaSource>,
+        preferredSourceId: String?
+    ): ManhwaSource? {
+        val cleanPref = preferredSourceId?.trim().orEmpty()
+        return normalizedAll.firstOrNull { cleanPref.isNotBlank() && it.id == cleanPref }
+            ?: normalizedAll.firstOrNull { it.id == DEFAULT_ACTIVE_FETCH_SOURCE_ID || it.name.contains("lua", true) }
+            ?: normalizedAll.firstOrNull()
+    }
+
+    fun setActiveFetchSource(sourceId: String) {
+        viewModelScope.launch {
+            val normalizedAll = curatedBuiltInSources(uiState.value.sources)
+            val chosen = resolveSingleActiveSource(normalizedAll, sourceId) ?: return@launch
+            prefsRepository.setActiveFetchSourceId(chosen.id)
+            _pendingFetch.value?.let { req ->
+                requestFetchConfirmation(
+                    selectedSourceIds = setOf(chosen.id),
+                    targetGenre = req.targetGenre
+                )
+            }
+            _messages.tryEmit("Sumber fetch default: ${chosen.name}.")
+        }
+    }
+
+    // --- Direct Confirmation Popup + Single-Source Adaptive Wave Sync + Scoped Reset ---
     fun requestFetchConfirmation(
         selectedSourceIds: Set<String>? = null,
         targetGenre: String = ""
@@ -809,15 +841,22 @@ class HalamanViewModel(
             val freshPrefs = runCatching { prefsRepository.preferencesFlow.first() }
                 .getOrDefault(uiState.value.preferences)
             val normalizedAll = curatedBuiltInSources(uiState.value.sources)
+            val activeSource = if (!selectedSourceIds.isNullOrEmpty() && selectedSourceIds.size > 1) {
+                resolveSingleActiveSource(normalizedAll, freshPrefs.activeFetchSourceId)
+            } else {
+                resolveSingleActiveSource(
+                    normalizedAll,
+                    selectedSourceIds?.firstOrNull() ?: freshPrefs.activeFetchSourceId
+                )
+            }
             val targets = when {
                 !selectedSourceIds.isNullOrEmpty() -> normalizedAll.filter { it.id in selectedSourceIds }
-                else -> {
-                    val enabledOnes = normalizedAll.filter { it.enabled }
-                    enabledOnes.ifEmpty {
-                        normalizedAll.filter { it.id == "src_luacomic" || it.name.contains("lua", true) }.take(1)
-                    }
-                }
+                activeSource != null -> listOf(activeSource)
+                else -> emptyList()
             }
+            val resolvedActiveId = targets.singleOrNull()?.id
+                ?: activeSource?.id
+                ?: DEFAULT_ACTIVE_FETCH_SOURCE_ID
             val genreNorm = CursorPairKey.normalizeGenre(targetGenre)
             val perSourceStatuses = targets.map { src ->
                 val pairKey = CursorPairKey.encode(src.id, targetGenre)
@@ -890,12 +929,14 @@ class HalamanViewModel(
                 estimatedMaxItems = DEFAULT_WAVE_CAPACITY,
                 wavePageLabel = wavePageLabel,
                 targetGenre = targetGenre,
-                selectedSourceIds = selectedSourceIds,
+                selectedSourceIds = targets.map { it.id }.toSet().takeIf { it.isNotEmpty() },
                 sourceStatuses = perSourceStatuses,
                 activeSourcesCount = activeCount,
                 exhaustedSourcesCount = exhaustedCount,
                 invalidCursorSourcesCount = invalidCount,
-                skippedOldOrPendingHint = skippedOldOrPendingHint
+                skippedOldOrPendingHint = skippedOldOrPendingHint,
+                activeSourceId = resolvedActiveId,
+                availableSources = normalizedAll
             )
         }
     }
@@ -961,20 +1002,51 @@ class HalamanViewModel(
         lastFetchTargetGenre = targetGenre
         viewModelScope.launch {
             _isSyncing.value = true
+            _waveFetchProgress.value = null
             _syncReport.value = null
             try {
                 repository.ensureDefaultSourcesPresent(uiState.value.sources)
+                val freshPrefs = runCatching { prefsRepository.preferencesFlow.first() }
+                    .getOrDefault(uiState.value.preferences)
+                val normalizedAll = curatedBuiltInSources(uiState.value.sources)
+                val effectiveSelectedIds = if (!selectedSourceIds.isNullOrEmpty()) {
+                    selectedSourceIds
+                } else {
+                    val activeSrc = resolveSingleActiveSource(normalizedAll, freshPrefs.activeFetchSourceId)
+                    setOfNotNull(activeSrc?.id ?: DEFAULT_ACTIVE_FETCH_SOURCE_ID)
+                }
+                if (effectiveSelectedIds.size == 1 && query.isBlank()) {
+                    val srcId = effectiveSelectedIds.first()
+                    val pairKey = CursorPairKey.encode(srcId, targetGenre)
+                    val storedState = freshPrefs.sourceWaveStatuses[pairKey]?.storageState
+                    val needsReset = srcId in effectiveSelectedIds && (
+                        pairKey in freshPrefs.exhaustedFetchCursors ||
+                            freshPrefs.invalidFetchCursors.containsKey(pairKey) ||
+                            storedState == SourceCursorStorageState.PAGINATION_LOOP ||
+                            storedState == SourceCursorStorageState.CURSOR_INVALID
+                        )
+                    if (needsReset) {
+                        _isSyncing.value = false
+                        requestFetchConfirmation(
+                            selectedSourceIds = effectiveSelectedIds,
+                            targetGenre = targetGenre
+                        )
+                        return@launch
+                    }
+                }
                 val (summary, duplicates) = repository.syncSourcesAndMerge(
                     sources = uiState.value.sources,
                     existingLibrary = uiState.value.library,
                     query = query,
                     preferredLang = uiState.value.preferences.appLanguage,
-                    selectedSourceIds = selectedSourceIds,
+                    selectedSourceIds = effectiveSelectedIds,
                     targetGenre = targetGenre,
                     maxItemsPerSource = DEFAULT_WAVE_CAPACITY,
                     pageBySourceId = emptyMap(),
-                    validateReadableChapters = false
+                    validateReadableChapters = false,
+                    onProgress = { progress -> _waveFetchProgress.value = progress }
                 )
+                val scannedPages = _waveFetchProgress.value?.pagesScanned ?: 0
                 _pendingDuplicates.value = duplicates
                 _bulkGetSummary.value = summary
                 _lastSyncDiagnostics.value = summary
@@ -991,6 +1063,7 @@ class HalamanViewModel(
                 } else {
                     val parts = mutableListOf<String>()
                     parts += "+${summary.newlyAddedCount} judul baru"
+                    if (scannedPages > 0) parts += "$scannedPages hal. diperiksa"
                     if (summary.updatedCount > 0) parts += "${summary.updatedCount} diperbarui"
                     if (summary.skippedExistingCount > 0) parts += "${summary.skippedExistingCount} lama dilewati"
                     if (summary.rejectedJunkCount > 0) parts += "${summary.rejectedJunkCount} disaring"
@@ -1011,6 +1084,7 @@ class HalamanViewModel(
             } catch (e: Exception) {
                 _messages.tryEmit("Fetch gagal: ${e.localizedMessage ?: "error jaringan"}")
             } finally {
+                _waveFetchProgress.value = null
                 _isSyncing.value = false
             }
         }

@@ -710,7 +710,7 @@ fun FetchConfirmationDialog(
                         }
                         append(", hingga ")
                         withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) {
-                            append("±${request.estimatedMaxItems} judul baru")
+                            append("±${request.estimatedMaxItems} judul baru unik")
                         }
                         append(" (${request.wavePageLabel}).")
                     },
@@ -830,7 +830,7 @@ fun FetchConfirmationDialog(
                     }
                 }
                 Text(
-                    text = "Judul lama dilewati otomatis. Jika semua sumber sudah di halaman akhir atau cursor invalid, reset halaman diperlukan untuk mulai dari Hal. 1.",
+                    text = "Judul lama dilewati otomatis dan halaman maju sendiri sampai kuota baru terpenuhi. 5 situs lain tetap tersedia untuk Smart Search & impor link.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -2251,7 +2251,7 @@ fun SettingsBottomSheet(
                 } else {
                     listOf(
                         "API Cepat + Antrean 1 Headless WebView" to "Judul dan bab selalu diambil lewat jalur API tercepat dulu. Bila situs menutup API atau error 404, 1 WebView tersembunyi dipakai bergantian sambil memblokir gambar, font, video, dan iklan agar RAM tetap lega.",
-                        "Simpan Lokal Super Cepat" to "Hasil pengambilan massal (misalnya 50 judul) langsung disimpan di perangkat agar jelajah terasa instan dan hemat kuota.",
+                        "Simpan Lokal Super Cepat" to "Hasil pengambilan massal (misalnya 30 judul baru) langsung disimpan di perangkat agar jelajah terasa instan dan hemat kuota.",
                         "Filter Cerdas Lokal Tanpa Kuota AI" to "Penyaring statistik ringan di perangkat otomatis membuang iklan, novel, gambar promo, dan tautan seri lain dari menu samping sehingga urutan bab tetap rapi.",
                         "Bab Berbayar Disembunyikan & Cek Ulang" to "Bab berbayar atau akses awal tidak dimasukkan ke daftar baca agar tidak membingungkan. Aplikasi mencatat jadwal gratisnya dan otomatis mengecek ulang saat tanggal rilis tiba atau saat kamu memuat ulang halaman detail."
                     )

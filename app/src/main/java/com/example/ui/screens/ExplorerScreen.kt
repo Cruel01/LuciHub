@@ -179,7 +179,8 @@ fun ExplorerScreen(
     },
     onCoverLoadFailed: (ManhwaItem, com.example.core.ImageFailureKind) -> Unit = { _, _ -> },
     onRequestMissingCovers: (List<ManhwaItem>) -> Unit = {},
-    onResetSourcePagination: (sourceId: String, targetGenre: String) -> Unit = { _, _ -> }
+    onResetSourcePagination: (sourceId: String, targetGenre: String) -> Unit = { _, _ -> },
+    onSelectActiveFetchSource: (sourceId: String) -> Unit = {}
 ) {
     val strings = LocalAppStrings.current
     val missingCoverIdsKey = remember(state.library) {
@@ -1184,7 +1185,16 @@ fun ExplorerScreen(
                     Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(20.dp))
                 }
                 Text(
-                    text = if (state.isSyncingSources) strings.syncingLabel else strings.reloadButton,
+                    text = if (state.isSyncingSources) {
+                        val p = state.waveFetchProgress
+                        if (p != null && p.currentPageLabel.isNotBlank()) {
+                            "${p.currentPageLabel} (${p.newlyAddedCount}/${p.targetCount})"
+                        } else {
+                            strings.syncingLabel
+                        }
+                    } else {
+                        strings.reloadButton
+                    },
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.onPrimary
                 )
@@ -1214,6 +1224,12 @@ fun ExplorerScreen(
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    val activeFetchSrcName = remember(state.sources, state.preferences.activeFetchSourceId) {
+                        val norm = curatedBuiltInSources(state.sources)
+                        (norm.firstOrNull { it.id == state.preferences.activeFetchSourceId }
+                            ?: norm.firstOrNull { it.id == com.example.data.model.DEFAULT_ACTIVE_FETCH_SOURCE_ID || it.name.contains("lua", true) }
+                            ?: norm.firstOrNull())?.name?.removeSuffix(" API").orEmpty()
+                    }
                     Button(
                         onClick = {
                             showFabActionDialog = false
@@ -1227,7 +1243,13 @@ fun ExplorerScreen(
                     ) {
                         Icon(Icons.Rounded.LibraryAdd, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text(if (isEn) "Fetch New Wave" else "Ambil Gelombang Baru")
+                        Text(
+                            if (isEn) {
+                                if (activeFetchSrcName.isNotBlank()) "Fetch 30 New · $activeFetchSrcName" else "Fetch New Wave"
+                            } else {
+                                if (activeFetchSrcName.isNotBlank()) "Ambil 30 Baru · $activeFetchSrcName" else "Ambil Gelombang Baru"
+                            }
+                        )
                     }
                     OutlinedButton(
                         onClick = {
@@ -1305,7 +1327,9 @@ fun ExplorerScreen(
                 webViewVerifyTarget = Triple(src.name, src.baseUrl, false)
             },
             sourceWaveStatuses = state.preferences.sourceWaveStatuses,
-            onResetSourcePagination = onResetSourcePagination
+            onResetSourcePagination = onResetSourcePagination,
+            activeFetchSourceId = state.preferences.activeFetchSourceId,
+            onSelectActiveFetchSource = onSelectActiveFetchSource
         )
     }
 
@@ -2277,7 +2301,9 @@ private fun ManageSourcesSheet(
     onOpenImportUrl: () -> Unit,
     onOpenSourceWebView: (ManhwaSource) -> Unit,
     sourceWaveStatuses: Map<String, SourceWaveStatus> = emptyMap(),
-    onResetSourcePagination: (sourceId: String, targetGenre: String) -> Unit = { _, _ -> }
+    onResetSourcePagination: (sourceId: String, targetGenre: String) -> Unit = { _, _ -> },
+    activeFetchSourceId: String = com.example.data.model.DEFAULT_ACTIVE_FETCH_SOURCE_ID,
+    onSelectActiveFetchSource: (sourceId: String) -> Unit = {}
 ) {
     var selectedGenre by remember { mutableStateOf("") }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -2310,12 +2336,12 @@ private fun ManageSourcesSheet(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text(
-                        text = "Ambil Bacaan Baru (Maks. 50 judul)",
+                        text = "Ambil Bacaan Baru (Maks. 30 judul baru)",
                         style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.onPrimaryContainer
                     )
                     Text(
-                        text = "Judul dengan bab sampel kosong akan dilewati otomatis supaya semua bacaan yang masuk bisa dibuka.",
+                        text = "Pilih 1 situs aktif untuk batch fetch. 5 situs lain tetap tersedia untuk Smart Search & impor link. Judul lama dilewati otomatis dan halaman maju sendiri sampai kuota terpenuhi.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
                     )
@@ -2338,6 +2364,11 @@ private fun ManageSourcesSheet(
                             )
                         }
                     }
+                    val activeSrcLabel = remember(sources, activeFetchSourceId) {
+                        (sources.firstOrNull { it.id == activeFetchSourceId }
+                            ?: sources.firstOrNull { it.id == com.example.data.model.DEFAULT_ACTIVE_FETCH_SOURCE_ID || it.name.contains("lua", true) }
+                            ?: sources.firstOrNull())?.name?.removeSuffix(" API").orEmpty()
+                    }
                     Button(
                         onClick = { onFetchNewReadings(selectedGenre) },
                         enabled = !isSyncing,
@@ -2350,7 +2381,12 @@ private fun ManageSourcesSheet(
                         Icon(Icons.Rounded.LibraryAdd, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            if (selectedGenre.isBlank()) "Ambil Bacaan Baru" else "Ambil $selectedGenre Baru"
+                            when {
+                                selectedGenre.isBlank() && activeSrcLabel.isNotBlank() -> "Ambil 30 Baru · $activeSrcLabel"
+                                selectedGenre.isBlank() -> "Ambil Bacaan Baru"
+                                activeSrcLabel.isNotBlank() -> "Ambil $selectedGenre · $activeSrcLabel"
+                                else -> "Ambil $selectedGenre Baru"
+                            }
                         )
                     }
                 }
@@ -2462,6 +2498,27 @@ private fun ManageSourcesSheet(
                                 checked = src.enabled,
                                 onCheckedChange = { onToggleEnabled(src, it) },
                                 modifier = Modifier.testTag("source_switch_${src.id}")
+                            )
+                        }
+                        val isActiveFetch = src.id == activeFetchSourceId
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            FilterChip(
+                                selected = isActiveFetch,
+                                onClick = { if (!isActiveFetch) onSelectActiveFetchSource(src.id) },
+                                shape = RoundedCornerShape(50.dp),
+                                label = {
+                                    Text(
+                                        text = if (isActiveFetch) "Aktif untuk Fetch" else "Jadikan Default Fetch",
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                },
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("source_set_active_${src.id}")
                             )
                         }
                         if (hasNonDefaultCursor && waveStatus != null) {

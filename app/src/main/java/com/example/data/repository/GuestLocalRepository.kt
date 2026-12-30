@@ -37,6 +37,7 @@ import com.example.data.model.curatedBuiltInSources
 import com.example.data.model.normalizeTitleKey
 import com.example.data.network.DEFAULT_SEARCH_DISPLAY_LIMIT
 import com.example.data.network.DEFAULT_SEARCH_MAX_CANDIDATES
+import com.example.data.model.WaveFetchProgress
 import com.example.data.network.DEFAULT_WAVE_CAPACITY
 import com.example.data.network.MangaRouteParser
 import com.example.data.network.MultiSourceFetcher
@@ -468,7 +469,8 @@ class GuestLocalRepository(
         targetGenre: String = "",
         maxItemsPerSource: Int = DEFAULT_WAVE_CAPACITY,
         pageBySourceId: Map<String, Int> = emptyMap(),
-        validateReadableChapters: Boolean = false
+        validateReadableChapters: Boolean = false,
+        onProgress: (WaveFetchProgress) -> Unit = {}
     ): Pair<BulkGetSummary, List<DuplicateGroup>> {
         val port = object : WaveLibraryPort {
             override suspend fun updateSourceSyncStatus(source: ManhwaSource, statusMessage: String) {
@@ -544,7 +546,8 @@ class GuestLocalRepository(
             targetGenre = targetGenre,
             maxNewGroups = maxItemsPerSource,
             pageBySourceId = pageBySourceId,
-            validateReadableChapters = validateReadableChapters
+            validateReadableChapters = validateReadableChapters,
+            onProgress = onProgress
         )
     }
 

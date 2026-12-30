@@ -15,10 +15,12 @@ import com.example.data.model.SourceCandidateRecord
 import com.example.data.model.SourceCursorStorageState
 import com.example.data.model.SourceFetchState
 import com.example.data.model.SourceStatusSummary
+import com.example.data.model.WaveFetchProgress
 import com.example.data.model.cleanSynopsisText
 import com.example.data.model.curatedBuiltInSources
 import com.example.data.model.normalizeTitleKey
 import com.example.data.network.DEFAULT_WAVE_CAPACITY
+import java.net.URI
 import com.example.data.network.FetchedManhwaDraft
 import com.example.data.network.MangaRouteParser
 import com.example.data.network.MultiSourceFetcher
@@ -188,9 +190,48 @@ interface WaveLibraryPort {
 object WaveFetchCoordinator {
     const val MAX_CONCURRENT_SOURCES = 3
     const val MAX_PAGES_PER_SOURCE_PER_WAVE = 5
+    const val MAX_PAGES_PER_SINGLE_SOURCE_WAVE = 20
     const val DEFAULT_MAX_NEW_GROUPS = DEFAULT_WAVE_CAPACITY
 
     private val commitMutex = Mutex()
+
+    internal fun canonicalizeSourceUrl(rawUrl: String): String {
+        val clean = rawUrl.trim()
+        if (!clean.startsWith("http://", ignoreCase = true) && !clean.startsWith("https://", ignoreCase = true)) {
+            return ""
+        }
+        return runCatching {
+            val uri = URI(clean)
+            val host = uri.host?.lowercase()?.removePrefix("www.").orEmpty()
+            if (host.isBlank()) return ""
+            val path = uri.rawPath.orEmpty()
+                .lowercase()
+                .replace(Regex("/+"), "/")
+                .trimEnd('/')
+            "$host$path"
+        }.getOrElse {
+            clean.substringBefore('?').substringBefore('#')
+                .lowercase()
+                .removePrefix("https://")
+                .removePrefix("http://")
+                .removePrefix("www.")
+                .replace(Regex("/+"), "/")
+                .trimEnd('/')
+        }
+    }
+
+    private fun buildExternalIdKeys(sourceId: String, sourceNames: List<String>, externalId: String): List<String> {
+        val ext = externalId.trim().lowercase()
+        if (ext.isBlank()) return emptyList()
+        return buildList {
+            val sid = sourceId.trim().lowercase()
+            if (sid.isNotBlank()) add("id:$sid|$ext")
+            sourceNames.forEach { name ->
+                val sn = name.trim().lowercase()
+                if (sn.isNotBlank()) add("nm:$sn|$ext")
+            }
+        }.distinct()
+    }
 
     suspend fun runWave(
         fetcher: MultiSourceFetcher,
@@ -204,7 +245,8 @@ object WaveFetchCoordinator {
         targetGenre: String = "",
         maxNewGroups: Int = DEFAULT_MAX_NEW_GROUPS,
         pageBySourceId: Map<String, Int> = emptyMap(),
-        validateReadableChapters: Boolean = false
+        validateReadableChapters: Boolean = false,
+        onProgress: (WaveFetchProgress) -> Unit = {}
     ): Pair<BulkGetSummary, List<DuplicateGroup>> = commitMutex.withLock {
         val safeQuota = maxNewGroups.coerceIn(1, DEFAULT_WAVE_CAPACITY)
         val genreNorm = CursorPairKey.normalizeGenre(targetGenre)
@@ -218,10 +260,64 @@ object WaveFetchCoordinator {
                 }
             }
         }
+        val maxPagesForRun = if (targetSources.size == 1) {
+            MAX_PAGES_PER_SINGLE_SOURCE_WAVE
+        } else {
+            MAX_PAGES_PER_SOURCE_PER_WAVE
+        }
 
-        val existingByKey = existingLibrary
-            .associateBy { it.normalizedKey.ifBlank { normalizeTitleKey(it.title) } }
-            .toMutableMap()
+        // 3-layer deduplication index:
+        // 1) normalizedTitleKey (primary + altTitles)
+        // 2) canonicalSourceUrl (normalized host + path without query/fragment/trailing slash)
+        // 3) scoped externalId (sourceId / sourceName + externalId)
+        val existingByKey = mutableMapOf<String, ManhwaItem>()
+        val existingByCanonicalUrl = mutableMapOf<String, ManhwaItem>()
+        val existingByExternalId = mutableMapOf<String, ManhwaItem>()
+        fun indexExistingItem(item: ManhwaItem) {
+            val primaryKey = item.normalizedKey.ifBlank { normalizeTitleKey(item.title) }
+            if (primaryKey.isNotBlank()) {
+                existingByKey[primaryKey] = item
+            }
+            item.altTitles.forEach { alt ->
+                val altKey = normalizeTitleKey(alt)
+                if (altKey.isNotBlank() && !existingByKey.containsKey(altKey)) {
+                    existingByKey[altKey] = item
+                }
+            }
+            item.sourceUrls.forEach { u ->
+                val canon = canonicalizeSourceUrl(u)
+                if (canon.isNotBlank() && !existingByCanonicalUrl.containsKey(canon)) {
+                    existingByCanonicalUrl[canon] = item
+                }
+            }
+            buildExternalIdKeys(item.primarySourceId, item.sourceNames, item.externalId).forEach { ek ->
+                if (!existingByExternalId.containsKey(ek)) {
+                    existingByExternalId[ek] = item
+                }
+            }
+        }
+        existingLibrary.forEach(::indexExistingItem)
+
+        fun findExistingMatch(draft: FetchedManhwaDraft, normKey: String): ManhwaItem? {
+            if (normKey.isNotBlank()) {
+                existingByKey[normKey]?.let { return it }
+            }
+            for (alt in draft.altTitles) {
+                val ak = normalizeTitleKey(alt)
+                if (ak.isNotBlank()) {
+                    existingByKey[ak]?.let { return it }
+                }
+            }
+            val canonUrl = canonicalizeSourceUrl(draft.sourceUrl)
+            if (canonUrl.isNotBlank()) {
+                existingByCanonicalUrl[canonUrl]?.let { return it }
+            }
+            for (ek in buildExternalIdKeys(draft.sourceId, listOf(draft.sourceName), draft.externalId)) {
+                existingByExternalId[ek]?.let { return it }
+            }
+            return null
+        }
+
         val candidateStateMap = store.readCandidateStates().toMutableMap()
 
         // Track per-source runtime wave state
@@ -308,7 +404,7 @@ object WaveFetchCoordinator {
             val batch = mutableListOf<ManhwaSource>()
             while (batch.size < MAX_CONCURRENT_SOURCES && eligibleQueue.isNotEmpty()) {
                 val nextSrc = eligibleQueue.removeFirst()
-                if ((sourcePagesFetched[nextSrc.id] ?: 0) < MAX_PAGES_PER_SOURCE_PER_WAVE) {
+                if ((sourcePagesFetched[nextSrc.id] ?: 0) < maxPagesForRun) {
                     batch.add(nextSrc)
                 }
             }
@@ -316,6 +412,19 @@ object WaveFetchCoordinator {
 
             // Capture current cursor for each source in this parallel round
             val batchRequests = batch.map { src -> src to sourceActiveCursor[src.id] }
+            batchRequests.firstOrNull()?.let { (firstSrc, firstCursor) ->
+                onProgress(
+                    WaveFetchProgress(
+                        sourceId = firstSrc.id,
+                        sourceName = firstSrc.name,
+                        currentPageLabel = firstCursor?.displayPageLabel().orEmpty().ifBlank { "Hal. 1" },
+                        newlyAddedCount = admittedNewGroupKeys.size,
+                        targetCount = safeQuota,
+                        skippedExistingCount = skippedExistingCount,
+                        pagesScanned = sourcePagesFetched.values.sum()
+                    )
+                )
+            }
             val batchResults = coroutineScope {
                 batchRequests.map { (src, reqCursor) ->
                     async {
@@ -485,11 +594,18 @@ object WaveFetchCoordinator {
                                     continue
                                 }
 
-                                val existing = existingByKey[normKey]
+                                val existing = findExistingMatch(draft, normKey)
                                 if (existing != null) {
+                                    val existingCanonicalKey = existing.normalizedKey.ifBlank { normalizeTitleKey(existing.title) }.ifBlank { normKey }
+                                    val draftCanonUrl = canonicalizeSourceUrl(draft.sourceUrl)
                                     val sameSource = existing.sourceNames.any {
                                         it.equals(draft.sourceName, ignoreCase = true)
-                                    }
+                                    } || (existing.primarySourceId.isNotBlank() &&
+                                        draft.sourceId.isNotBlank() &&
+                                        existing.primarySourceId.equals(draft.sourceId, ignoreCase = true)) ||
+                                        (draftCanonUrl.isNotBlank() && existing.sourceUrls.any {
+                                            canonicalizeSourceUrl(it) == draftCanonUrl
+                                        })
                                     if (sameSource) {
                                         // Existing saved title from same source: skip quota & record ACCEPTED
                                         skippedExistingCount++
@@ -497,7 +613,7 @@ object WaveFetchCoordinator {
                                             candidateKey = candidateKey,
                                             sourceId = src.id,
                                             genreKey = genreNorm,
-                                            normalizedTitleKey = normKey,
+                                            normalizedTitleKey = existingCanonicalKey,
                                             state = CandidateProcessingState.ACCEPTED
                                         )
                                         candidateRecordsToWrite.add(rec)
@@ -505,7 +621,7 @@ object WaveFetchCoordinator {
                                         continue
                                     } else {
                                         // Existing saved title from another scanlation: attach to duplicate review (does NOT consume new group quota)
-                                        val list = duplicateDraftsByKey.getOrPut(normKey) { mutableListOf() }
+                                        val list = duplicateDraftsByKey.getOrPut(existingCanonicalKey) { mutableListOf() }
                                         if (list.none { it.sourceName.equals(draft.sourceName, ignoreCase = true) }) {
                                             list.add(draft)
                                             scanlationAddedCount++
@@ -514,7 +630,7 @@ object WaveFetchCoordinator {
                                             candidateKey = candidateKey,
                                             sourceId = src.id,
                                             genreKey = genreNorm,
-                                            normalizedTitleKey = normKey,
+                                            normalizedTitleKey = existingCanonicalKey,
                                             state = CandidateProcessingState.PENDING_REVIEW
                                         )
                                         candidateRecordsToWrite.add(rec)
@@ -559,7 +675,7 @@ object WaveFetchCoordinator {
                                 try {
                                     val savedItem = libraryPort.persistSingleDraft(normKey, draft, existing = null)
                                     admittedNewGroupKeys.add(normKey)
-                                    existingByKey[normKey] = savedItem
+                                    indexExistingItem(savedItem)
                                     singlePersistedByKey[normKey] = draft to savedItem
                                     newlyAddedCount++
                                     val rec = SourceCandidateRecord(
@@ -675,12 +791,24 @@ object WaveFetchCoordinator {
                             sourceFinalStorageState[src.id] = nextStorageState
                             sourceFinalMessage[src.id] = commitMsg
 
+                            onProgress(
+                                WaveFetchProgress(
+                                    sourceId = src.id,
+                                    sourceName = src.name,
+                                    currentPageLabel = (nextCursorToCommit ?: reqCursor)?.displayPageLabel().orEmpty().ifBlank { "Hal. 1" },
+                                    newlyAddedCount = admittedNewGroupKeys.size,
+                                    targetCount = safeQuota,
+                                    skippedExistingCount = skippedExistingCount,
+                                    pagesScanned = sourcePagesFetched.values.sum()
+                                )
+                            )
+
                             if (isExhausted) {
                                 if (src.name !in reachedEndSources) reachedEndSources.add(src.name)
                             } else if (
                                 !stopLaunchingNewPages &&
                                 admittedNewGroupKeys.size < safeQuota &&
-                                (sourcePagesFetched[src.id] ?: 0) < MAX_PAGES_PER_SOURCE_PER_WAVE
+                                (sourcePagesFetched[src.id] ?: 0) < maxPagesForRun
                             ) {
                                 requeueList.add(src)
                             }

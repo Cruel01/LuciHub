@@ -138,7 +138,7 @@ internal data class HttpClassification(
     val snippet: String = ""
 )
 
-const val DEFAULT_WAVE_CAPACITY = 50
+const val DEFAULT_WAVE_CAPACITY = 30
 const val DEFAULT_SEARCH_MAX_PAGES = 2
 const val DEFAULT_SEARCH_PER_PAGE = 24
 const val DEFAULT_SEARCH_MAX_CANDIDATES = 48
@@ -1438,15 +1438,27 @@ class MultiSourceFetcher(
                         val (valid, rejected) = applySeriesQualityGate(rawDrafts)
                         val filtered = filterCatalogDrafts(valid, query, targetGenre, lightweightSearch)
                         val meta = extractJsonPaginationInfo(trimmed)
-                        val (nextC, invalidNextErr) = resolveNextCursorFromJsonMeta(meta, page, source)
-                        CatalogPageResult(
-                            sourceId = source.id, sourceName = source.name, items = filtered,
-                            nextCursor = if (invalidNextErr != null) null else nextC,
-                            rawItemCount = rawDrafts.size, pageFingerprint = computeCatalogFingerprint(rawDrafts),
-                            status = if (invalidNextErr != null || nextC == null) PageStatus.EXHAUSTED else PageStatus.HAS_NEXT,
-                            httpCode = resp.code, endpointUrl = resp.finalUrl, rejectedJunkCount = rejected,
-                            errorMessage = invalidNextErr.orEmpty()
-                        )
+                        if (page > 1 && meta.currentPage in 1 until page) {
+                            CatalogPageResult(
+                                sourceId = source.id, sourceName = source.name, items = emptyList(),
+                                nextCursor = null, rawItemCount = rawDrafts.size,
+                                pageFingerprint = computeCatalogFingerprint(rawDrafts),
+                                status = PageStatus.PAGINATION_LOOP,
+                                errorMessage = "Server mengabaikan parameter halaman (tetap Hal. ${meta.currentPage}).",
+                                httpCode = resp.code, endpointUrl = resp.finalUrl, rejectedJunkCount = rejected,
+                                currentCursorLabel = FetchCursor.PageNumber(page).displayPageLabel()
+                            )
+                        } else {
+                            val (nextC, invalidNextErr) = resolveNextCursorFromJsonMeta(meta, page, source)
+                            CatalogPageResult(
+                                sourceId = source.id, sourceName = source.name, items = filtered,
+                                nextCursor = if (invalidNextErr != null) null else nextC,
+                                rawItemCount = rawDrafts.size, pageFingerprint = computeCatalogFingerprint(rawDrafts),
+                                status = if (invalidNextErr != null || nextC == null) PageStatus.EXHAUSTED else PageStatus.HAS_NEXT,
+                                httpCode = resp.code, endpointUrl = resp.finalUrl, rejectedJunkCount = rejected,
+                                errorMessage = invalidNextErr.orEmpty()
+                            )
+                        }
                     }
                 } else {
                     val (drafts, rejected) = extractDraftsFromHtmlPayload(resp.body, source, cleanBase)
@@ -1509,6 +1521,19 @@ class MultiSourceFetcher(
                         val (valid, rejected) = applySeriesQualityGate(rawDrafts)
                         val filtered = filterCatalogDrafts(valid, query, targetGenre, lightweightSearch)
                         val meta = extractJsonPaginationInfo(trimmed)
+                        if (page > 1 && meta.currentPage in 1 until page) {
+                            return CatalogPageResult(
+                                sourceId = source.id, sourceName = source.name, items = emptyList(),
+                                nextCursor = null, rawItemCount = rawDrafts.size,
+                                pageFingerprint = computeCatalogFingerprint(rawDrafts),
+                                status = PageStatus.PAGINATION_LOOP,
+                                errorMessage = "Server mengabaikan parameter halaman (tetap Hal. ${meta.currentPage}).",
+                                httpCode = resp.code, endpointUrl = resp.finalUrl, finalUrl = resp.finalUrl,
+                                contentType = resp.contentType, responseSnippet = cls.snippet,
+                                rejectedJunkCount = rejected,
+                                currentCursorLabel = FetchCursor.PageNumber(page).displayPageLabel()
+                            )
+                        }
                         val (resolvedNext, unsafeErr) = if (resp.totalPagesHeader != null && page >= resp.totalPagesHeader) {
                             null to null
                         } else {
@@ -1834,6 +1859,25 @@ class MultiSourceFetcher(
                             continue
                         }
                         val meta = extractJsonPaginationInfo(trimmed)
+                        if (page > 1 && meta.currentPage in 1 until page) {
+                            return CatalogPageResult(
+                                sourceId = source.id,
+                                sourceName = source.name,
+                                items = emptyList(),
+                                nextCursor = null,
+                                rawItemCount = rawDrafts.size,
+                                pageFingerprint = computeCatalogFingerprint(rawDrafts),
+                                status = PageStatus.PAGINATION_LOOP,
+                                errorMessage = "Server mengabaikan parameter halaman (tetap Hal. ${meta.currentPage}).",
+                                httpCode = resp.code,
+                                endpointUrl = resp.finalUrl,
+                                finalUrl = resp.finalUrl,
+                                contentType = resp.contentType,
+                                responseSnippet = cls.snippet,
+                                rejectedJunkCount = totalRejectedJunk,
+                                currentCursorLabel = FetchCursor.PageNumber(page).displayPageLabel()
+                            )
+                        }
                         val (nextC, unsafeErr) = resolveNextCursorFromJsonMeta(meta, page, source)
                         return CatalogPageResult(
                             sourceId = source.id,
@@ -2131,6 +2175,25 @@ class MultiSourceFetcher(
                             continue
                         }
                         val meta = extractJsonPaginationInfo(trimmed)
+                        if (page > 1 && meta.currentPage in 1 until page) {
+                            return CatalogPageResult(
+                                sourceId = source.id,
+                                sourceName = source.name,
+                                items = emptyList(),
+                                nextCursor = null,
+                                rawItemCount = rawDrafts.size,
+                                pageFingerprint = computeCatalogFingerprint(rawDrafts),
+                                status = PageStatus.PAGINATION_LOOP,
+                                errorMessage = "Server mengabaikan parameter halaman (tetap Hal. ${meta.currentPage}).",
+                                httpCode = resp.code,
+                                endpointUrl = resp.finalUrl,
+                                finalUrl = resp.finalUrl,
+                                contentType = resp.contentType,
+                                responseSnippet = cls.snippet,
+                                rejectedJunkCount = totalRejectedJunk,
+                                currentCursorLabel = FetchCursor.PageNumber(page).displayPageLabel()
+                            )
+                        }
                         val (nextC, unsafeErr) = resolveNextCursorFromJsonMeta(meta, page, source)
                         return CatalogPageResult(
                             sourceId = source.id, sourceName = source.name, items = filtered,
@@ -2402,6 +2465,19 @@ class MultiSourceFetcher(
                         totalRejectedJunk += rejectedNow
                         val filtered = filterCatalogDrafts(cleanSeries, query, targetGenre, lightweightSearch)
                         val meta = extractJsonPaginationInfo(trimmed)
+                        if (page > 1 && meta.currentPage in 1 until page) {
+                            return CatalogPageResult(
+                                sourceId = source.id, sourceName = source.name, items = emptyList(),
+                                nextCursor = null, rawItemCount = dataArr.length(),
+                                pageFingerprint = computeCatalogFingerprint(rawDrafts),
+                                status = PageStatus.PAGINATION_LOOP,
+                                errorMessage = "Server mengabaikan parameter halaman (tetap Hal. ${meta.currentPage}).",
+                                httpCode = apiResp.code, endpointUrl = apiResp.finalUrl,
+                                finalUrl = apiResp.finalUrl, contentType = apiResp.contentType, responseSnippet = apiCls.snippet,
+                                rejectedJunkCount = totalRejectedJunk,
+                                currentCursorLabel = FetchCursor.PageNumber(page).displayPageLabel()
+                            )
+                        }
                         val (nextC, unsafeErr) = resolveNextCursorFromJsonMeta(meta, page, source)
                         return CatalogPageResult(
                             sourceId = source.id, sourceName = source.name, items = filtered,

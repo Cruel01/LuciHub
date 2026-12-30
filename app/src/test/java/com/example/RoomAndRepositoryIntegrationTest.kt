@@ -369,7 +369,7 @@ class RoomAndRepositoryIntegrationTest {
         val sources = repo.observeSources().first()
         val luaSource = sources.first { it.id == "src_luacomic" }
 
-        // Wave 1 (page 1: 30 items, page 2: 30 items -> capped at 50 new groups, cursor HELD at page 2)
+        // Wave 1 (page 1: 30 items -> quota 30 reached, advances cursor to page 2)
         val (sum1, dup1) = repo.syncSourcesAndMerge(
             sources = sources,
             existingLibrary = emptyList(),
@@ -378,16 +378,16 @@ class RoomAndRepositoryIntegrationTest {
             validateReadableChapters = false
         )
         assertTrue(dup1.isEmpty())
-        assertEquals(50, sum1.newlyAddedCount)
+        assertEquals(30, sum1.newlyAddedCount)
         assertEquals(0, sum1.updatedCount)
         assertTrue(sum1.reachedEndSources.isEmpty())
 
         val stateAfterWave1 = paginationStore.readPairCursorState(luaSource, "")
         assertEquals(com.example.data.model.FetchCursor.PageNumber(2), stateAfterWave1.cursor)
 
-        // Wave 2 (resumes at held page 2 -> skips 20 saved items, adds 10 from page 2 + 10 from page 3 -> exhausted)
+        // Wave 2 (resumes at page 2: 30 new items -> quota 30 reached, advances cursor to page 3)
         val existingAfterWave1 = repo.observeLibrary().first()
-        assertEquals(50, existingAfterWave1.size)
+        assertEquals(30, existingAfterWave1.size)
         val (sum2, dup2) = repo.syncSourcesAndMerge(
             sources = sources,
             existingLibrary = existingAfterWave1,
@@ -395,15 +395,29 @@ class RoomAndRepositoryIntegrationTest {
             validateReadableChapters = false
         )
         assertTrue(dup2.isEmpty())
-        assertEquals(20, sum2.newlyAddedCount)
+        assertEquals(30, sum2.newlyAddedCount)
         assertEquals(0, sum2.updatedCount)
-        assertTrue(sum2.reachedEndSources.contains("Luacomic"))
+        assertTrue(sum2.reachedEndSources.isEmpty())
+        assertEquals(60, repo.observeLibrary().first().size)
+
+        // Wave 3 (resumes at page 3: 10 remaining items -> exhausted at 70 total)
+        val existingAfterWave2 = repo.observeLibrary().first()
+        val (sum3, dup3) = repo.syncSourcesAndMerge(
+            sources = sources,
+            existingLibrary = existingAfterWave2,
+            query = "",
+            validateReadableChapters = false
+        )
+        assertTrue(dup3.isEmpty())
+        assertEquals(10, sum3.newlyAddedCount)
+        assertEquals(0, sum3.updatedCount)
+        assertTrue(sum3.reachedEndSources.contains("Luacomic"))
         assertEquals(70, repo.observeLibrary().first().size)
 
         // Exhausted source never silently resets cursor to page 1
-        val stateAfterWave2 = paginationStore.readPairCursorState(luaSource, "")
-        assertEquals(com.example.data.model.SourceCursorStorageState.EXHAUSTED, stateAfterWave2.storageState)
-        assertNotEquals(com.example.data.model.FetchCursor.PageNumber(1), stateAfterWave2.cursor)
+        val stateAfterWave3 = paginationStore.readPairCursorState(luaSource, "")
+        assertEquals(com.example.data.model.SourceCursorStorageState.EXHAUSTED, stateAfterWave3.storageState)
+        assertNotEquals(com.example.data.model.FetchCursor.PageNumber(1), stateAfterWave3.cursor)
 
         // Validation enabled on a fresh reset store: titles without readable chapter panels are skipped
         val valStore = com.example.data.repository.InMemoryWavePaginationStore()

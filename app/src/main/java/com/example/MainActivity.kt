@@ -373,8 +373,8 @@ private fun HalamanAuthenticatedApp(
                                     onToggleSourceEnabled = vm::toggleSourceEnabled,
                                     onRemoveRecentSearch = vm::removeRecentSearch,
                                     onClearRecentSearches = vm::clearRecentSearches,
-                                    onRequestFetchConfirmation = { vm.requestFetchConfirmation() },
-                                    onRequestFetchNewWithGenre = { genre -> vm.requestFetchConfirmation(targetGenre = genre) },
+                                    onRequestFetchConfirmation = { vm.syncAllSources() },
+                                    onRequestFetchNewWithGenre = { genre -> vm.syncAllSources(targetGenre = genre) },
                                     onReloadSavedReadings = vm::reloadSavedReadings,
                                     onDeleteAllReadings = vm::deleteAllReadings,
                                     onImportSeriesUrl = { url, onComplete ->
@@ -387,7 +387,8 @@ private fun HalamanAuthenticatedApp(
                                     },
                                     onCoverLoadFailed = { item, kind -> vm.recoverSavedItemCover(item, failureKind = kind, allowReplaceCover = true) },
                                     onRequestMissingCovers = vm::enqueueMissingCoverRecovery,
-                                    onResetSourcePagination = { srcId, genre -> vm.resetSourcePagination(srcId, genre) }
+                                    onResetSourcePagination = { srcId, genre -> vm.resetSourcePagination(srcId, genre) },
+                                    onSelectActiveFetchSource = vm::setActiveFetchSource
                                 )
 
                                 2 -> LibraryScreen(

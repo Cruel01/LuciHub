@@ -13,6 +13,7 @@ import com.example.BuildConfig
 import com.example.data.model.CandidateProcessingState
 import com.example.data.model.CursorDecodeResult
 import com.example.data.model.CursorPairKey
+import com.example.data.model.DEFAULT_ACTIVE_FETCH_SOURCE_ID
 import com.example.data.model.FetchCursor
 import com.example.data.model.ManhwaSource
 import com.example.data.model.ProgressLinePosition
@@ -85,6 +86,7 @@ class ReaderPreferencesRepository(private val context: Context) : WavePagination
         val READER_READING_MODE = stringPreferencesKey("reader_reading_mode")
         val LOW_PERFORMANCE_MODE = booleanPreferencesKey("low_performance_mode")
         val REDUCED_MOTION_MODE = booleanPreferencesKey("reduced_motion_mode")
+        val ACTIVE_FETCH_SOURCE_ID = stringPreferencesKey("active_fetch_source_id")
     }
 
     private val searchHistorySep = "|||"
@@ -147,7 +149,11 @@ class ReaderPreferencesRepository(private val context: Context) : WavePagination
             invalidFetchCursors = invalidMap,
             paginationFingerprints = fingerprintsMap,
             sourceWaveStatuses = waveStatuses,
-            candidateStates = candidateStates
+            candidateStates = candidateStates,
+            activeFetchSourceId = prefs[Keys.ACTIVE_FETCH_SOURCE_ID]
+                ?.trim()
+                ?.takeIf { it.isNotBlank() }
+                ?: DEFAULT_ACTIVE_FETCH_SOURCE_ID
         )
     }
 
@@ -216,7 +222,13 @@ class ReaderPreferencesRepository(private val context: Context) : WavePagination
             it[Keys.READER_READING_MODE] = prefs.readingMode.name
             it[Keys.LOW_PERFORMANCE_MODE] = prefs.lowPerformanceMode
             it[Keys.REDUCED_MOTION_MODE] = prefs.reducedMotionMode
+            it[Keys.ACTIVE_FETCH_SOURCE_ID] = prefs.activeFetchSourceId.trim().ifBlank { DEFAULT_ACTIVE_FETCH_SOURCE_ID }
         }
+    }
+
+    suspend fun setActiveFetchSourceId(sourceId: String) {
+        val clean = sourceId.trim().ifBlank { DEFAULT_ACTIVE_FETCH_SOURCE_ID }
+        context.halamanDataStore.edit { it[Keys.ACTIVE_FETCH_SOURCE_ID] = clean }
     }
 
     suspend fun resetReaderSettings() {

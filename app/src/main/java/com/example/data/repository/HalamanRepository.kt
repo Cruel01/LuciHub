@@ -60,6 +60,7 @@ import com.example.data.model.normalizeTitleKey
 import com.example.data.network.ChapterFetchOutcome
 import com.example.data.network.DEFAULT_SEARCH_DISPLAY_LIMIT
 import com.example.data.network.DEFAULT_SEARCH_MAX_CANDIDATES
+import com.example.data.model.WaveFetchProgress
 import com.example.data.network.DEFAULT_WAVE_CAPACITY
 import com.example.data.network.MangaRouteParser
 import com.example.data.network.MultiSourceFetcher
@@ -892,7 +893,8 @@ class HalamanRepository(
         targetGenre: String = "",
         maxItemsPerSource: Int = DEFAULT_WAVE_CAPACITY,
         pageBySourceId: Map<String, Int> = emptyMap(),
-        validateReadableChapters: Boolean = false
+        validateReadableChapters: Boolean = false,
+        onProgress: (WaveFetchProgress) -> Unit = {}
     ): Pair<BulkGetSummary, List<DuplicateGroup>> {
         if (isGuest) return guestLocal.syncSourcesAndMerge(
             sources = sources,
@@ -903,7 +905,8 @@ class HalamanRepository(
             targetGenre = targetGenre,
             maxItemsPerSource = maxItemsPerSource,
             pageBySourceId = pageBySourceId,
-            validateReadableChapters = validateReadableChapters
+            validateReadableChapters = validateReadableChapters,
+            onProgress = onProgress
         )
         val uid = requireUserId()
         val cloudPort = object : WaveLibraryPort {
@@ -1019,7 +1022,8 @@ class HalamanRepository(
             targetGenre = targetGenre,
             maxNewGroups = maxItemsPerSource,
             pageBySourceId = pageBySourceId,
-            validateReadableChapters = validateReadableChapters
+            validateReadableChapters = validateReadableChapters,
+            onProgress = onProgress
         )
     }
 

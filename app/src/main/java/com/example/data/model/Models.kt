@@ -451,7 +451,20 @@ data class ReaderPreferences(
     val invalidFetchCursors: Map<String, String> = emptyMap(),
     val paginationFingerprints: Map<String, List<String>> = emptyMap(),
     val sourceWaveStatuses: Map<String, SourceWaveStatus> = emptyMap(),
-    val candidateStates: Map<String, SourceCandidateRecord> = emptyMap()
+    val candidateStates: Map<String, SourceCandidateRecord> = emptyMap(),
+    val activeFetchSourceId: String = DEFAULT_ACTIVE_FETCH_SOURCE_ID
+)
+
+const val DEFAULT_ACTIVE_FETCH_SOURCE_ID = "src_luacomic"
+
+data class WaveFetchProgress(
+    val sourceId: String = "",
+    val sourceName: String = "",
+    val currentPageLabel: String = "",
+    val newlyAddedCount: Int = 0,
+    val targetCount: Int = 30,
+    val skippedExistingCount: Int = 0,
+    val pagesScanned: Int = 0
 )
 
 data class BatchDownloadState(
@@ -939,7 +952,9 @@ data class PendingFetchRequest(
     val activeSourcesCount: Int = sourceCount,
     val exhaustedSourcesCount: Int = 0,
     val invalidCursorSourcesCount: Int = 0,
-    val skippedOldOrPendingHint: Int = 0
+    val skippedOldOrPendingHint: Int = 0,
+    val activeSourceId: String = DEFAULT_ACTIVE_FETCH_SOURCE_ID,
+    val availableSources: List<ManhwaSource> = emptyList()
 )
 
 data class DuplicateCandidate(
