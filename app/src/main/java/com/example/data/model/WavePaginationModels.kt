@@ -20,6 +20,7 @@ enum class PageStatus {
     HAS_NEXT,
     EXHAUSTED,
     PAGINATION_LOOP,
+    CURSOR_INVALID,
     TRANSIENT_FAILURE,
     UNSUPPORTED
 }
@@ -209,7 +210,11 @@ sealed class ValidatedPaginationUrl {
 object PaginationUrlValidator {
     private val localOrPrivateHosts = setOf("localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]")
 
-    fun validate(rawUrl: String, source: ManhwaSource? = null): ValidatedPaginationUrl {
+    fun validate(
+        rawUrl: String,
+        source: ManhwaSource? = null,
+        allowedFetchHosts: Set<String> = emptySet()
+    ): ValidatedPaginationUrl {
         val trimmed = rawUrl.trim()
         if (trimmed.isBlank()) return ValidatedPaginationUrl.Rejected("URL paginasi kosong")
 
@@ -252,9 +257,23 @@ object PaginationUrlValidator {
                     return ValidatedPaginationUrl.Rejected("Host lokal/privat tidak diizinkan: $targetHost")
                 }
 
-                if (!isAllowedHostForSource(targetHost, sourceHost, source.adapterType)) {
+                val normalizedAllowlist = allowedFetchHosts.map { it.trim().lowercase().trim('.') }.toSet()
+                val allowedByPolicy = if (normalizedAllowlist.isNotEmpty()) {
+                    targetHost in normalizedAllowlist
+                } else {
+                    isAllowedHostForSource(targetHost, sourceHost, source.adapterType)
+                }
+                if (!allowedByPolicy) {
                     return ValidatedPaginationUrl.Rejected("Host URL paginasi tidak cocok kebijakan sumber ($targetHost)")
                 }
+            }
+        } else if (allowedFetchHosts.isNotEmpty()) {
+            val normalizedAllowlist = allowedFetchHosts.map { it.trim().lowercase().trim('.') }.toSet()
+            if (targetHost in localOrPrivateHosts || isPrivateIpLiteral(targetHost)) {
+                return ValidatedPaginationUrl.Rejected("Host lokal/privat tidak diizinkan: $targetHost")
+            }
+            if (targetHost !in normalizedAllowlist) {
+                return ValidatedPaginationUrl.Rejected("Host URL paginasi di luar allowlist ($targetHost)")
             }
         } else if (targetHost in localOrPrivateHosts || isPrivateIpLiteral(targetHost)) {
             return ValidatedPaginationUrl.Rejected("Host lokal/privat tanpa sumber tidak diizinkan")
@@ -263,8 +282,13 @@ object PaginationUrlValidator {
         return ValidatedPaginationUrl.Valid(uri.toASCIIString(), targetHost)
     }
 
-    fun isTrustedOriginForCredentials(targetUrl: String, source: ManhwaSource): Boolean {
-        return validate(targetUrl, source) is ValidatedPaginationUrl.Valid
+    fun isTrustedOriginForCredentials(
+        targetUrl: String,
+        source: ManhwaSource,
+        trustedCredentialHosts: Set<String> = emptySet()
+    ): Boolean {
+        val check = validate(targetUrl, source, allowedFetchHosts = trustedCredentialHosts)
+        return check is ValidatedPaginationUrl.Valid
     }
 
     private fun isAllowedHostForSource(targetHost: String, sourceHost: String, adapterType: String): Boolean {
@@ -313,18 +337,71 @@ data class CatalogPageResult(
     val failureCategory: FetchFailureCategory = FetchFailureCategory.NONE,
     val finalUrl: String = endpointUrl,
     val contentType: String = "",
-    val responseSnippet: String = ""
+    val responseSnippet: String = "",
+    val reportedCurrentPage: Int? = null,
+    val reportedTotalPages: Int? = null,
+    val attempts: List<FetchAttemptDiagnostic> = emptyList(),
+    val anomalyNotes: List<String> = emptyList(),
+    val verifierDecision: String = "",
+    val logicalPageIndex: Int = 1,
+    val schemaRecognized: Boolean = true
 ) {
     companion object {
+        /**
+         * Computes a deterministic full-page identity fingerprint from the deduplicated, sorted
+         * set of item identities so reordering or partial overlap never falsely triggers a loop.
+         */
         fun computeFingerprint(keys: List<String>): String? {
-            val cleaned = keys.map { it.trim().lowercase() }.filter { it.isNotBlank() }
+            val cleaned = keys
+                .map { it.trim().lowercase() }
+                .filter { it.isNotBlank() }
+                .distinct()
+                .sorted()
             if (cleaned.isEmpty()) return null
             val digest = MessageDigest.getInstance("SHA-256")
                 .digest(cleaned.joinToString("\n").toByteArray(Charsets.UTF_8))
             return digest.take(12).joinToString("") { "%02x".format(it) }
         }
+
+        fun computeDraftPageFingerprint(
+            items: List<com.example.data.network.FetchedManhwaDraft>
+        ): String? {
+            val keys = items.map { draft ->
+                val ext = draft.externalId.trim().lowercase()
+                if (ext.isNotBlank()) return@map "ext:$ext"
+                val url = draft.sourceUrl.trim()
+                if (url.isNotBlank()) {
+                    val canon = runCatching {
+                        val u = URI(url)
+                        val host = u.host?.lowercase()?.removePrefix("www.").orEmpty()
+                        val path = u.rawPath.orEmpty().lowercase().replace(Regex("/+"), "/").trimEnd('/')
+                        if (host.isNotBlank()) "url:$host$path" else ""
+                    }.getOrDefault("")
+                    if (canon.isNotBlank()) return@map canon
+                }
+                "title:${draft.normalizedKey.ifBlank { normalizeTitleKey(draft.title) }}"
+            }
+            return computeFingerprint(keys)
+        }
     }
 }
+
+/**
+ * Durable staging checkpoint persisted before processing page candidates so a mid-page
+ * quota cutoff or process restart never loses remaining candidates when site ordering shifts.
+ */
+data class PendingPageCheckpoint(
+    val sourceId: String,
+    val genreKey: String,
+    val requestedCursor: FetchCursor?,
+    val nextCursor: FetchCursor?,
+    val logicalPageIndex: Int,
+    val pageFingerprint: String,
+    val candidates: List<com.example.data.network.FetchedManhwaDraft>,
+    val nextCandidateIndex: Int = 0,
+    val nextIsExhausted: Boolean = false,
+    val createdAtMillis: Long = System.currentTimeMillis()
+)
 
 data class SourceCandidateRecord(
     val candidateKey: String,
@@ -371,7 +448,8 @@ data class SourceWaveStatus(
     val storageState: SourceCursorStorageState = SourceCursorStorageState.READY,
     val lastPageItemsCount: Int = 0,
     val errorMessage: String = "",
-    val updatedAtMillis: Long = System.currentTimeMillis()
+    val updatedAtMillis: Long = System.currentTimeMillis(),
+    val logicalPageIndex: Int = 1
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("id", sourceId)
@@ -383,6 +461,7 @@ data class SourceWaveStatus(
         .put("count", lastPageItemsCount)
         .put("err", errorMessage)
         .put("ts", updatedAtMillis)
+        .put("logicalPage", logicalPageIndex.coerceAtLeast(1))
 
     companion object {
         fun fromJson(obj: JSONObject, source: ManhwaSource? = null): SourceWaveStatus? {
@@ -398,6 +477,9 @@ data class SourceWaveStatus(
             } else {
                 parsedState
             }
+            val parsedLogical = obj.optInt("logicalPage", 0).takeIf { it >= 1 }
+                ?: (decoded as? CursorDecodeResult.Valid)?.cursor?.approxPageNumber()
+                ?: 1
             return SourceWaveStatus(
                 sourceId = id,
                 sourceName = obj.optString("name", ""),
@@ -408,7 +490,8 @@ data class SourceWaveStatus(
                 storageState = finalState,
                 lastPageItemsCount = obj.optInt("count", 0),
                 errorMessage = obj.optString("err", ""),
-                updatedAtMillis = obj.optLong("ts", 0L)
+                updatedAtMillis = obj.optLong("ts", 0L),
+                logicalPageIndex = parsedLogical
             )
         }
     }

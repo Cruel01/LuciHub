@@ -712,6 +712,39 @@ interface GuestDao {
     suspend fun upsertRecommendations(list: List<GuestRecommendationEntity>)
 }
 
+@Entity(tableName = "pending_page_checkpoints")
+data class PendingPageCheckpointEntity(
+    @PrimaryKey val pairKey: String,
+    val sourceId: String,
+    val genreKey: String,
+    val requestedCursorJson: String,
+    val nextCursorJson: String,
+    val logicalPageIndex: Int,
+    val pageFingerprint: String,
+    val candidatesPayloadJson: String,
+    val nextCandidateIndex: Int,
+    val nextIsExhausted: Boolean,
+    val createdAtMillis: Long
+)
+
+@Dao
+interface WaveStagingDao {
+    @Query("SELECT * FROM pending_page_checkpoints WHERE pairKey = :pairKey LIMIT 1")
+    suspend fun getCheckpoint(pairKey: String): PendingPageCheckpointEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertCheckpoint(entity: PendingPageCheckpointEntity)
+
+    @Query("UPDATE pending_page_checkpoints SET nextCandidateIndex = :nextIndex WHERE pairKey = :pairKey")
+    suspend fun updateNextCandidateIndex(pairKey: String, nextIndex: Int)
+
+    @Query("DELETE FROM pending_page_checkpoints WHERE pairKey = :pairKey")
+    suspend fun deleteCheckpoint(pairKey: String)
+
+    @Query("DELETE FROM pending_page_checkpoints")
+    suspend fun clearAllCheckpoints()
+}
+
 @Database(
     entities = [
         OfflineChapterEntity::class,
@@ -724,14 +757,16 @@ interface GuestDao {
         PendingUnlockChapterEntity::class,
         CachedChapterEntity::class,
         ChapterCacheMetaEntity::class,
-        CachedChapterPagesEntity::class
+        CachedChapterPagesEntity::class,
+        PendingPageCheckpointEntity::class
     ],
-    version = 10,
+    version = 11,
     exportSchema = false
 )
 abstract class HalamanDatabase : RoomDatabase() {
     abstract fun offlineDao(): OfflineDao
     abstract fun guestDao(): GuestDao
+    abstract fun waveStagingDao(): WaveStagingDao
 
     companion object {
         @Volatile
@@ -980,6 +1015,28 @@ abstract class HalamanDatabase : RoomDatabase() {
             }
         }
 
+        internal val MIGRATION_10_11 = object : Migration(10, 11) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS pending_page_checkpoints (
+                        pairKey TEXT NOT NULL PRIMARY KEY,
+                        sourceId TEXT NOT NULL,
+                        genreKey TEXT NOT NULL,
+                        requestedCursorJson TEXT NOT NULL,
+                        nextCursorJson TEXT NOT NULL,
+                        logicalPageIndex INTEGER NOT NULL,
+                        pageFingerprint TEXT NOT NULL,
+                        candidatesPayloadJson TEXT NOT NULL,
+                        nextCandidateIndex INTEGER NOT NULL,
+                        nextIsExhausted INTEGER NOT NULL,
+                        createdAtMillis INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun getInstance(context: Context): HalamanDatabase =
             INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -993,7 +1050,8 @@ abstract class HalamanDatabase : RoomDatabase() {
                     MIGRATION_6_7,
                     MIGRATION_7_8,
                     MIGRATION_8_9,
-                    MIGRATION_9_10
+                    MIGRATION_9_10,
+                    MIGRATION_10_11
                 )
                     .fallbackToDestructiveMigration(true)
                     .build()

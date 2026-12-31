@@ -56,7 +56,8 @@ class GuestLocalRepository(
     private val offlineDao: OfflineDao,
     private val fetcher: MultiSourceFetcher,
     private val aiService: GeminiAiService,
-    private val paginationStore: WavePaginationStore = InMemoryWavePaginationStore()
+    private val paginationStore: WavePaginationStore = InMemoryWavePaginationStore(),
+    private val checkpointStore: PendingPageCheckpointStore? = null
 ) {
     private val guestValidSearchCache: MutableMap<String, Map<String, List<SmartSearchCandidate>>> =
         java.util.Collections.synchronizedMap(
@@ -547,7 +548,8 @@ class GuestLocalRepository(
             maxNewGroups = maxItemsPerSource,
             pageBySourceId = pageBySourceId,
             validateReadableChapters = validateReadableChapters,
-            onProgress = onProgress
+            onProgress = onProgress,
+            checkpointStore = checkpointStore
         )
     }
 

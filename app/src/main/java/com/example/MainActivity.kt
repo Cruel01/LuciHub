@@ -318,7 +318,7 @@ private fun HalamanAuthenticatedApp(
                                         overlayRoute = ScreenRoute.Reader(item.id)
                                     },
                                     onToggleFavorite = { vm.toggleFavorite(it) },
-                                    onSyncSources = { vm.requestFetchConfirmation() },
+                                    onSyncSources = { vm.syncAllSources() },
                                     onGenerateAiRecommendations = { vm.generateRecommendationsWithAi() },
                                     onOpenSettings = { showSettingsSheet = true },
                                     onQuickThemeTap = {
@@ -405,7 +405,7 @@ private fun HalamanAuthenticatedApp(
                                     },
                                     onDeleteBookmark = vm::deleteBookmark,
                                     onDeleteOffline = vm::deleteOfflineChapter,
-                                    onSyncAll = { vm.requestFetchConfirmation() },
+                                    onSyncAll = { vm.syncAllSources() },
                                     onToggleLanguage = vm::toggleAppLanguage,
                                     onDeleteAllReadings = vm::deleteAllReadings
                                 )
@@ -633,13 +633,18 @@ private fun HalamanAuthenticatedApp(
                     onDismiss = { vm.dismissBulkGetPopup(openDuplicatesIfPending = true) },
                     onReviewDuplicates = vm::openDuplicateReview,
                     onRetry = {
+                        val retryGenre = summary.targetGenre
                         vm.dismissBulkGetPopup(openDuplicatesIfPending = false)
-                        vm.requestFetchConfirmation()
+                        vm.syncAllSources(targetGenre = retryGenre)
                     },
                     onOpenSources = {
                         vm.dismissBulkGetPopup(openDuplicatesIfPending = false)
                         navigateToTab(ScreenRoute.Explorer)
                         showSourcesSheet = true
+                    },
+                    onResetSourcePagination = { sourceId, genre ->
+                        vm.dismissBulkGetPopup(openDuplicatesIfPending = false)
+                        vm.resetSourcePagination(sourceId, genre)
                     }
                 )
             }

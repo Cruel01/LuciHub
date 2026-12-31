@@ -10,7 +10,9 @@ import com.example.data.model.ChapterAccessStatus
 import com.example.data.model.ChapterPage
 import com.example.data.model.ChapterPagesResult
 import com.example.data.model.ChapterSummary
+import com.example.data.model.FetchAttemptDiagnostic
 import com.example.data.model.FetchCursor
+import com.example.data.model.FetchDiagnosticSanitizer
 import com.example.data.model.FetchFailureCategory
 import com.example.data.model.ManhwaSource
 import com.example.data.model.ManhwaStatus
@@ -218,7 +220,10 @@ class MultiSourceFetcher(
         url: String,
         preferJson: Boolean = false,
         referer: String? = null,
-        strictPaginationSource: ManhwaSource? = null
+        strictPaginationSource: ManhwaSource? = null,
+        allowedFetchHosts: Set<String> = emptySet(),
+        trustedCredentialHosts: Set<String> = emptySet(),
+        onRedirect: ((String) -> Unit)? = null
     ): HttpResponseSnapshot {
         val acceptHeader = if (preferJson) {
             "application/json, text/plain, */*"
@@ -260,14 +265,22 @@ class MultiSourceFetcher(
         }
 
         // Strict redirect & credential guard for catalog pagination URLs
-        val initialCheck = PaginationUrlValidator.validate(url, strictPaginationSource)
+        val initialCheck = PaginationUrlValidator.validate(
+            rawUrl = url,
+            source = strictPaginationSource,
+            allowedFetchHosts = allowedFetchHosts
+        )
         if (initialCheck is ValidatedPaginationUrl.Rejected) {
             throw SecurityException(initialCheck.reason)
         }
         val noRedirectClient = client.newBuilder().followRedirects(false).followSslRedirects(false).build()
         var currentUrl = (initialCheck as ValidatedPaginationUrl.Valid).normalizedUrl
         for (hop in 0..5) {
-            val isTrustedHost = PaginationUrlValidator.isTrustedOriginForCredentials(currentUrl, strictPaginationSource)
+            val isTrustedHost = PaginationUrlValidator.isTrustedOriginForCredentials(
+                targetUrl = currentUrl,
+                source = strictPaginationSource,
+                trustedCredentialHosts = trustedCredentialHosts
+            )
             val builder = Request.Builder()
                 .url(currentUrl)
                 .header("User-Agent", userAgent)
@@ -288,7 +301,12 @@ class MultiSourceFetcher(
                 val location = response.header("Location")?.trim().orEmpty()
                 if (response.isRedirect && location.isNotBlank()) {
                     val resolvedRedirect = runCatching { URI(currentUrl).resolve(location).toASCIIString() }.getOrDefault(location)
-                    val redirectCheck = PaginationUrlValidator.validate(resolvedRedirect, strictPaginationSource)
+                    onRedirect?.invoke(resolvedRedirect)
+                    val redirectCheck = PaginationUrlValidator.validate(
+                        rawUrl = resolvedRedirect,
+                        source = strictPaginationSource,
+                        allowedFetchHosts = allowedFetchHosts
+                    )
                     if (redirectCheck is ValidatedPaginationUrl.Rejected) {
                         throw SecurityException("Redirect ditolak: ${redirectCheck.reason}")
                     }
@@ -925,9 +943,8 @@ class MultiSourceFetcher(
     }
 
     /**
-     * Strict ONE-PAGE catalog fetch contract. Every invocation performs at most one logical page
-     * request for the given [source] and returns a bounded [CatalogPageResult] whose [nextCursor]
-     * and [status] let the coordinator decide continuation, exhaustion, loop handling, or retry.
+     * Strict ONE-LOGICAL-PAGE catalog fetch contract delegated to [SiteCatalogHandlerRegistry]
+     * by `sourceId`. Every attempt inside the fallback ladder is sanitized via [FetchDiagnosticSanitizer].
      */
     suspend fun fetchCatalogPage(
         source: ManhwaSource,
@@ -936,33 +953,70 @@ class MultiSourceFetcher(
         preferredLang: String = "id",
         targetGenre: String = "",
         maxItemsHint: Int = DEFAULT_WAVE_CAPACITY,
-        lightweightSearch: Boolean = false
+        lightweightSearch: Boolean = false,
+        logicalPageIndex: Int = cursor?.approxPageNumber()?.coerceAtLeast(1) ?: 1,
+        previousFingerprints: List<String> = emptyList(),
+        remainingAttemptBudget: Int = SiteCatalogHandlerRegistry.MAX_ATTEMPTS_PER_LOGICAL_PAGE
     ): CatalogPageResult = withContext(Dispatchers.IO) {
+        val handler = SiteCatalogHandlerRegistry.handlerFor(source)
+        val request = CatalogPageRequest(
+            source = source,
+            cursor = cursor,
+            logicalPageIndex = logicalPageIndex.coerceAtLeast(1),
+            previousFingerprints = previousFingerprints,
+            query = query,
+            preferredLang = preferredLang,
+            targetGenre = targetGenre,
+            maxItemsHint = maxItemsHint,
+            lightweightSearch = lightweightSearch,
+            remainingAttemptBudget = remainingAttemptBudget.coerceAtLeast(0)
+        )
         if (cursor is FetchCursor.NextUrl) {
-            val check = PaginationUrlValidator.validate(cursor.url, source)
+            val allowFetch = if (handler.allowedFetchHosts.isNotEmpty()) {
+                effectiveHostAllowlist(handler.allowedFetchHosts, source)
+            } else {
+                emptySet()
+            }
+            val check = PaginationUrlValidator.validate(cursor.url, source, allowedFetchHosts = allowFetch)
             if (check is ValidatedPaginationUrl.Rejected) {
+                val sanitizedAttempt = FetchDiagnosticSanitizer.sanitizeAttempt(
+                    FetchAttemptDiagnostic(
+                        strategyName = "validate_next_url",
+                        requestedUrl = cursor.url,
+                        verifierDecision = "URL_REJECTED",
+                        reason = check.reason,
+                        logicalPageIndex = request.logicalPageIndex
+                    )
+                )
                 return@withContext CatalogPageResult(
                     sourceId = source.id,
                     sourceName = source.name,
                     items = emptyList(),
                     nextCursor = null,
                     rawItemCount = 0,
-                    status = PageStatus.TRANSIENT_FAILURE,
+                    status = PageStatus.CURSOR_INVALID,
                     errorMessage = check.reason,
                     errorDetail = check.reason,
-                    currentCursorLabel = cursor.displayPageLabel()
+                    currentCursorLabel = cursor.displayPageLabel(),
+                    attempts = listOf(sanitizedAttempt),
+                    logicalPageIndex = request.logicalPageIndex
                 )
             }
         }
+        handler.fetchPage(this@MultiSourceFetcher, request)
+    }
+
+    internal suspend fun fetchGenericCatalogPage(request: CatalogPageRequest): CatalogPageResult {
+        val source = request.source
         val isMangaDex = source.adapter() == AdapterType.MANGADEX ||
             source.baseUrl.contains("mangadex.org", ignoreCase = true)
-        when {
-            isMangaDex -> fetchMangaDexPage(source, cursor, query, preferredLang, targetGenre, maxItemsHint, lightweightSearch)
-            source.adapter() == AdapterType.HEAN_CMS -> fetchHeanCmsPage(source, cursor, query, targetGenre, maxItemsHint, lightweightSearch)
-            source.adapter() == AdapterType.IKEN_CMS -> fetchIkenCmsPage(source, cursor, query, targetGenre, maxItemsHint, lightweightSearch)
-            source.adapter() == AdapterType.ASURA_NEXT -> fetchAsuraNextPage(source, cursor, query, targetGenre, maxItemsHint, lightweightSearch)
-            source.adapter() == AdapterType.AUTO_GENERAL -> fetchGeneralWebsitePage(source, cursor, query, targetGenre, maxItemsHint, lightweightSearch)
-            source.adapter() == AdapterType.MADARA -> fetchMadaraPage(source, cursor, query, targetGenre, maxItemsHint)
+        return when {
+            isMangaDex -> fetchMangaDexCatalogPage(request, effectiveHostAllowlist(setOf("api.mangadex.org"), source))
+            source.adapter() == AdapterType.HEAN_CMS -> fetchHeanCmsPage(source, request.cursor, request.query, request.targetGenre, request.maxItemsHint, request.lightweightSearch)
+            source.adapter() == AdapterType.IKEN_CMS -> fetchIkenCmsPage(source, request.cursor, request.query, request.targetGenre, request.maxItemsHint, request.lightweightSearch)
+            source.adapter() == AdapterType.ASURA_NEXT -> fetchAsuraNextPage(source, request.cursor, request.query, request.targetGenre, request.maxItemsHint, request.lightweightSearch)
+            source.adapter() == AdapterType.AUTO_GENERAL -> fetchGeneralWebsitePage(source, request.cursor, request.query, request.targetGenre, request.maxItemsHint, request.lightweightSearch)
+            source.adapter() == AdapterType.MADARA -> fetchMadaraPage(source, request.cursor, request.query, request.targetGenre, request.maxItemsHint)
             source.adapter() == AdapterType.CUSTOM_JSON -> CatalogPageResult(
                 sourceId = source.id,
                 sourceName = source.name,
@@ -971,7 +1025,8 @@ class MultiSourceFetcher(
                 rawItemCount = 0,
                 status = PageStatus.UNSUPPORTED,
                 errorMessage = "JSON kustom tidak mendukung paginasi halaman.",
-                currentCursorLabel = "Tidak didukung"
+                currentCursorLabel = "Tidak didukung",
+                logicalPageIndex = request.logicalPageIndex
             )
             else -> CatalogPageResult(
                 sourceId = source.id,
@@ -981,9 +1036,1135 @@ class MultiSourceFetcher(
                 rawItemCount = 0,
                 status = PageStatus.UNSUPPORTED,
                 errorMessage = "Sumber manual tidak memiliki katalog otomatis.",
-                currentCursorLabel = "Manual"
+                currentCursorLabel = "Manual",
+                logicalPageIndex = request.logicalPageIndex
             )
         }
+    }
+
+    private fun extractRecognizedCatalogArraySize(root: JSONObject): Int? {
+        val candidateKeys = listOf("posts", "data", "results", "items", "series", "comics", "manga")
+        for (key in candidateKeys) {
+            val arr = root.optJSONArray(key)
+            if (arr != null) return arr.length()
+        }
+        return null
+    }
+
+    private fun extractAsuraSeriesApiDrafts(trimmed: String, source: ManhwaSource, apiBase: String): List<FetchedManhwaDraft> {
+        val root = runCatching { JSONObject(trimmed) }.getOrNull() ?: return emptyList()
+        val dataArr = root.optJSONArray("data") ?: return emptyList()
+        val rawDrafts = mutableListOf<FetchedManhwaDraft>()
+        for (i in 0 until dataArr.length()) {
+            val obj = dataArr.optJSONObject(i) ?: continue
+            val rawSlug = optCleanString(obj, "slug").trim().trim('/')
+            val title = optCleanString(obj, "title")
+            if (rawSlug.isBlank() || title.isBlank()) continue
+            val coverUrl = resolveMediaCoverUrl(
+                optCleanString(obj, "cover_url")
+                    .ifBlank { optCleanString(obj, "cover") }
+                    .ifBlank { optCleanString(obj, "thumbnail") }
+                    .ifBlank { optCleanString(obj, "featured_image") }
+                    .ifBlank { optCleanString(obj, "poster") }
+                    .ifBlank { optCleanString(obj, "thumb") },
+                apiBase
+            )
+            val seriesType = optCleanString(obj, "type").lowercase()
+            val desc = cleanSynopsisText(optCleanString(obj, "description").ifBlank { optCleanString(obj, "synopsis") }).take(1600)
+            val tags = buildList {
+                val gArr = obj.optJSONArray("genres") ?: obj.optJSONArray("tags") ?: JSONArray()
+                for (g in 0 until gArr.length()) {
+                    val elem = gArr.opt(g)
+                    val label = when (elem) {
+                        is JSONObject -> optCleanString(elem, "name")
+                        is String -> elem.trim()
+                        else -> ""
+                    }
+                    if (label.isNotBlank()) add(label)
+                }
+            }
+            val seriesUrl = "$apiBase/comics/$rawSlug"
+            if (isNovelEntry(title, seriesUrl, tags, seriesType, extraContext = desc)) continue
+            val chapCount = obj.optLong("chapter_count", obj.optLong("chapterCount", 0L)).coerceAtLeast(0L)
+            val status = ManhwaStatus.parseFromText(optCleanString(obj, "status"))
+            val updatedMs = normalizeEpochMillis(
+                parseIsoTimestamp(optCleanString(obj, "updated_at").ifBlank { optCleanString(obj, "latest_chapter_at") })
+            ).takeIf { it > 0L } ?: System.currentTimeMillis()
+            val latestLabel = if (chapCount > 0L) "Bab $chapCount" else ""
+            rawDrafts.add(
+                FetchedManhwaDraft(
+                    externalId = rawSlug,
+                    title = title,
+                    normalizedKey = normalizeTitleKey(title),
+                    synopsis = desc,
+                    coverUrl = coverUrl,
+                    coverRefererUrl = "$apiBase/",
+                    author = optCleanString(obj, "author"),
+                    status = status,
+                    rating = obj.optDouble("rating", 0.0).takeIf { !it.isNaN() } ?: 0.0,
+                    totalChapters = chapCount,
+                    rawTags = tags.take(20),
+                    sourceId = source.id,
+                    sourceName = source.name,
+                    sourceUrl = seriesUrl,
+                    lastUpdatedMillis = updatedMs,
+                    latestChapterLabel = latestLabel,
+                    recentChaptersSummary = if (latestLabel.isNotBlank()) "$latestLabel::$updatedMs" else ""
+                )
+            )
+        }
+        return rawDrafts
+    }
+
+    internal suspend fun executeStrategyLadder(
+        request: CatalogPageRequest,
+        allowedFetchHosts: Set<String>,
+        trustedCredentialHosts: Set<String>,
+        strategies: List<CatalogStrategy>,
+        allowBoundedWebViewFallback: Boolean = false
+    ): CatalogPageResult {
+        val source = request.source
+        val cleanBase = normalizeBaseUrl(source.baseUrl)
+        if (request.cursor is FetchCursor.NextUrl) {
+            val cursorCheck = PaginationUrlValidator.validate(request.cursor.url, source, allowedFetchHosts)
+            if (cursorCheck is ValidatedPaginationUrl.Rejected) {
+                return CatalogPageResult(
+                    sourceId = source.id,
+                    sourceName = source.name,
+                    items = emptyList(),
+                    nextCursor = null,
+                    rawItemCount = 0,
+                    status = PageStatus.CURSOR_INVALID,
+                    errorMessage = cursorCheck.reason,
+                    errorDetail = cursorCheck.reason,
+                    currentCursorLabel = "Hal. ${request.logicalPageIndex}",
+                    attempts = listOf(
+                        FetchDiagnosticSanitizer.sanitizeAttempt(
+                            FetchAttemptDiagnostic(
+                                strategyName = "${source.id}_next_url_guard",
+                                requestedUrl = request.cursor.url,
+                                verifierDecision = "CURSOR_INVALID",
+                                reason = cursorCheck.reason,
+                                logicalPageIndex = request.logicalPageIndex
+                            )
+                        )
+                    ),
+                    logicalPageIndex = request.logicalPageIndex
+                )
+            }
+        }
+        val attempts = mutableListOf<FetchAttemptDiagnostic>()
+        val anomalyNotes = mutableListOf<String>()
+        var lastCode = 0
+        var lastUrl = cleanBase
+        var lastContentType = ""
+        var lastSnippet = ""
+        var lastFailureCategory = FetchFailureCategory.NONE
+        var totalRejectedJunk = 0
+        var sawStale = false
+        var sawUnrecognizedSchema = false
+        var sawMalformedJson = false
+        var blockedOrRateLimited = false
+
+        val notFoundPaths = mutableSetOf<String>()
+        var attemptsBudgetLeft = minOf(
+            SiteCatalogHandlerRegistry.MAX_ATTEMPTS_PER_LOGICAL_PAGE,
+            request.remainingAttemptBudget.coerceAtLeast(0)
+        )
+
+        for (strategy in strategies) {
+            if (attempts.size >= attemptsBudgetLeft) break
+            val validation = PaginationUrlValidator.validate(strategy.url, source, allowedFetchHosts)
+            if (validation is ValidatedPaginationUrl.Rejected) {
+                attempts.add(
+                    FetchDiagnosticSanitizer.sanitizeAttempt(
+                        FetchAttemptDiagnostic(
+                            strategyName = strategy.name,
+                            requestedUrl = strategy.url,
+                            verifierDecision = "URL_REJECTED",
+                            reason = validation.reason,
+                            logicalPageIndex = request.logicalPageIndex
+                        )
+                    )
+                )
+                continue
+            }
+            val validUrl = (validation as ValidatedPaginationUrl.Valid).normalizedUrl
+            val pathKey = runCatching {
+                val u = URI(validUrl)
+                "${u.host?.lowercase().orEmpty()}|${u.rawPath.orEmpty()}"
+            }.getOrDefault("")
+            if (pathKey.isNotBlank() && pathKey in notFoundPaths) {
+                continue
+            }
+
+            val startMs = System.currentTimeMillis()
+            var redirectSeen = ""
+            try {
+                val resp = executeGet(
+                    url = validUrl,
+                    preferJson = strategy.isJson,
+                    referer = strategy.referer,
+                    strictPaginationSource = source,
+                    allowedFetchHosts = allowedFetchHosts,
+                    trustedCredentialHosts = trustedCredentialHosts,
+                    onRedirect = { redirectSeen = it }
+                )
+                val duration = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+                val cls = classifyHttpResponse(resp.code, resp.body, resp.contentType, resp.cfMitigated, resp.finalUrl)
+                lastCode = resp.code
+                lastUrl = resp.finalUrl
+                lastContentType = resp.contentType
+                lastSnippet = cls.snippet
+
+                if (cls.isCloudflareChallenge || cls.failureCategory == FetchFailureCategory.RATE_LIMITED_429) {
+                    val cat = if (cls.isCloudflareChallenge) {
+                        FetchFailureCategory.CLOUDFLARE_CHALLENGE
+                    } else {
+                        FetchFailureCategory.RATE_LIMITED_429
+                    }
+                    lastFailureCategory = cat
+                    blockedOrRateLimited = true
+                    attempts.add(
+                        FetchDiagnosticSanitizer.sanitizeAttempt(
+                            FetchAttemptDiagnostic(
+                                strategyName = strategy.name,
+                                requestedUrl = validUrl,
+                                finalUrl = resp.finalUrl,
+                                redirectUrl = redirectSeen,
+                                httpCode = resp.code,
+                                contentType = resp.contentType,
+                                failureCategory = cat,
+                                verifierDecision = "STOP_BLOCKED",
+                                reason = if (cat == FetchFailureCategory.RATE_LIMITED_429) "HTTP 429 rate limit" else "Tantangan Cloudflare/anti-bot",
+                                responseSnippet = cls.snippet,
+                                durationMs = duration,
+                                logicalPageIndex = request.logicalPageIndex
+                            )
+                        )
+                    )
+                    // NEVER continue fallbacks or invoke WebView on 429 or Cloudflare challenge
+                    break
+                }
+
+                if (resp.code !in 200..299) {
+                    if (resp.code == 404 && pathKey.isNotBlank()) {
+                        notFoundPaths.add(pathKey)
+                    }
+                    lastFailureCategory = cls.failureCategory.takeIf { it != FetchFailureCategory.NONE }
+                        ?: FetchFailureCategory.NETWORK_ERROR
+                    attempts.add(
+                        FetchDiagnosticSanitizer.sanitizeAttempt(
+                            FetchAttemptDiagnostic(
+                                strategyName = strategy.name,
+                                requestedUrl = validUrl,
+                                finalUrl = resp.finalUrl,
+                                redirectUrl = redirectSeen,
+                                httpCode = resp.code,
+                                contentType = resp.contentType,
+                                failureCategory = lastFailureCategory,
+                                verifierDecision = "HTTP_ERROR",
+                                reason = "HTTP ${resp.code}",
+                                responseSnippet = cls.snippet,
+                                durationMs = duration,
+                                logicalPageIndex = request.logicalPageIndex
+                            )
+                        )
+                    )
+                    continue
+                }
+
+                val trimmed = resp.body.trimStart()
+                if (strategy.isJson) {
+                    val schemaCls = PageAdvanceVerifier.classifyHttp200JsonBody(
+                        trimmed,
+                        ::extractRecognizedCatalogArraySize
+                    )
+                    when (schemaCls) {
+                        Http200SchemaClassification.MALFORMED_JSON -> {
+                            sawMalformedJson = true
+                            attempts.add(
+                                FetchDiagnosticSanitizer.sanitizeAttempt(
+                                    FetchAttemptDiagnostic(
+                                        strategyName = strategy.name,
+                                        requestedUrl = validUrl,
+                                        finalUrl = resp.finalUrl,
+                                        redirectUrl = redirectSeen,
+                                        httpCode = resp.code,
+                                        contentType = resp.contentType,
+                                        verifierDecision = "MALFORMED_JSON",
+                                        reason = "Respons JSON rusak atau terpotong",
+                                        responseSnippet = cls.snippet,
+                                        durationMs = duration,
+                                        logicalPageIndex = request.logicalPageIndex
+                                    )
+                                )
+                            )
+                            continue
+                        }
+                        Http200SchemaClassification.UNRECOGNIZED_SCHEMA -> {
+                            sawUnrecognizedSchema = true
+                            attempts.add(
+                                FetchDiagnosticSanitizer.sanitizeAttempt(
+                                    FetchAttemptDiagnostic(
+                                        strategyName = strategy.name,
+                                        requestedUrl = validUrl,
+                                        finalUrl = resp.finalUrl,
+                                        redirectUrl = redirectSeen,
+                                        httpCode = resp.code,
+                                        contentType = resp.contentType,
+                                        verifierDecision = "SCHEMA_UNRECOGNIZED",
+                                        reason = "Struktur JSON valid tetapi skema katalog tidak dikenali",
+                                        responseSnippet = cls.snippet,
+                                        durationMs = duration,
+                                        logicalPageIndex = request.logicalPageIndex
+                                    )
+                                )
+                            )
+                            continue
+                        }
+                        Http200SchemaClassification.RECOGNIZED_EMPTY -> {
+                            attempts.add(
+                                FetchDiagnosticSanitizer.sanitizeAttempt(
+                                    FetchAttemptDiagnostic(
+                                        strategyName = strategy.name,
+                                        requestedUrl = validUrl,
+                                        finalUrl = resp.finalUrl,
+                                        redirectUrl = redirectSeen,
+                                        httpCode = resp.code,
+                                        contentType = resp.contentType,
+                                        itemCount = 0,
+                                        verifierDecision = "EXHAUSTED_EMPTY",
+                                        reason = "Array katalog dikenali dan kosong",
+                                        durationMs = duration,
+                                        logicalPageIndex = request.logicalPageIndex
+                                    )
+                                )
+                            )
+                            return CatalogPageResult(
+                                sourceId = source.id,
+                                sourceName = source.name,
+                                items = emptyList(),
+                                nextCursor = null,
+                                rawItemCount = 0,
+                                status = PageStatus.EXHAUSTED,
+                                httpCode = resp.code,
+                                endpointUrl = FetchDiagnosticSanitizer.sanitizeUrl(resp.finalUrl),
+                                finalUrl = FetchDiagnosticSanitizer.sanitizeUrl(resp.finalUrl),
+                                contentType = resp.contentType,
+                                responseSnippet = FetchDiagnosticSanitizer.sanitizeText(cls.snippet),
+                                rejectedJunkCount = totalRejectedJunk,
+                                attempts = attempts,
+                                logicalPageIndex = request.logicalPageIndex,
+                                verifierDecision = "EXHAUSTED_EMPTY"
+                            )
+                        }
+                        Http200SchemaClassification.RECOGNIZED_WITH_ITEMS -> {
+                            val rawDrafts = if (strategy.isAsuraApiSeries) {
+                                extractAsuraSeriesApiDrafts(trimmed, source, strategy.referer.ifBlank { cleanBase })
+                            } else {
+                                extractJsonCatalog(trimmed, source, cleanBase)
+                                    .filter { !isNovelEntry(it.title, it.sourceUrl, it.rawTags) }
+                            }
+                            if (rawDrafts.isEmpty()) {
+                                // Array had elements but none parsed into valid series (schema shift or all novels)
+                                sawUnrecognizedSchema = true
+                                attempts.add(
+                                    FetchDiagnosticSanitizer.sanitizeAttempt(
+                                        FetchAttemptDiagnostic(
+                                            strategyName = strategy.name,
+                                            requestedUrl = validUrl,
+                                            finalUrl = resp.finalUrl,
+                                            redirectUrl = redirectSeen,
+                                            httpCode = resp.code,
+                                            contentType = resp.contentType,
+                                            itemCount = 0,
+                                            verifierDecision = "SCHEMA_UNRECOGNIZED",
+                                            reason = "Entri array tidak cocok parser seri",
+                                            responseSnippet = cls.snippet,
+                                            durationMs = duration,
+                                            logicalPageIndex = request.logicalPageIndex
+                                        )
+                                    )
+                                )
+                                continue
+                            }
+                            val (validDrafts, rejectedNow) = applySeriesQualityGate(rawDrafts)
+                            totalRejectedJunk += rejectedNow
+                            val filtered = filterCatalogDrafts(validDrafts, request.query, request.targetGenre, request.lightweightSearch)
+                            if (request.lightweightSearch && request.query.isNotBlank() && filtered.isEmpty()) {
+                                attempts.add(
+                                    FetchDiagnosticSanitizer.sanitizeAttempt(
+                                        FetchAttemptDiagnostic(
+                                            strategyName = strategy.name,
+                                            requestedUrl = validUrl,
+                                            finalUrl = resp.finalUrl,
+                                            httpCode = resp.code,
+                                            itemCount = 0,
+                                            verifierDecision = "NO_QUERY_MATCH",
+                                            reason = "Tidak cocok kata kunci",
+                                            durationMs = duration,
+                                            logicalPageIndex = request.logicalPageIndex
+                                        )
+                                    )
+                                )
+                                continue
+                            }
+                            val meta = extractJsonPaginationInfo(trimmed)
+                            val reportedCur = meta.currentPage.takeIf { it > 0 }
+                            val reportedLast = meta.lastPage.takeIf { it > 0 }
+                            val isExplicitEnd = meta.hasMore == false ||
+                                (reportedLast != null && request.logicalPageIndex >= reportedLast)
+
+                            // Compute continuation cursor strictly from strategy that succeeded (NEVER anomalous meta.currentPage)
+                            val strategyNextCursor = if (isExplicitEnd) {
+                                null
+                            } else {
+                                PageAdvanceVerifier.computeStrategyNextCursor(
+                                    usedCursor = strategy.usedCursor,
+                                    actualReturnedCount = rawDrafts.size,
+                                    serverNextUrl = meta.nextPageUrlRaw.takeIf { it.isNotBlank() },
+                                    serverNextToken = meta.nextCursorToken.takeIf { it.isNotBlank() },
+                                    source = source,
+                                    allowedFetchHosts = allowedFetchHosts
+                                )
+                            }
+
+                            val eval = PageAdvanceVerifier.evaluate(
+                                requestedPageIndex = request.logicalPageIndex,
+                                reportedCurrentPage = reportedCur,
+                                items = rawDrafts,
+                                previousFingerprints = request.previousFingerprints,
+                                hasValidNextCursor = strategyNextCursor != null,
+                                isExplicitEndOfCatalog = isExplicitEnd
+                            )
+                            attempts.add(
+                                FetchDiagnosticSanitizer.sanitizeAttempt(
+                                    FetchAttemptDiagnostic(
+                                        strategyName = strategy.name,
+                                        requestedUrl = validUrl,
+                                        finalUrl = resp.finalUrl,
+                                        redirectUrl = redirectSeen,
+                                        httpCode = resp.code,
+                                        contentType = resp.contentType,
+                                        itemCount = rawDrafts.size,
+                                        reportedCurrentPage = reportedCur,
+                                        reportedTotalPages = reportedLast,
+                                        pageFingerprint = eval.pageFingerprint.orEmpty(),
+                                        verifierDecision = eval.decision.name,
+                                        reason = eval.reason,
+                                        responseSnippet = cls.snippet,
+                                        durationMs = duration,
+                                        logicalPageIndex = request.logicalPageIndex
+                                    )
+                                )
+                            )
+                            if (eval.decision == PageAdvanceDecision.STALE) {
+                                sawStale = true
+                                continue
+                            }
+                            if (eval.decision == PageAdvanceDecision.ANOMALY_ADVANCED && eval.anomalyNote.isNotBlank()) {
+                                anomalyNotes.add(eval.anomalyNote)
+                            }
+                            val finalStatus = if (isExplicitEnd || strategyNextCursor == null) {
+                                PageStatus.EXHAUSTED
+                            } else {
+                                PageStatus.HAS_NEXT
+                            }
+                            return CatalogPageResult(
+                                sourceId = source.id,
+                                sourceName = source.name,
+                                items = filtered,
+                                nextCursor = strategyNextCursor,
+                                rawItemCount = rawDrafts.size,
+                                pageFingerprint = eval.pageFingerprint,
+                                status = finalStatus,
+                                currentCursorLabel = strategy.usedCursor.displayPageLabel(),
+                                httpCode = resp.code,
+                                endpointUrl = FetchDiagnosticSanitizer.sanitizeUrl(resp.finalUrl),
+                                finalUrl = FetchDiagnosticSanitizer.sanitizeUrl(resp.finalUrl),
+                                contentType = resp.contentType,
+                                responseSnippet = FetchDiagnosticSanitizer.sanitizeText(cls.snippet),
+                                rejectedJunkCount = totalRejectedJunk,
+                                reportedCurrentPage = reportedCur,
+                                reportedTotalPages = reportedLast,
+                                attempts = attempts,
+                                anomalyNotes = anomalyNotes,
+                                verifierDecision = eval.decision.name,
+                                logicalPageIndex = request.logicalPageIndex
+                            )
+                        }
+                    }
+                } else {
+                    // HTML fallback strategy using shared extractDraftsFromHtmlPayload helper
+                    val (drafts, rejectedNow) = extractDraftsFromHtmlPayload(resp.body, source, strategy.referer.ifBlank { cleanBase })
+                    totalRejectedJunk += rejectedNow
+                    if (drafts.isEmpty()) {
+                        val hasCatalogMarkers = resp.body.contains("<a", ignoreCase = true) && resp.body.length > 200
+                        if (request.logicalPageIndex > 1 && hasCatalogMarkers) {
+                            return CatalogPageResult(
+                                sourceId = source.id,
+                                sourceName = source.name,
+                                items = emptyList(),
+                                nextCursor = null,
+                                rawItemCount = 0,
+                                status = PageStatus.EXHAUSTED,
+                                httpCode = resp.code,
+                                endpointUrl = FetchDiagnosticSanitizer.sanitizeUrl(resp.finalUrl),
+                                finalUrl = FetchDiagnosticSanitizer.sanitizeUrl(resp.finalUrl),
+                                contentType = resp.contentType,
+                                rejectedJunkCount = totalRejectedJunk,
+                                attempts = attempts,
+                                logicalPageIndex = request.logicalPageIndex
+                            )
+                        }
+                        attempts.add(
+                            FetchDiagnosticSanitizer.sanitizeAttempt(
+                                FetchAttemptDiagnostic(
+                                    strategyName = strategy.name,
+                                    requestedUrl = validUrl,
+                                    finalUrl = resp.finalUrl,
+                                    httpCode = resp.code,
+                                    contentType = resp.contentType,
+                                    itemCount = 0,
+                                    verifierDecision = "HTML_EMPTY",
+                                    reason = "Halaman HTML tidak memuat daftar seri",
+                                    responseSnippet = cls.snippet,
+                                    durationMs = duration,
+                                    logicalPageIndex = request.logicalPageIndex
+                                )
+                            )
+                        )
+                        continue
+                    }
+                    val eval = PageAdvanceVerifier.evaluate(
+                        requestedPageIndex = request.logicalPageIndex,
+                        reportedCurrentPage = null,
+                        items = drafts,
+                        previousFingerprints = request.previousFingerprints,
+                        hasValidNextCursor = true
+                    )
+                    val nextC = PageAdvanceVerifier.computeStrategyNextCursor(
+                        usedCursor = strategy.usedCursor,
+                        actualReturnedCount = drafts.size,
+                        source = source,
+                        allowedFetchHosts = allowedFetchHosts
+                    )
+                    attempts.add(
+                        FetchDiagnosticSanitizer.sanitizeAttempt(
+                            FetchAttemptDiagnostic(
+                                strategyName = strategy.name,
+                                requestedUrl = validUrl,
+                                finalUrl = resp.finalUrl,
+                                redirectUrl = redirectSeen,
+                                httpCode = resp.code,
+                                contentType = resp.contentType,
+                                itemCount = drafts.size,
+                                pageFingerprint = eval.pageFingerprint.orEmpty(),
+                                verifierDecision = eval.decision.name,
+                                reason = eval.reason,
+                                durationMs = duration,
+                                logicalPageIndex = request.logicalPageIndex
+                            )
+                        )
+                    )
+                    if (eval.decision == PageAdvanceDecision.STALE) {
+                        sawStale = true
+                        continue
+                    }
+                    val filtered = filterCatalogDrafts(drafts, request.query, request.targetGenre, request.lightweightSearch)
+                    return CatalogPageResult(
+                        sourceId = source.id,
+                        sourceName = source.name,
+                        items = filtered,
+                        nextCursor = nextC,
+                        rawItemCount = drafts.size,
+                        pageFingerprint = eval.pageFingerprint,
+                        status = if (nextC == null) PageStatus.EXHAUSTED else PageStatus.HAS_NEXT,
+                        currentCursorLabel = strategy.usedCursor.displayPageLabel(),
+                        httpCode = resp.code,
+                        endpointUrl = FetchDiagnosticSanitizer.sanitizeUrl(resp.finalUrl),
+                        finalUrl = FetchDiagnosticSanitizer.sanitizeUrl(resp.finalUrl),
+                        contentType = resp.contentType,
+                        rejectedJunkCount = totalRejectedJunk,
+                        attempts = attempts,
+                        anomalyNotes = anomalyNotes,
+                        verifierDecision = eval.decision.name,
+                        logicalPageIndex = request.logicalPageIndex
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: SecurityException) {
+                attempts.add(
+                    FetchDiagnosticSanitizer.sanitizeAttempt(
+                        FetchAttemptDiagnostic(
+                            strategyName = strategy.name,
+                            requestedUrl = strategy.url,
+                            redirectUrl = redirectSeen,
+                            verifierDecision = "REDIRECT_REJECTED",
+                            reason = e.message.orEmpty().ifBlank { "Redirect ditolak validator URL" },
+                            logicalPageIndex = request.logicalPageIndex
+                        )
+                    )
+                )
+                lastFailureCategory = FetchFailureCategory.ACCESS_DENIED_403
+            } catch (e: SocketTimeoutException) {
+                lastFailureCategory = FetchFailureCategory.TIMEOUT
+                attempts.add(
+                    FetchDiagnosticSanitizer.sanitizeAttempt(
+                        FetchAttemptDiagnostic(
+                            strategyName = strategy.name,
+                            requestedUrl = strategy.url,
+                            failureCategory = FetchFailureCategory.TIMEOUT,
+                            verifierDecision = "TIMEOUT",
+                            reason = formatExceptionDetail(e),
+                            durationMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L),
+                            logicalPageIndex = request.logicalPageIndex
+                        )
+                    )
+                )
+            } catch (e: Exception) {
+                lastFailureCategory = FetchFailureCategory.NETWORK_ERROR
+                attempts.add(
+                    FetchDiagnosticSanitizer.sanitizeAttempt(
+                        FetchAttemptDiagnostic(
+                            strategyName = strategy.name,
+                            requestedUrl = strategy.url,
+                            failureCategory = FetchFailureCategory.NETWORK_ERROR,
+                            verifierDecision = "NETWORK_ERROR",
+                            reason = formatExceptionDetail(e),
+                            durationMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L),
+                            logicalPageIndex = request.logicalPageIndex
+                        )
+                    )
+                )
+            }
+        }
+
+        // Bounded WebView fallback ONLY for allowed sites and NEVER on 429 / Cloudflare challenge
+        val canTryWebView = allowBoundedWebViewFallback &&
+            !blockedOrRateLimited &&
+            !sawStale &&
+            (request.query.isNotBlank() || attempts.size < request.remainingAttemptBudget) &&
+            webViewSnapshotProvider != null &&
+            lastFailureCategory != FetchFailureCategory.RATE_LIMITED_429 &&
+            lastFailureCategory != FetchFailureCategory.CLOUDFLARE_CHALLENGE
+        if (canTryWebView) {
+            val wvUrl = if (request.query.isNotBlank()) {
+                "$cleanBase/series?search=${URLEncoder.encode(request.query.trim(), "UTF-8")}"
+            } else {
+                "$cleanBase/series?page=${request.logicalPageIndex}"
+            }
+            if (PaginationUrlValidator.validate(wvUrl, source, allowedFetchHosts) is ValidatedPaginationUrl.Valid) {
+                val (drafts, wvSawChallenge) = captureCatalogViaWebView(
+                    urlCandidates = listOf(wvUrl),
+                    source = source,
+                    baseUrl = cleanBase,
+                    query = request.query,
+                    targetGenre = request.targetGenre,
+                    lightweightSearch = request.lightweightSearch,
+                    maxItemsPerSource = request.maxItemsHint
+                )
+                if (wvSawChallenge) {
+                    lastFailureCategory = FetchFailureCategory.CLOUDFLARE_CHALLENGE
+                    blockedOrRateLimited = true
+                    attempts.add(
+                        FetchDiagnosticSanitizer.sanitizeAttempt(
+                            FetchAttemptDiagnostic(
+                                strategyName = "${source.id}_webview_fallback",
+                                requestedUrl = wvUrl,
+                                failureCategory = FetchFailureCategory.CLOUDFLARE_CHALLENGE,
+                                verifierDecision = "STOP_BLOCKED",
+                                reason = "WebView mendeteksi tantangan Cloudflare/anti-bot",
+                                logicalPageIndex = request.logicalPageIndex
+                            )
+                        )
+                    )
+                } else {
+                    val eval = PageAdvanceVerifier.evaluate(
+                        requestedPageIndex = request.logicalPageIndex,
+                        reportedCurrentPage = null,
+                        items = drafts,
+                        previousFingerprints = request.previousFingerprints,
+                        hasValidNextCursor = drafts.isNotEmpty()
+                    )
+                    attempts.add(
+                        FetchDiagnosticSanitizer.sanitizeAttempt(
+                            FetchAttemptDiagnostic(
+                                strategyName = "${source.id}_webview_fallback",
+                                requestedUrl = wvUrl,
+                                itemCount = drafts.size,
+                                pageFingerprint = eval.pageFingerprint.orEmpty(),
+                                verifierDecision = if (drafts.isNotEmpty()) eval.decision.name else "WEBVIEW_EMPTY",
+                                logicalPageIndex = request.logicalPageIndex
+                            )
+                        )
+                    )
+                    if (drafts.isNotEmpty() && eval.decision != PageAdvanceDecision.STALE) {
+                        return CatalogPageResult(
+                            sourceId = source.id,
+                            sourceName = source.name,
+                            items = drafts,
+                            nextCursor = FetchCursor.PageNumber(request.logicalPageIndex + 1),
+                            rawItemCount = drafts.size,
+                            pageFingerprint = eval.pageFingerprint,
+                            status = PageStatus.HAS_NEXT,
+                            currentCursorLabel = "Hal. ${request.logicalPageIndex}",
+                            endpointUrl = FetchDiagnosticSanitizer.sanitizeUrl(wvUrl),
+                            finalUrl = FetchDiagnosticSanitizer.sanitizeUrl(wvUrl),
+                            rejectedJunkCount = totalRejectedJunk,
+                            attempts = attempts,
+                            anomalyNotes = anomalyNotes,
+                            verifierDecision = eval.decision.name,
+                            logicalPageIndex = request.logicalPageIndex
+                        )
+                    } else if (eval.decision == PageAdvanceDecision.STALE) {
+                        sawStale = true
+                    }
+                }
+            }
+        }
+
+        val finalStatus = when {
+            blockedOrRateLimited -> PageStatus.TRANSIENT_FAILURE
+            sawStale -> PageStatus.PAGINATION_LOOP
+            sawUnrecognizedSchema -> PageStatus.UNSUPPORTED
+            sawMalformedJson -> PageStatus.TRANSIENT_FAILURE
+            else -> PageStatus.TRANSIENT_FAILURE
+        }
+        val finalMsg = when {
+            lastFailureCategory == FetchFailureCategory.RATE_LIMITED_429 -> "Rate limit (HTTP 429) dari ${source.name}. Tunggu beberapa saat."
+            lastFailureCategory == FetchFailureCategory.CLOUDFLARE_CHALLENGE -> "${source.name} sedang dilindungi verifikasi Cloudflare/anti-bot."
+            lastFailureCategory == FetchFailureCategory.TIMEOUT -> "Koneksi ke ${source.name} timeout."
+            sawStale -> "Semua strategi (${attempts.size}) mengembalikan halaman yang sama (loop paginasi)."
+            sawUnrecognizedSchema -> "Struktur respons JSON dari ${source.name} berubah atau tidak dikenali."
+            sawMalformedJson -> "Respons JSON dari ${source.name} rusak atau terpotong."
+            else -> "Gagal mengambil data dari ${source.name}."
+        }
+        return CatalogPageResult(
+            sourceId = source.id,
+            sourceName = source.name,
+            items = emptyList(),
+            nextCursor = null,
+            rawItemCount = 0,
+            status = finalStatus,
+            errorMessage = finalMsg,
+            errorDetail = attempts.lastOrNull()?.reason.orEmpty(),
+            httpCode = lastCode,
+            endpointUrl = FetchDiagnosticSanitizer.sanitizeUrl(lastUrl),
+            finalUrl = FetchDiagnosticSanitizer.sanitizeUrl(lastUrl),
+            contentType = lastContentType,
+            responseSnippet = FetchDiagnosticSanitizer.sanitizeText(lastSnippet),
+            rejectedJunkCount = totalRejectedJunk,
+            failureCategory = lastFailureCategory,
+            currentCursorLabel = "Hal. ${request.logicalPageIndex}",
+            attempts = attempts,
+            anomalyNotes = anomalyNotes,
+            verifierDecision = if (sawStale) "PAGINATION_LOOP" else attempts.lastOrNull()?.verifierDecision.orEmpty(),
+            logicalPageIndex = request.logicalPageIndex,
+            schemaRecognized = !sawUnrecognizedSchema
+        )
+    }
+
+    internal suspend fun fetchMangaDexCatalogPage(
+        request: CatalogPageRequest,
+        allowedFetchHosts: Set<String>
+    ): CatalogPageResult {
+        val source = request.source
+        val cursor = request.cursor
+        // Strictly reject non-Offset cursors BEFORE any HTTP request is dispatched
+        if (cursor != null && cursor !is FetchCursor.Offset) {
+            val reason = "MangaDex hanya mendukung cursor Offset (diterima: ${cursor::class.java.simpleName})."
+            val attempt = FetchDiagnosticSanitizer.sanitizeAttempt(
+                FetchAttemptDiagnostic(
+                    strategyName = "mangadex_cursor_guard",
+                    verifierDecision = "CURSOR_INVALID",
+                    reason = reason,
+                    logicalPageIndex = request.logicalPageIndex
+                )
+            )
+            return CatalogPageResult(
+                sourceId = source.id,
+                sourceName = source.name,
+                items = emptyList(),
+                nextCursor = null,
+                rawItemCount = 0,
+                status = PageStatus.CURSOR_INVALID,
+                errorMessage = reason,
+                errorDetail = reason,
+                currentCursorLabel = cursor.displayPageLabel(),
+                attempts = listOf(attempt),
+                logicalPageIndex = request.logicalPageIndex
+            )
+        }
+
+        val defaultLimit = if (request.lightweightSearch) {
+            request.maxItemsHint.coerceIn(10, 25)
+        } else {
+            minOf(request.maxItemsHint.coerceIn(25, 100), 50)
+        }
+        val offset = cursor?.offset?.coerceAtLeast(0) ?: 0
+        val pageLimit = cursor?.limit?.coerceIn(1, 100) ?: defaultLimit
+        val remaining = MangaDexRateLimiter.OFFICIAL_MAX_LISTING_OFFSET - offset
+        if (remaining <= 0) {
+            return CatalogPageResult(
+                sourceId = source.id,
+                sourceName = source.name,
+                items = emptyList(),
+                nextCursor = null,
+                rawItemCount = 0,
+                status = PageStatus.EXHAUSTED,
+                currentCursorLabel = "Hal. akhir (batas 10.000 MangaDex)",
+                logicalPageIndex = request.logicalPageIndex
+            )
+        }
+        val requestLimit = minOf(pageLimit, remaining)
+        val rawBase = normalizeBaseUrl(source.baseUrl).ifBlank { "https://api.mangadex.org" }
+        val base = if (rawBase.contains("mangadex.org", ignoreCase = true) &&
+            !rawBase.contains("api.mangadex.org", ignoreCase = true)
+        ) {
+            "https://api.mangadex.org"
+        } else {
+            rawBase
+        }
+        val cleanSearchQuery = request.query.trim().replace('\u2019', '\'').replace('\u2018', '\'')
+        val encodedQuery = URLEncoder.encode(cleanSearchQuery, "UTF-8")
+        val tagUuid = mangaDexGenreUuids[request.targetGenre.trim().lowercase()]
+        val attemptedUrl = buildString {
+            append("$base/manga?limit=$requestLimit&offset=$offset&includes[]=cover_art&includes[]=author")
+            append("&contentRating[]=safe&contentRating[]=suggestive")
+            append("&originalLanguage[]=ko&originalLanguage[]=zh&originalLanguage[]=zh-hk&originalLanguage[]=ja")
+            if (!tagUuid.isNullOrBlank()) append("&includedTags[]=$tagUuid")
+            if (request.preferredLang.equals("id", ignoreCase = true) && request.query.isBlank()) {
+                append("&order[latestUploadedChapter]=desc")
+            } else if (request.query.isBlank()) {
+                append("&order[followedCount]=desc")
+            }
+            if (request.query.isNotBlank()) append("&title=$encodedQuery")
+        }
+
+        val check = PaginationUrlValidator.validate(attemptedUrl, source, allowedFetchHosts)
+        if (check is ValidatedPaginationUrl.Rejected) {
+            val attempt = FetchDiagnosticSanitizer.sanitizeAttempt(
+                FetchAttemptDiagnostic(
+                    strategyName = "mangadex_api_offset",
+                    requestedUrl = attemptedUrl,
+                    verifierDecision = "URL_REJECTED",
+                    reason = check.reason,
+                    logicalPageIndex = request.logicalPageIndex
+                )
+            )
+            return CatalogPageResult(
+                sourceId = source.id,
+                sourceName = source.name,
+                status = PageStatus.TRANSIENT_FAILURE,
+                errorMessage = check.reason,
+                attempts = listOf(attempt),
+                logicalPageIndex = request.logicalPageIndex
+            )
+        }
+        val validUrl = (check as ValidatedPaginationUrl.Valid).normalizedUrl
+
+        val startMs = System.currentTimeMillis()
+        var redirectSeen = ""
+        return try {
+            MangaDexRateLimiter.awaitPermit()
+            val resp = executeGet(
+                url = validUrl,
+                preferJson = true,
+                strictPaginationSource = source,
+                allowedFetchHosts = allowedFetchHosts,
+                trustedCredentialHosts = allowedFetchHosts,
+                onRedirect = { redirectSeen = it }
+            )
+            val duration = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+            val cls = classifyHttpResponse(resp.code, resp.body, resp.contentType, resp.cfMitigated, resp.finalUrl)
+            val trimmed = resp.body.trimStart()
+            val isEdgeChallenge = resp.finalUrl.contains("/edge/challenge", ignoreCase = true) ||
+                cls.isCloudflareChallenge ||
+                (resp.contentType.contains("text/html", ignoreCase = true) &&
+                    resp.body.contains("Browser verification", ignoreCase = true))
+            if (isEdgeChallenge || resp.code !in 200..299) {
+                val cat = when {
+                    isEdgeChallenge -> FetchFailureCategory.CLOUDFLARE_CHALLENGE
+                    cls.failureCategory != FetchFailureCategory.NONE -> cls.failureCategory
+                    else -> FetchFailureCategory.NETWORK_ERROR
+                }
+                val attempt = FetchDiagnosticSanitizer.sanitizeAttempt(
+                    FetchAttemptDiagnostic(
+                        strategyName = "mangadex_api_offset",
+                        requestedUrl = validUrl,
+                        finalUrl = resp.finalUrl,
+                        redirectUrl = redirectSeen,
+                        httpCode = resp.code,
+                        contentType = resp.contentType,
+                        failureCategory = cat,
+                        verifierDecision = "STOP_ERROR",
+                        reason = "HTTP ${resp.code}",
+                        responseSnippet = cls.snippet,
+                        durationMs = duration,
+                        logicalPageIndex = request.logicalPageIndex
+                    )
+                )
+                return CatalogPageResult(
+                    sourceId = source.id,
+                    sourceName = source.name,
+                    status = PageStatus.TRANSIENT_FAILURE,
+                    errorMessage = when (cat) {
+                        FetchFailureCategory.CLOUDFLARE_CHALLENGE -> "MangaDex sedang dilindungi verifikasi browser."
+                        FetchFailureCategory.RATE_LIMITED_429 -> "Rate limit MangaDex (HTTP 429). Berhenti otomatis tanpa retry."
+                        FetchFailureCategory.ACCESS_DENIED_403 -> "MangaDex tidak dapat diakses (HTTP 403)."
+                        else -> "HTTP ${resp.code} dari MangaDex API."
+                    },
+                    httpCode = resp.code,
+                    endpointUrl = FetchDiagnosticSanitizer.sanitizeUrl(resp.finalUrl),
+                    finalUrl = FetchDiagnosticSanitizer.sanitizeUrl(resp.finalUrl),
+                    contentType = resp.contentType,
+                    responseSnippet = FetchDiagnosticSanitizer.sanitizeText(cls.snippet),
+                    failureCategory = cat,
+                    attempts = listOf(attempt),
+                    logicalPageIndex = request.logicalPageIndex
+                )
+            }
+
+            val schemaCls = PageAdvanceVerifier.classifyHttp200JsonBody(trimmed) { obj ->
+                obj.optJSONArray("data")?.length()
+            }
+            if (schemaCls != Http200SchemaClassification.RECOGNIZED_WITH_ITEMS &&
+                schemaCls != Http200SchemaClassification.RECOGNIZED_EMPTY
+            ) {
+                val status = PageAdvanceVerifier.statusForSchemaClassification(schemaCls)
+                val attempt = FetchDiagnosticSanitizer.sanitizeAttempt(
+                    FetchAttemptDiagnostic(
+                        strategyName = "mangadex_api_offset",
+                        requestedUrl = validUrl,
+                        finalUrl = resp.finalUrl,
+                        httpCode = resp.code,
+                        contentType = resp.contentType,
+                        verifierDecision = schemaCls.name,
+                        reason = if (schemaCls == Http200SchemaClassification.UNRECOGNIZED_SCHEMA) {
+                            "Struktur JSON MangaDex tidak dikenali"
+                        } else {
+                            "Respons JSON MangaDex rusak/terpotong"
+                        },
+                        responseSnippet = cls.snippet,
+                        durationMs = duration,
+                        logicalPageIndex = request.logicalPageIndex
+                    )
+                )
+                return CatalogPageResult(
+                    sourceId = source.id,
+                    sourceName = source.name,
+                    status = status,
+                    errorMessage = attempt.reason,
+                    httpCode = resp.code,
+                    endpointUrl = FetchDiagnosticSanitizer.sanitizeUrl(resp.finalUrl),
+                    finalUrl = FetchDiagnosticSanitizer.sanitizeUrl(resp.finalUrl),
+                    contentType = resp.contentType,
+                    responseSnippet = FetchDiagnosticSanitizer.sanitizeText(cls.snippet),
+                    attempts = listOf(attempt),
+                    logicalPageIndex = request.logicalPageIndex,
+                    schemaRecognized = schemaCls != Http200SchemaClassification.UNRECOGNIZED_SCHEMA
+                )
+            }
+
+            val root = JSONObject(trimmed)
+            val data = root.optJSONArray("data") ?: JSONArray()
+            val serverTotal = root.optInt("total", -1)
+            if (data.length() == 0) {
+                return CatalogPageResult(
+                    sourceId = source.id,
+                    sourceName = source.name,
+                    items = emptyList(),
+                    nextCursor = null,
+                    rawItemCount = 0,
+                    status = PageStatus.EXHAUSTED,
+                    httpCode = resp.code,
+                    endpointUrl = FetchDiagnosticSanitizer.sanitizeUrl(resp.finalUrl),
+                    finalUrl = FetchDiagnosticSanitizer.sanitizeUrl(resp.finalUrl),
+                    contentType = resp.contentType,
+                    logicalPageIndex = request.logicalPageIndex
+                )
+            }
+
+            val parsed = parseMangaDexCatalogArray(data, source, request.preferredLang)
+            val eval = PageAdvanceVerifier.evaluate(
+                requestedPageIndex = request.logicalPageIndex,
+                reportedCurrentPage = null,
+                items = parsed,
+                previousFingerprints = request.previousFingerprints,
+                hasValidNextCursor = true
+            )
+            val (qualityDrafts, rejectedJunkCount) = applySeriesQualityGate(
+                parsed.distinctBy { it.externalId.ifBlank { it.normalizedKey } }
+            )
+            val genreMatched = qualityDrafts.filter { matchesTargetGenre(it, request.targetGenre) }
+            val nextOffset = offset + data.length()
+            val isServerEnd =
+                (serverTotal >= 0 && nextOffset >= serverTotal) ||
+                    (nextOffset >= MangaDexRateLimiter.OFFICIAL_MAX_LISTING_OFFSET)
+            val nextCursor = if (isServerEnd) null else FetchCursor.Offset(nextOffset, requestLimit)
+            val attempt = FetchDiagnosticSanitizer.sanitizeAttempt(
+                FetchAttemptDiagnostic(
+                    strategyName = "mangadex_api_offset",
+                    requestedUrl = validUrl,
+                    finalUrl = resp.finalUrl,
+                    redirectUrl = redirectSeen,
+                    httpCode = resp.code,
+                    contentType = resp.contentType,
+                    itemCount = data.length(),
+                    pageFingerprint = eval.pageFingerprint.orEmpty(),
+                    verifierDecision = eval.decision.name,
+                    durationMs = duration,
+                    logicalPageIndex = request.logicalPageIndex
+                )
+            )
+            CatalogPageResult(
+                sourceId = source.id,
+                sourceName = source.name,
+                items = genreMatched,
+                nextCursor = nextCursor,
+                rawItemCount = data.length(),
+                pageFingerprint = eval.pageFingerprint,
+                status = when {
+                    eval.decision == PageAdvanceDecision.STALE -> PageStatus.PAGINATION_LOOP
+                    isServerEnd -> PageStatus.EXHAUSTED
+                    else -> PageStatus.HAS_NEXT
+                },
+                httpCode = resp.code,
+                endpointUrl = FetchDiagnosticSanitizer.sanitizeUrl(resp.finalUrl),
+                finalUrl = FetchDiagnosticSanitizer.sanitizeUrl(resp.finalUrl),
+                contentType = resp.contentType,
+                rejectedJunkCount = rejectedJunkCount,
+                currentCursorLabel = FetchCursor.Offset(offset, requestLimit).displayPageLabel(),
+                attempts = listOf(attempt),
+                verifierDecision = eval.decision.name,
+                logicalPageIndex = request.logicalPageIndex
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: SocketTimeoutException) {
+            CatalogPageResult(
+                sourceId = source.id,
+                sourceName = source.name,
+                status = PageStatus.TRANSIENT_FAILURE,
+                errorMessage = "Koneksi ke MangaDex API timeout.",
+                errorDetail = formatExceptionDetail(e),
+                endpointUrl = FetchDiagnosticSanitizer.sanitizeUrl(attemptedUrl),
+                failureCategory = FetchFailureCategory.TIMEOUT,
+                logicalPageIndex = request.logicalPageIndex
+            )
+        } catch (e: Exception) {
+            CatalogPageResult(
+                sourceId = source.id,
+                sourceName = source.name,
+                status = PageStatus.TRANSIENT_FAILURE,
+                errorMessage = "Gagal terhubung ke MangaDex API.",
+                errorDetail = formatExceptionDetail(e),
+                endpointUrl = FetchDiagnosticSanitizer.sanitizeUrl(attemptedUrl),
+                failureCategory = FetchFailureCategory.NETWORK_ERROR,
+                logicalPageIndex = request.logicalPageIndex
+            )
+        }
+    }
+
+    private fun parseMangaDexCatalogArray(
+        data: JSONArray,
+        source: ManhwaSource,
+        preferredLang: String
+    ): List<FetchedManhwaDraft> {
+        val rawDrafts = mutableListOf<FetchedManhwaDraft>()
+        for (i in 0 until data.length()) {
+            val obj = data.optJSONObject(i) ?: continue
+            val id = optCleanString(obj, "id")
+            val attr = obj.optJSONObject("attributes") ?: continue
+            val titleObj = attr.optJSONObject("title")
+            val title = optCleanString(titleObj, "id").takeIf { preferredLang == "id" && it.isNotBlank() }
+                ?: optCleanString(titleObj, "en").takeIf { it.isNotBlank() }
+                ?: optCleanString(titleObj, "ko-ro").takeIf { it.isNotBlank() }
+                ?: titleObj?.keys()?.asSequence()?.firstOrNull()?.let { optCleanString(titleObj, it) }
+                ?: continue
+            val descObj = attr.optJSONObject("description")
+            val rawDesc = if (preferredLang.equals("id", ignoreCase = true)) {
+                optCleanString(descObj, "id").ifBlank { optCleanString(descObj, "en") }
+            } else {
+                optCleanString(descObj, "en").ifBlank { optCleanString(descObj, "id") }
+            }
+            val cleanSynopsis = cleanSynopsisText(rawDesc).take(1600)
+            val tagsArr = attr.optJSONArray("tags") ?: JSONArray()
+            val rawTags = mutableListOf<String>()
+            for (t in 0 until tagsArr.length()) {
+                val tagObj = tagsArr.optJSONObject(t)?.optJSONObject("attributes")?.optJSONObject("name")
+                val name = optCleanString(tagObj, "en")
+                if (name.isNotBlank()) rawTags.add(name)
+            }
+            val status = when (optCleanString(attr, "status").lowercase()) {
+                "ongoing" -> ManhwaStatus.ONGOING
+                "completed" -> ManhwaStatus.COMPLETED
+                "hiatus" -> ManhwaStatus.HIATUS
+                else -> ManhwaStatus.UNKNOWN
+            }
+            var coverFile = ""
+            var authorName = ""
+            val rels = obj.optJSONArray("relationships") ?: JSONArray()
+            for (r in 0 until rels.length()) {
+                val rel = rels.optJSONObject(r) ?: continue
+                when (optCleanString(rel, "type")) {
+                    "cover_art" -> coverFile = optCleanString(rel.optJSONObject("attributes"), "fileName")
+                    "author" -> if (authorName.isBlank()) {
+                        authorName = optCleanString(rel.optJSONObject("attributes"), "name")
+                    }
+                }
+            }
+            val coverUrl = if (coverFile.isNotBlank()) {
+                "https://uploads.mangadex.org/covers/$id/$coverFile.512.jpg"
+            } else ""
+            val lastChapStr = optCleanString(attr, "lastChapter")
+            val lastChap = lastChapStr.toDoubleOrNull()?.toLong() ?: 0L
+            val updatedMs = normalizeEpochMillis(
+                parseIsoTimestamp(optCleanString(attr, "updatedAt"))
+            ).takeIf { it > 0L } ?: System.currentTimeMillis()
+            val latestLabel = if (lastChap > 0L) "Bab $lastChap" else ""
+            val recentSummary = if (lastChap > 0L) {
+                (lastChap downTo maxOf(1L, lastChap - 2L)).mapIndexed { idx, num ->
+                    val ts = updatedMs - (idx * 86_400_000L * 2L)
+                    "Bab $num::$ts"
+                }.joinToString("||")
+            } else ""
+            val altTitlesArr = attr.optJSONArray("altTitles") ?: JSONArray()
+            val rawAltTitles = mutableListOf<String>()
+            for (a in 0 until altTitlesArr.length()) {
+                val altObj = altTitlesArr.optJSONObject(a) ?: continue
+                listOf("en", "ko-ro", "ko", "id", "ja-ro").forEach { code ->
+                    optCleanString(altObj, code).takeIf { it.isNotBlank() }?.let(rawAltTitles::add)
+                }
+            }
+            val mergedAltTitles = TitleMatchHelper.mergeAltTitles(title, rawAltTitles, maxCount = 12)
+            rawDrafts.add(
+                FetchedManhwaDraft(
+                    externalId = id,
+                    title = title,
+                    normalizedKey = normalizeTitleKey(title),
+                    synopsis = cleanSynopsis,
+                    coverUrl = coverUrl,
+                    coverRefererUrl = "https://mangadex.org/",
+                    author = authorName,
+                    status = status,
+                    rating = 0.0,
+                    totalChapters = lastChap,
+                    rawTags = rawTags.take(20),
+                    sourceId = source.id,
+                    sourceName = source.name,
+                    sourceUrl = "https://mangadex.org/title/$id",
+                    lastUpdatedMillis = updatedMs,
+                    latestChapterLabel = latestLabel,
+                    recentChaptersSummary = recentSummary,
+                    altTitles = mergedAltTitles
+                )
+            )
+        }
+        return rawDrafts
     }
 
     /**
@@ -1031,7 +2212,13 @@ class MultiSourceFetcher(
             maxItemsPerSource.coerceAtLeast(1)
         }
 
-        var cursor: FetchCursor? = FetchCursor.PageNumber(safeStartPage)
+        val isMdSource = source.adapter() == AdapterType.MANGADEX ||
+            source.baseUrl.contains("mangadex.org", ignoreCase = true)
+        var cursor: FetchCursor? = if (isMdSource) {
+            FetchCursor.Offset(((safeStartPage - 1) * collectLimit.coerceIn(1, 50)), collectLimit.coerceIn(1, 50))
+        } else {
+            FetchCursor.PageNumber(safeStartPage)
+        }
         val collected = linkedMapOf<String, FetchedManhwaDraft>()
         val seenFingerprints = mutableSetOf<String>()
         var pagesFetched = 0
@@ -3558,6 +4745,7 @@ class MultiSourceFetcher(
             var pageCountFetched = 0
 
             while (offset < total && pageCountFetched < 12) {
+                MangaDexRateLimiter.awaitPermit()
                 val url = "https://api.mangadex.org/manga/$externalId/feed?limit=$pageLimit&offset=$offset&$langQuery&order[chapter]=desc&contentRating[]=safe&contentRating[]=suggestive"
                 val resp = executeGet(url, preferJson = true)
                 val trimmed = resp.body.trimStart()
@@ -3648,6 +4836,7 @@ class MultiSourceFetcher(
     suspend fun fetchMangaDexChapterPages(chapterId: String): List<ChapterPage> = withContext(Dispatchers.IO) {
         if (chapterId.isBlank()) return@withContext emptyList()
         try {
+            MangaDexRateLimiter.awaitPermit()
             val resp = executeGet("https://api.mangadex.org/at-home/server/$chapterId", preferJson = true)
             val trimmed = resp.body.trimStart()
             if (resp.finalUrl.contains("/edge/challenge", ignoreCase = true) ||

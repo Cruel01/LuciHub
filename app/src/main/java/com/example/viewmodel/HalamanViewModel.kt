@@ -83,7 +83,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import com.example.data.model.FetchDiagnosticSanitizer
+import com.example.data.model.FetchDiagnosticsConfig
+import com.example.data.model.PageStatus
+import com.example.data.model.WaveCompletionReason
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 private const val TAG = "HalamanViewModel"
@@ -179,6 +184,18 @@ class HalamanViewModel(
     private val _selectedSources = MutableStateFlow<Set<String>>(emptySet())
     private val _selectedGenres = MutableStateFlow<Set<String>>(emptySet())
     private val _isSyncing = MutableStateFlow(false)
+    private val syncSessionReserved = AtomicBoolean(false)
+    private val syncSessionIdGen = AtomicLong(0L)
+
+    private data class ActiveFetchSessionSnapshot(
+        val sessionId: Long,
+        val activeSource: ManhwaSource,
+        val targetGenre: String,
+        val sourceConfigFingerprint: String,
+        val preferredLang: String,
+        val existingLibrary: List<ManhwaItem>,
+        val sourcesSnapshot: List<ManhwaSource>
+    )
     private val _isNormalizing = MutableStateFlow(false)
     private val _isRecommending = MutableStateFlow(false)
     private val _aiError = MutableStateFlow<String?>(null)
@@ -760,6 +777,7 @@ class HalamanViewModel(
                     _smartSearchResults.value = emptyList()
                     _smartSearchVariants.value = emptyList()
                     prefsRepository.clearFetchPageCursors()
+                    repository.clearAllPendingCheckpoints()
                     _messages.tryEmit("Semua bacaan dihapus. Siap re-fetch dari halaman 1.")
                 }
                 .onFailure {
@@ -952,6 +970,7 @@ class HalamanViewModel(
                 targetGenre = targetGenre,
                 resetRejectedCandidates = resetRejectedCandidates
             )
+            repository.deletePendingCheckpoint(sourceId, targetGenre)
             // Refresh pending confirmation dialog immediately if open
             _pendingFetch.value?.let { req ->
                 if (req.targetGenre.equals(targetGenre, ignoreCase = true) || targetGenre.isBlank()) {
@@ -969,6 +988,7 @@ class HalamanViewModel(
     fun resetAllPagination() {
         viewModelScope.launch {
             prefsRepository.clearFetchPageCursors()
+            repository.clearAllPendingCheckpoints()
             _pendingFetch.value?.let { req ->
                 requestFetchConfirmation(
                     selectedSourceIds = req.selectedSourceIds,
@@ -985,12 +1005,14 @@ class HalamanViewModel(
 
     fun confirmPendingFetch() {
         val req = _pendingFetch.value ?: return
-        _pendingFetch.value = null
-        syncAllSources(
+        val started = startSyncAllSourcesInternal(
             query = "",
             selectedSourceIds = req.selectedSourceIds,
             targetGenre = req.targetGenre
         )
+        if (started) {
+            _pendingFetch.value = null
+        }
     }
 
     fun syncAllSources(
@@ -998,96 +1020,180 @@ class HalamanViewModel(
         selectedSourceIds: Set<String>? = null,
         targetGenre: String = ""
     ) {
-        if (_isSyncing.value) return
-        lastFetchTargetGenre = targetGenre
+        startSyncAllSourcesInternal(
+            query = query,
+            selectedSourceIds = selectedSourceIds,
+            targetGenre = targetGenre
+        )
+    }
+
+    private fun startSyncAllSourcesInternal(
+        query: String,
+        selectedSourceIds: Set<String>?,
+        targetGenre: String
+    ): Boolean {
+        if (selectedSourceIds != null && selectedSourceIds.size > 1) {
+            _messages.tryEmit("Batch fetch hanya mendukung 1 situs aktif per gelombang.")
+            return false
+        }
+        // Reserve synchronously BEFORE launching so rapid double-taps cannot start two waves.
+        if (!syncSessionReserved.compareAndSet(false, true)) return false
+
+        val stateSnapshot = uiState.value
+        val normalizedAll = curatedBuiltInSources(stateSnapshot.sources)
+        val resolvedActiveSource = when {
+            !selectedSourceIds.isNullOrEmpty() -> {
+                val targetId = selectedSourceIds.first()
+                normalizedAll.firstOrNull { it.id == targetId }
+            }
+            else -> resolveSingleActiveSource(normalizedAll, stateSnapshot.preferences.activeFetchSourceId)
+        }
+        if (resolvedActiveSource == null) {
+            syncSessionReserved.set(false)
+            _messages.tryEmit("Situs aktif tidak ditemukan. Pilih 1 situs di menu.")
+            return false
+        }
+
+        val sessionSnapshot = ActiveFetchSessionSnapshot(
+            sessionId = syncSessionIdGen.incrementAndGet(),
+            activeSource = resolvedActiveSource,
+            targetGenre = targetGenre,
+            sourceConfigFingerprint = ReaderPreferencesRepository.computeSourceConfigFingerprint(resolvedActiveSource),
+            preferredLang = stateSnapshot.preferences.appLanguage,
+            existingLibrary = stateSnapshot.library,
+            sourcesSnapshot = stateSnapshot.sources
+        )
+
+        lastFetchTargetGenre = sessionSnapshot.targetGenre
+        _isSyncing.value = true
+        _waveFetchProgress.value = null
+        _syncReport.value = null
+
         viewModelScope.launch {
-            _isSyncing.value = true
-            _waveFetchProgress.value = null
-            _syncReport.value = null
             try {
-                repository.ensureDefaultSourcesPresent(uiState.value.sources)
+                repository.ensureDefaultSourcesPresent(sessionSnapshot.sourcesSnapshot)
                 val freshPrefs = runCatching { prefsRepository.preferencesFlow.first() }
-                    .getOrDefault(uiState.value.preferences)
-                val normalizedAll = curatedBuiltInSources(uiState.value.sources)
-                val effectiveSelectedIds = if (!selectedSourceIds.isNullOrEmpty()) {
-                    selectedSourceIds
-                } else {
-                    val activeSrc = resolveSingleActiveSource(normalizedAll, freshPrefs.activeFetchSourceId)
-                    setOfNotNull(activeSrc?.id ?: DEFAULT_ACTIVE_FETCH_SOURCE_ID)
-                }
-                if (effectiveSelectedIds.size == 1 && query.isBlank()) {
-                    val srcId = effectiveSelectedIds.first()
-                    val pairKey = CursorPairKey.encode(srcId, targetGenre)
+                    .getOrDefault(stateSnapshot.preferences)
+                val srcId = sessionSnapshot.activeSource.id
+                if (query.isBlank()) {
+                    val pairKey = CursorPairKey.encode(srcId, sessionSnapshot.targetGenre)
                     val storedState = freshPrefs.sourceWaveStatuses[pairKey]?.storageState
-                    val needsReset = srcId in effectiveSelectedIds && (
-                        pairKey in freshPrefs.exhaustedFetchCursors ||
-                            freshPrefs.invalidFetchCursors.containsKey(pairKey) ||
-                            storedState == SourceCursorStorageState.PAGINATION_LOOP ||
-                            storedState == SourceCursorStorageState.CURSOR_INVALID
-                        )
+                    val needsReset = pairKey in freshPrefs.exhaustedFetchCursors ||
+                        freshPrefs.invalidFetchCursors.containsKey(pairKey) ||
+                        storedState == SourceCursorStorageState.PAGINATION_LOOP ||
+                        storedState == SourceCursorStorageState.CURSOR_INVALID
                     if (needsReset) {
-                        _isSyncing.value = false
                         requestFetchConfirmation(
-                            selectedSourceIds = effectiveSelectedIds,
-                            targetGenre = targetGenre
+                            selectedSourceIds = setOf(srcId),
+                            targetGenre = sessionSnapshot.targetGenre
                         )
                         return@launch
                     }
                 }
                 val (summary, duplicates) = repository.syncSourcesAndMerge(
-                    sources = uiState.value.sources,
-                    existingLibrary = uiState.value.library,
+                    sources = listOf(sessionSnapshot.activeSource),
+                    existingLibrary = sessionSnapshot.existingLibrary,
                     query = query,
-                    preferredLang = uiState.value.preferences.appLanguage,
-                    selectedSourceIds = effectiveSelectedIds,
-                    targetGenre = targetGenre,
+                    preferredLang = sessionSnapshot.preferredLang,
+                    selectedSourceIds = setOf(srcId),
+                    targetGenre = sessionSnapshot.targetGenre,
                     maxItemsPerSource = DEFAULT_WAVE_CAPACITY,
                     pageBySourceId = emptyMap(),
                     validateReadableChapters = false,
                     onProgress = { progress -> _waveFetchProgress.value = progress }
                 )
-                val scannedPages = _waveFetchProgress.value?.pagesScanned ?: 0
+                val scannedPages = if (summary.logicalPagesVisited > 0) {
+                    summary.logicalPagesVisited
+                } else {
+                    _waveFetchProgress.value?.pagesScanned ?: 0
+                }
                 _pendingDuplicates.value = duplicates
                 _bulkGetSummary.value = summary
                 _lastSyncDiagnostics.value = summary
                 _syncReport.value = null
-                val msg = if (summary.succeededSources == 0 && summary.newlyAddedCount == 0) {
-                    when {
-                        summary.invalidCursorSources.isNotEmpty() ->
-                            "Cursor tidak valid pada ${summary.invalidCursorSources.joinToString(", ")}. Reset ke Hal. 1 untuk lanjut."
-                        summary.paginationLoopSources.isNotEmpty() ->
-                            "Loop paginasi terdeteksi pada ${summary.paginationLoopSources.joinToString(", ")}. Reset pagination untuk ulang."
-                        else ->
-                            "Belum bisa mengambil bacaan baru. Periksa koneksi atau buka Pengaturan untuk detail."
-                    }
-                } else {
-                    val parts = mutableListOf<String>()
-                    parts += "+${summary.newlyAddedCount} judul baru"
-                    if (scannedPages > 0) parts += "$scannedPages hal. diperiksa"
-                    if (summary.updatedCount > 0) parts += "${summary.updatedCount} diperbarui"
-                    if (summary.skippedExistingCount > 0) parts += "${summary.skippedExistingCount} lama dilewati"
-                    if (summary.rejectedJunkCount > 0) parts += "${summary.rejectedJunkCount} disaring"
-                    if (summary.skippedEmptyCount > 0) parts += "${summary.skippedEmptyCount} tanpa bab dilewati"
-                    if (duplicates.isNotEmpty()) parts += "${duplicates.size} duplikat siap ditinjau"
-                    if (summary.invalidCursorSources.isNotEmpty()) {
-                        parts += "Cursor invalid: ${summary.invalidCursorSources.joinToString(", ")}"
-                    }
-                    val endSuffix = if (summary.reachedEndSources.isNotEmpty()) {
-                        " · Semua halaman ${summary.reachedEndSources.joinToString(", ")} sudah diambil"
-                    } else ""
-                    val genrePrefix = targetGenre.takeIf { it.isNotBlank() }?.let { "($it) " }.orEmpty()
-                    "Selesai $genrePrefix: ${parts.joinToString(" · ")}$endSuffix"
-                }
+                val msg = buildWaveSummaryMessage(
+                    summary = summary,
+                    scannedPages = scannedPages,
+                    duplicateCount = duplicates.size,
+                    targetGenre = sessionSnapshot.targetGenre
+                )
                 _messages.tryEmit(msg)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _messages.tryEmit("Fetch gagal: ${e.localizedMessage ?: "error jaringan"}")
+                _messages.tryEmit("Fetch gagal: ${FetchDiagnosticSanitizer.sanitizeText(e.localizedMessage ?: "error jaringan")}")
             } finally {
                 _waveFetchProgress.value = null
                 _isSyncing.value = false
+                syncSessionReserved.set(false)
             }
         }
+        return true
+    }
+
+    private fun buildWaveSummaryMessage(
+        summary: BulkGetSummary,
+        scannedPages: Int,
+        duplicateCount: Int,
+        targetGenre: String
+    ): String {
+        val primary = summary.sourceStatuses.firstOrNull()
+        val sourceLabel = primary?.sourceName ?: "situs aktif"
+        if (summary.succeededSources == 0 && summary.newlyAddedCount == 0) {
+            return when (summary.completionReason) {
+                WaveCompletionReason.CURSOR_INVALID ->
+                    "Cursor tidak valid pada $sourceLabel. Reset ke Hal. 1 untuk lanjut."
+                WaveCompletionReason.LOOP_DETECTED ->
+                    "Loop paginasi terdeteksi pada $sourceLabel. Reset Hal. 1 untuk mulai ulang."
+                WaveCompletionReason.SOURCE_EXHAUSTED ->
+                    "Semua halaman $sourceLabel sudah habis diambil."
+                WaveCompletionReason.ATTEMPT_BUDGET_REACHED ->
+                    "Batas percobaan HTTP tercapai pada $sourceLabel (${summary.totalHttpAttempts} percobaan). Coba lagi nanti."
+                WaveCompletionReason.SCAN_LIMIT_REACHED ->
+                    "Batas $scannedPages halaman diperiksa pada $sourceLabel. Tekan Fetch lagi untuk lanjut."
+                WaveCompletionReason.UNSUPPORTED ->
+                    "Format respons $sourceLabel belum dikenali. Cek detail di popup."
+                WaveCompletionReason.BLOCKED_OR_FAILED -> when (primary?.failureCategory) {
+                    FetchFailureCategory.RATE_LIMITED_429 ->
+                        "$sourceLabel membatasi permintaan (429). Tunggu sebentar sebelum coba lagi."
+                    FetchFailureCategory.CLOUDFLARE_CHALLENGE ->
+                        "$sourceLabel meminta verifikasi browser (Cloudflare)."
+                    FetchFailureCategory.ACCESS_DENIED_403 ->
+                        "Akses ditolak $sourceLabel (403). Coba verifikasi di browser."
+                    FetchFailureCategory.TIMEOUT ->
+                        "Koneksi ke $sourceLabel terlalu lama (timeout)."
+                    FetchFailureCategory.SERVER_ERROR_5XX ->
+                        "Server $sourceLabel sedang gangguan (${primary.httpCode})."
+                    FetchFailureCategory.ENDPOINT_NOT_FOUND_404 ->
+                        "Halaman katalog $sourceLabel tidak ditemukan (404)."
+                    FetchFailureCategory.NETWORK_ERROR ->
+                        "Tidak dapat terhubung ke $sourceLabel. Periksa koneksi."
+                    else ->
+                        "Belum bisa mengambil bacaan baru dari $sourceLabel."
+                }
+                WaveCompletionReason.QUOTA_REACHED ->
+                    "Belum ada judul baru yang tersimpan dari $sourceLabel."
+            }
+        }
+        val parts = mutableListOf<String>()
+        parts += "+${summary.newlyAddedCount} judul baru"
+        if (scannedPages > 0) parts += "$scannedPages hal. diperiksa"
+        if (summary.updatedCount > 0) parts += "${summary.updatedCount} diperbarui"
+        if (summary.skippedExistingCount > 0) parts += "${summary.skippedExistingCount} lama dilewati"
+        if (summary.rejectedJunkCount > 0) parts += "${summary.rejectedJunkCount} disaring"
+        if (summary.skippedEmptyCount > 0) parts += "${summary.skippedEmptyCount} tanpa bab dilewati"
+        if (duplicateCount > 0) parts += "$duplicateCount duplikat siap ditinjau"
+        if (summary.hasPendingCheckpoint) parts += "sisa halaman tersimpan"
+        if (summary.completionReason == WaveCompletionReason.SCAN_LIMIT_REACHED) {
+            parts += "batas scan tercapai"
+        } else if (summary.completionReason == WaveCompletionReason.ATTEMPT_BUDGET_REACHED) {
+            parts += "batas percobaan HTTP"
+        }
+        val endSuffix = if (summary.reachedEndSources.isNotEmpty() || primary?.pageStatus == PageStatus.EXHAUSTED) {
+            " · Semua halaman $sourceLabel sudah diambil"
+        } else ""
+        val genrePrefix = targetGenre.takeIf { it.isNotBlank() }?.let { "($it) " }.orEmpty()
+        return "Selesai $genrePrefix: ${parts.joinToString(" · ")}$endSuffix"
     }
 
     /**

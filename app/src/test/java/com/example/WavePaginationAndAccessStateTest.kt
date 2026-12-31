@@ -729,7 +729,8 @@ class WavePaginationAndAccessStateTest {
         }
         initialLibrary.forEach { port.persisted[it.normalizedKey] = it }
 
-        // Fetch 1: auto-skips page 1 (30 old), takes 20 from page 2 + 10 from page 3 = 30 NEW, holds cursor at page 3
+        // Fetch 1: auto-skips page 1 (30 old), takes 20 from page 2 + 10 from page 3 = 30 NEW,
+        // keeps remaining 20 candidates (61..80) in PendingPageCheckpoint without advancing cursor past page 3
         val (sum1, _) = WaveFetchCoordinator.runWave(
             fetcher = fetcher,
             store = store,
@@ -741,9 +742,10 @@ class WavePaginationAndAccessStateTest {
         assertEquals(30, sum1.newlyAddedCount)
         assertEquals(40, sum1.skippedExistingCount)
         assertEquals(60, port.persisted.size)
+        assertTrue(sum1.hasPendingCheckpoint)
         assertEquals(FetchCursor.PageNumber(3), store.readPairCursorState(luaSource, "").cursor)
 
-        // Fetch 2: resumes held page 3, skips 10 already saved (51..60), saves 20 new (61..80) -> EXHAUSTED
+        // Fetch 2: drains remaining 20 candidates (61..80) straight from PendingPageCheckpoint with zero re-skips -> EXHAUSTED
         val (sum2, _) = WaveFetchCoordinator.runWave(
             fetcher = fetcher,
             store = store,
@@ -753,7 +755,7 @@ class WavePaginationAndAccessStateTest {
             selectedSourceIds = setOf(luaSource.id)
         )
         assertEquals(20, sum2.newlyAddedCount)
-        assertEquals(10, sum2.skippedExistingCount)
+        assertEquals(0, sum2.skippedExistingCount)
         assertEquals(80, port.persisted.size)
         assertTrue(sum2.reachedEndSources.contains("Luacomic"))
     }
@@ -831,10 +833,14 @@ class WavePaginationAndAccessStateTest {
         val fetcher = MultiSourceFetcher(client = client)
         val result = fetcher.fetchCatalogPage(
             source = luaSource,
-            cursor = FetchCursor.PageNumber(2)
+            cursor = FetchCursor.PageNumber(2),
+            logicalPageIndex = 2
         )
-        assertEquals(com.example.data.model.PageStatus.PAGINATION_LOOP, result.status)
-        assertTrue(result.errorMessage.contains("mengabaikan", ignoreCase = true))
+        // New fingerprint despite stale reported current_page=1 -> ANOMALY_ADVANCED, cursor advances to PageNumber(3)
+        assertEquals(com.example.data.model.PageStatus.HAS_NEXT, result.status)
+        assertEquals("ANOMALY_ADVANCED", result.verifierDecision)
+        assertEquals(FetchCursor.PageNumber(3), result.nextCursor)
+        assertTrue(result.anomalyNotes.isNotEmpty())
     }
 
     @Test

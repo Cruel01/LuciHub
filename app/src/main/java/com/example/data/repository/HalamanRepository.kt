@@ -156,13 +156,24 @@ class HalamanRepository(
 
     private val auth get() = Firebase.auth
     private val offlineDao get() = offlineDb.offlineDao()
+    val checkpointStore: PendingPageCheckpointStore =
+        RoomPendingPageCheckpointStore(offlineDb.waveStagingDao())
     private val guestLocal = GuestLocalRepository(
         offlineDb.guestDao(),
         offlineDb.offlineDao(),
         fetcher,
         aiService,
-        paginationStore
+        paginationStore,
+        checkpointStore
     )
+
+    suspend fun deletePendingCheckpoint(sourceId: String, targetGenre: String) {
+        checkpointStore.deleteCheckpoint(sourceId, targetGenre)
+    }
+
+    suspend fun clearAllPendingCheckpoints() {
+        checkpointStore.clearAllCheckpoints()
+    }
     private val validSearchCache: MutableMap<String, Map<String, List<SmartSearchCandidate>>> =
         java.util.Collections.synchronizedMap(
             object : LinkedHashMap<String, Map<String, List<SmartSearchCandidate>>>(24, 0.75f, true) {
@@ -1023,7 +1034,8 @@ class HalamanRepository(
             maxNewGroups = maxItemsPerSource,
             pageBySourceId = pageBySourceId,
             validateReadableChapters = validateReadableChapters,
-            onProgress = onProgress
+            onProgress = onProgress,
+            checkpointStore = checkpointStore
         )
     }
 

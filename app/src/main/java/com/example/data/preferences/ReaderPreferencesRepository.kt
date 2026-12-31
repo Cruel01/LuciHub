@@ -41,7 +41,8 @@ data class PairCursorState(
     val storageState: SourceCursorStorageState,
     val invalidReason: String = "",
     val recentFingerprints: List<String> = emptyList(),
-    val lastStatusMessage: String = ""
+    val lastStatusMessage: String = "",
+    val logicalPageIndex: Int = 1
 )
 
 data class PairCursorCommit(
@@ -55,7 +56,8 @@ data class PairCursorCommit(
     val newFingerprint: String? = null,
     val lastPageItemsCount: Int = 0,
     val errorMessage: String = "",
-    val sourceConfigFingerprint: String = ""
+    val sourceConfigFingerprint: String = "",
+    val logicalPageIndex: Int = 1
 )
 
 class ReaderPreferencesRepository(private val context: Context) : WavePaginationStore {
@@ -80,6 +82,7 @@ class ReaderPreferencesRepository(private val context: Context) : WavePagination
         val ADAPTER_VERSION_KEY = intPreferencesKey("pagination_adapter_version")
         val CANDIDATE_STATES_JSON = stringPreferencesKey("candidate_states_json")
         val SOURCE_WAVE_STATUSES_JSON = stringPreferencesKey("source_wave_statuses_json")
+        val LOGICAL_PAGE_INDICES_JSON = stringPreferencesKey("logical_page_indices_json")
         val CONTINUOUS_READING = booleanPreferencesKey("continuous_reading")
         val AUTO_SCROLL_SPEED = intPreferencesKey("auto_scroll_speed_px_per_sec")
         val PROGRESS_LINE_POSITION = stringPreferencesKey("progress_line_position")
@@ -295,6 +298,9 @@ class ReaderPreferencesRepository(private val context: Context) : WavePagination
         val sourceConfigFps = parseStringMapJson(prefs[Keys.SOURCE_CONFIG_FINGERPRINTS_JSON].orEmpty())
         val fpMap = parseFingerprintMapJson(prefs[Keys.PAGINATION_FINGERPRINTS_JSON].orEmpty())
         val waveStatus = parseWaveStatusesJson(prefs[Keys.SOURCE_WAVE_STATUSES_JSON].orEmpty())[pairKey]
+        val logicalIndices = parseStringMapJson(prefs[Keys.LOGICAL_PAGE_INDICES_JSON].orEmpty())
+        val storedLogicalPage = logicalIndices[pairKey]?.toIntOrNull()?.takeIf { it >= 1 }
+            ?: waveStatus?.logicalPageIndex?.takeIf { it >= 1 }
 
         val currentSourceConfigFp = computeSourceConfigFingerprint(source)
         val recordedSourceConfigFp = sourceConfigFps[source.id]
@@ -310,7 +316,8 @@ class ReaderPreferencesRepository(private val context: Context) : WavePagination
                 storageState = SourceCursorStorageState.CURSOR_INVALID,
                 invalidReason = invalidMap[pairKey].orEmpty().ifBlank { "Cursor tersimpan tidak valid" },
                 recentFingerprints = effectiveFingerprints,
-                lastStatusMessage = waveStatus?.errorMessage.orEmpty()
+                lastStatusMessage = waveStatus?.errorMessage.orEmpty(),
+                logicalPageIndex = storedLogicalPage ?: 1
             )
         }
 
@@ -322,7 +329,8 @@ class ReaderPreferencesRepository(private val context: Context) : WavePagination
                 storageState = SourceCursorStorageState.CURSOR_INVALID,
                 invalidReason = decoded.reason,
                 recentFingerprints = effectiveFingerprints,
-                lastStatusMessage = decoded.reason
+                lastStatusMessage = decoded.reason,
+                logicalPageIndex = storedLogicalPage ?: 1
             )
             is CursorDecodeResult.Valid -> PairCursorState(
                 pairKey = pairKey,
@@ -333,7 +341,8 @@ class ReaderPreferencesRepository(private val context: Context) : WavePagination
                     else -> SourceCursorStorageState.READY
                 },
                 recentFingerprints = effectiveFingerprints,
-                lastStatusMessage = waveStatus?.errorMessage.orEmpty()
+                lastStatusMessage = waveStatus?.errorMessage.orEmpty(),
+                logicalPageIndex = storedLogicalPage ?: decoded.cursor.approxPageNumber().coerceAtLeast(1)
             )
             CursorDecodeResult.Empty -> PairCursorState(
                 pairKey = pairKey,
@@ -344,7 +353,8 @@ class ReaderPreferencesRepository(private val context: Context) : WavePagination
                     else -> SourceCursorStorageState.READY
                 },
                 recentFingerprints = effectiveFingerprints,
-                lastStatusMessage = waveStatus?.errorMessage.orEmpty()
+                lastStatusMessage = waveStatus?.errorMessage.orEmpty(),
+                logicalPageIndex = storedLogicalPage ?: 1
             )
         }
     }
@@ -361,6 +371,7 @@ class ReaderPreferencesRepository(private val context: Context) : WavePagination
             val invalidMap = parseStringMapJson(prefs[Keys.INVALID_CURSORS_JSON].orEmpty()).toMutableMap()
             val fpMap = parseFingerprintMapJson(prefs[Keys.PAGINATION_FINGERPRINTS_JSON].orEmpty()).toMutableMap()
             val waveMap = parseWaveStatusesJson(prefs[Keys.SOURCE_WAVE_STATUSES_JSON].orEmpty()).toMutableMap()
+            val logicalMap = parseStringMapJson(prefs[Keys.LOGICAL_PAGE_INDICES_JSON].orEmpty()).toMutableMap()
             val sourceConfigFps = parseStringMapJson(prefs[Keys.SOURCE_CONFIG_FINGERPRINTS_JSON].orEmpty()).toMutableMap()
 
             val prevVersion = prefs[Keys.ADAPTER_VERSION_KEY] ?: 0
@@ -378,6 +389,9 @@ class ReaderPreferencesRepository(private val context: Context) : WavePagination
                 }
                 sourceConfigFps[commit.sourceId] = commit.sourceConfigFingerprint
             }
+
+            val safeLogicalPage = commit.logicalPageIndex.coerceAtLeast(1)
+            logicalMap[commit.pairKey] = safeLogicalPage.toString()
 
             if (commit.nextCursor != null) {
                 v1Map[commit.pairKey] = commit.nextCursor.serialize()
@@ -415,7 +429,8 @@ class ReaderPreferencesRepository(private val context: Context) : WavePagination
                 storageState = commit.storageState,
                 lastPageItemsCount = commit.lastPageItemsCount,
                 errorMessage = commit.errorMessage,
-                updatedAtMillis = System.currentTimeMillis()
+                updatedAtMillis = System.currentTimeMillis(),
+                logicalPageIndex = safeLogicalPage
             )
 
             prefs[Keys.FETCH_CURSORS_V1_JSON] = encodeStringMapJson(v1Map)
@@ -423,6 +438,7 @@ class ReaderPreferencesRepository(private val context: Context) : WavePagination
             prefs[Keys.INVALID_CURSORS_JSON] = encodeStringMapJson(invalidMap)
             prefs[Keys.PAGINATION_FINGERPRINTS_JSON] = encodeFingerprintMapJson(fpMap)
             prefs[Keys.SOURCE_WAVE_STATUSES_JSON] = encodeWaveStatusesJson(waveMap)
+            prefs[Keys.LOGICAL_PAGE_INDICES_JSON] = encodeStringMapJson(logicalMap)
             prefs[Keys.SOURCE_CONFIG_FINGERPRINTS_JSON] = encodeStringMapJson(sourceConfigFps)
         }
     }
@@ -446,6 +462,7 @@ class ReaderPreferencesRepository(private val context: Context) : WavePagination
             val invalidMap = parseStringMapJson(prefs[Keys.INVALID_CURSORS_JSON].orEmpty()).toMutableMap()
             val fpMap = parseFingerprintMapJson(prefs[Keys.PAGINATION_FINGERPRINTS_JSON].orEmpty()).toMutableMap()
             val waveMap = parseWaveStatusesJson(prefs[Keys.SOURCE_WAVE_STATUSES_JSON].orEmpty()).toMutableMap()
+            val logicalMap = parseStringMapJson(prefs[Keys.LOGICAL_PAGE_INDICES_JSON].orEmpty()).toMutableMap()
 
             v1Map.remove(pairKey)
             legacyMap.remove(pairKey)
@@ -454,6 +471,7 @@ class ReaderPreferencesRepository(private val context: Context) : WavePagination
             invalidMap.remove(pairKey)
             fpMap.remove(pairKey)
             waveMap.remove(pairKey)
+            logicalMap.remove(pairKey)
 
             prefs[Keys.FETCH_CURSORS_V1_JSON] = encodeStringMapJson(v1Map)
             prefs[Keys.FETCH_PAGE_CURSORS] = legacyMap.entries.joinToString(cursorEntrySep) { "${it.key}$cursorKvSep${it.value}" }
@@ -461,6 +479,7 @@ class ReaderPreferencesRepository(private val context: Context) : WavePagination
             prefs[Keys.INVALID_CURSORS_JSON] = encodeStringMapJson(invalidMap)
             prefs[Keys.PAGINATION_FINGERPRINTS_JSON] = encodeFingerprintMapJson(fpMap)
             prefs[Keys.SOURCE_WAVE_STATUSES_JSON] = encodeWaveStatusesJson(waveMap)
+            prefs[Keys.LOGICAL_PAGE_INDICES_JSON] = encodeStringMapJson(logicalMap)
 
             if (resetRejectedCandidates) {
                 val candMap = parseCandidateStatesJson(prefs[Keys.CANDIDATE_STATES_JSON].orEmpty()).toMutableMap()
@@ -566,6 +585,7 @@ class ReaderPreferencesRepository(private val context: Context) : WavePagination
             prefs.remove(Keys.INVALID_CURSORS_JSON)
             prefs.remove(Keys.PAGINATION_FINGERPRINTS_JSON)
             prefs.remove(Keys.SOURCE_WAVE_STATUSES_JSON)
+            prefs.remove(Keys.LOGICAL_PAGE_INDICES_JSON)
         }
     }
 

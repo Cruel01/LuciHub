@@ -886,6 +886,7 @@ enum class SourceFetchState {
 enum class FetchFailureCategory {
     NONE,
     NETWORK_ERROR,
+    TIMEOUT,
     CLOUDFLARE_CHALLENGE,
     ACCESS_DENIED_403,
     ENDPOINT_NOT_FOUND_404,
@@ -917,7 +918,12 @@ data class SourceStatusSummary(
     val failureCategory: FetchFailureCategory = FetchFailureCategory.NONE,
     val finalUrl: String = endpointUrl,
     val contentType: String = "",
-    val responseSnippet: String = ""
+    val responseSnippet: String = "",
+    val pageStatus: PageStatus = if (success) PageStatus.HAS_NEXT else PageStatus.TRANSIENT_FAILURE,
+    val logicalPageIndex: Int = 1,
+    val attempts: List<FetchAttemptDiagnostic> = emptyList(),
+    val anomalyNotes: List<String> = emptyList(),
+    val sourceId: String = ""
 )
 
 data class BulkGetSummary(
@@ -938,7 +944,12 @@ data class BulkGetSummary(
     val paginationLoopSources: List<String> = emptyList(),
     val invalidCursorSources: List<String> = emptyList(),
     val unsupportedSources: List<String> = emptyList(),
-    val failedSources: List<String> = emptyList()
+    val failedSources: List<String> = emptyList(),
+    val completionReason: WaveCompletionReason = WaveCompletionReason.QUOTA_REACHED,
+    val logicalPagesVisited: Int = 0,
+    val totalHttpAttempts: Int = 0,
+    val activeSourceId: String = "",
+    val hasPendingCheckpoint: Boolean = false
 )
 
 data class PendingFetchRequest(

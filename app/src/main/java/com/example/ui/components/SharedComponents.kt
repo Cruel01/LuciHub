@@ -155,6 +155,15 @@ import com.example.data.model.ReloadScopeMode
 import com.example.data.model.SourceDiagnosticProbeResult
 import com.example.data.model.SourceStatusSummary
 import com.example.data.model.ThemeScheduleMode
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import com.example.data.model.FetchDiagnosticSanitizer
+import com.example.data.model.FetchDiagnosticsConfig
+import com.example.data.model.PageStatus
+import com.example.data.model.WaveCompletionReason
 import com.example.data.model.sourceBadgeCode
 import com.example.data.network.AppUpdateInfo
 import com.example.viewmodel.ScreenRoute
@@ -862,9 +871,27 @@ fun FetchConfirmationDialog(
     )
 }
 
-fun friendlySourceStatusMessage(status: SourceStatusSummary, isEn: Boolean = false): String {
+fun friendlySourceStatusMessage(
+    status: SourceStatusSummary,
+    isEn: Boolean = false,
+    completionReason: WaveCompletionReason? = null
+): String {
     if (status.success) {
         return when {
+            status.pageStatus == PageStatus.EXHAUSTED ->
+                if (isEn) {
+                    if (status.itemCount > 0) "${status.itemCount} titles found · all pages reached."
+                    else "All catalog pages have been fetched."
+                } else {
+                    if (status.itemCount > 0) "${status.itemCount} judul ditemukan · semua halaman selesai."
+                    else "Semua halaman katalog sudah habis diambil."
+                }
+            completionReason == WaveCompletionReason.SCAN_LIMIT_REACHED ->
+                if (isEn) "${status.itemCount} titles found · scan limit reached (tap Fetch to continue)."
+                else "${status.itemCount} judul ditemukan · batas 20 halaman tercapai (tekan Fetch untuk lanjut)."
+            completionReason == WaveCompletionReason.ATTEMPT_BUDGET_REACHED ->
+                if (isEn) "${status.itemCount} titles found · HTTP attempt limit reached."
+                else "${status.itemCount} judul ditemukan · batas percobaan HTTP tercapai."
             status.fetchState == SourceFetchState.PARTIAL && status.itemCount > 0 ->
                 if (isEn) "${status.itemCount} titles found (partial)." else "${status.itemCount} judul ditemukan (parsial)."
             status.itemCount > 0 ->
@@ -873,20 +900,44 @@ fun friendlySourceStatusMessage(status: SourceStatusSummary, isEn: Boolean = fal
                 if (isEn) "No new titles available." else "Belum ada judul baru."
         }
     }
-    if (status.fetchState == SourceFetchState.TIMEOUT) {
-        return if (isEn) "Connection took too long." else "Koneksi ke sumber terlalu lama."
+    when (status.pageStatus) {
+        PageStatus.PAGINATION_LOOP ->
+            return if (isEn) "Pagination stalled (repeated page). Reset to Page 1 to restart."
+            else "Halaman tidak maju (data berulang). Reset ke Hal. 1 untuk mulai ulang."
+        PageStatus.CURSOR_INVALID ->
+            return if (isEn) "Saved cursor is invalid. Reset to Page 1 to continue."
+            else "Cursor tersimpan tidak valid. Reset ke Hal. 1 untuk melanjutkan."
+        PageStatus.EXHAUSTED ->
+            return if (isEn) "All catalog pages have been fetched."
+            else "Semua halaman katalog sudah habis diambil."
+        PageStatus.UNSUPPORTED ->
+            return if (isEn) "Catalog response format is not recognized."
+            else "Format respons katalog belum dikenali."
+        else -> Unit
+    }
+    if (completionReason == WaveCompletionReason.SCAN_LIMIT_REACHED) {
+        return if (isEn) "Reached 20 scanned pages without filling quota. Tap Fetch to continue."
+        else "Batas 20 halaman diperiksa tercapai. Tekan Fetch lagi untuk lanjut."
+    }
+    if (completionReason == WaveCompletionReason.ATTEMPT_BUDGET_REACHED) {
+        return if (isEn) "HTTP attempt budget reached for this wave. Try again shortly."
+        else "Batas percobaan HTTP wave tercapai. Coba lagi sebentar lagi."
+    }
+    if (status.fetchState == SourceFetchState.TIMEOUT || status.failureCategory == FetchFailureCategory.TIMEOUT) {
+        return if (isEn) "Connection took too long (timeout)." else "Koneksi ke sumber terlalu lama (timeout)."
     }
     when (status.failureCategory) {
         FetchFailureCategory.CLOUDFLARE_CHALLENGE ->
-            return if (isEn) "Needs browser verification first." else "Perlu verifikasi situs di browser dulu."
+            return if (isEn) "Needs browser verification (Cloudflare)." else "Perlu verifikasi situs di browser dulu (Cloudflare)."
         FetchFailureCategory.ACCESS_DENIED_403 ->
-            return if (isEn) "Access denied by source. Try browser verification." else "Akses ditolak sumber. Coba verifikasi di browser."
+            return if (isEn) "Access denied by source (403). Try browser verification." else "Akses ditolak sumber (403). Coba verifikasi di browser."
         FetchFailureCategory.RATE_LIMITED_429 ->
-            return if (isEn) "Site is busy. Try again shortly." else "Situs sedang sibuk. Coba lagi sebentar lagi."
+            return if (isEn) "Rate limited by site (429). Wait a moment before retrying." else "Situs sedang sibuk (429). Tunggu sebentar lalu coba lagi."
         FetchFailureCategory.ENDPOINT_NOT_FOUND_404 ->
-            return if (isEn) "Catalog page not found." else "Halaman katalog sumber belum ditemukan."
+            return if (isEn) "Catalog page not found (404)." else "Halaman katalog sumber tidak ditemukan (404)."
         FetchFailureCategory.SERVER_ERROR_5XX ->
-            return if (isEn) "Source server is temporarily unavailable." else "Server sumber sedang gangguan."
+            return if (isEn) "Source server is temporarily unavailable (${status.httpCode})."
+            else "Server sumber sedang gangguan (${status.httpCode})."
         FetchFailureCategory.PAYWALLED ->
             return if (isEn) "Content requires site login or coins." else "Konten memerlukan masuk akun atau koin di situs."
         FetchFailureCategory.NETWORK_ERROR ->
@@ -898,13 +949,13 @@ fun friendlySourceStatusMessage(status: SourceStatusSummary, isEn: Boolean = fal
         status.httpCode == 403 || combined.contains("cloudflare") || combined.contains("captcha") || combined.contains("verifikasi") ->
             if (isEn) "Needs browser verification first." else "Perlu verifikasi situs di browser dulu."
         status.httpCode == 429 || combined.contains("rate") || combined.contains("too many") ->
-            if (isEn) "Site is busy. Try again shortly." else "Situs sedang sibuk. Coba lagi sebentar lagi."
+            if (isEn) "Rate limited by site (429). Wait a moment before retrying." else "Situs sedang sibuk (429). Tunggu sebentar lalu coba lagi."
         status.httpCode == 404 ->
-            if (isEn) "Catalog page not found." else "Halaman katalog sumber belum ditemukan."
+            if (isEn) "Catalog page not found (404)." else "Halaman katalog sumber tidak ditemukan (404)."
         status.httpCode in 500..599 ->
-            if (isEn) "Source server is temporarily unavailable." else "Server sumber sedang gangguan."
+            if (isEn) "Source server is temporarily unavailable (${status.httpCode})." else "Server sumber sedang gangguan (${status.httpCode})."
         combined.contains("timeout") || combined.contains("timed out") ->
-            if (isEn) "Connection took too long." else "Koneksi ke sumber terlalu lama."
+            if (isEn) "Connection took too long (timeout)." else "Koneksi ke sumber terlalu lama (timeout)."
         combined.contains("unknownhost") || combined.contains("connect") || combined.contains("network") || combined.contains("koneksi") ->
             if (isEn) "Could not reach this source." else "Tidak dapat terhubung ke sumber."
         else ->
@@ -918,11 +969,41 @@ fun BulkGetResultDialog(
     onDismiss: () -> Unit,
     onReviewDuplicates: () -> Unit,
     onRetry: () -> Unit = {},
-    onOpenSources: () -> Unit = {}
+    onOpenSources: () -> Unit = {},
+    onResetSourcePagination: (sourceId: String, targetGenre: String) -> Unit = { _, _ -> }
 ) {
     val strings = LocalAppStrings.current
     val isEn = strings.langCode == "en"
-    val hasFailures = summary.sourceStatuses.any { !it.success }
+    val clipboardManager = LocalClipboardManager.current
+    var copiedDiagnostics by remember(summary) { mutableStateOf(false) }
+
+    val primaryStatus = summary.sourceStatuses.firstOrNull()
+    val hasFailures = summary.sourceStatuses.any { !it.success } ||
+        summary.completionReason in setOf(
+            WaveCompletionReason.LOOP_DETECTED,
+            WaveCompletionReason.CURSOR_INVALID,
+            WaveCompletionReason.BLOCKED_OR_FAILED,
+            WaveCompletionReason.UNSUPPORTED,
+            WaveCompletionReason.ATTEMPT_BUDGET_REACHED
+        )
+    val canResetPagination = summary.completionReason in setOf(
+        WaveCompletionReason.SOURCE_EXHAUSTED,
+        WaveCompletionReason.LOOP_DETECTED,
+        WaveCompletionReason.CURSOR_INVALID
+    ) || summary.sourceStatuses.any {
+        it.pageStatus == PageStatus.EXHAUSTED ||
+            it.pageStatus == PageStatus.PAGINATION_LOOP ||
+            it.pageStatus == PageStatus.CURSOR_INVALID
+    }
+    val allAttempts = remember(summary) {
+        summary.sourceStatuses.flatMap { it.attempts }.map { FetchDiagnosticSanitizer.sanitizeAttempt(it) }
+    }
+    val showDiagnosticsCard = FetchDiagnosticsConfig.SHOW_TEMPORARY_FETCH_DIAGNOSTICS &&
+        (allAttempts.isNotEmpty() || hasFailures || summary.sourceStatuses.any { it.anomalyNotes.isNotEmpty() })
+    val visibleAttempts = remember(allAttempts) {
+        allAttempts.take(FetchDiagnosticsConfig.MAX_VISIBLE_ATTEMPTS_IN_DIALOG)
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         shape = RoundedCornerShape(28.dp),
@@ -943,18 +1024,47 @@ fun BulkGetResultDialog(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 360.dp)
+                    .heightIn(max = 420.dp)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 val genrePrefix = summary.targetGenre.takeIf { it.isNotBlank() }?.let { "Genre: $it · " }.orEmpty()
+                val pageMeta = buildList {
+                    if (summary.logicalPagesVisited > 0) {
+                        add(if (isEn) "${summary.logicalPagesVisited} pages" else "${summary.logicalPagesVisited} hal.")
+                    }
+                    if (summary.totalHttpAttempts > 0) {
+                        add(if (isEn) "${summary.totalHttpAttempts} tries" else "${summary.totalHttpAttempts} percobaan")
+                    }
+                }.joinToString(" · ")
                 Text(
                     text = "$genrePrefix${summary.succeededSources}/${summary.totalSources} sumber berhasil · ${summary.savedUniqueCount} judul tersimpan" +
+                        (if (pageMeta.isNotBlank()) " · $pageMeta" else "") +
                         if (summary.duplicateGroupCount > 0) " · ${summary.duplicateGroupCount} duplikat terdeteksi." else ".",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.testTag("bulk_result_summary_text")
                 )
+                if (summary.hasPendingCheckpoint) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("bulk_result_checkpoint_banner")
+                    ) {
+                        Text(
+                            text = if (isEn) {
+                                "Remaining titles from this page are saved and will continue on the next Fetch."
+                            } else {
+                                "Sisa judul dari halaman ini tersimpan dan akan dilanjutkan pada Fetch berikutnya."
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                        )
+                    }
+                }
                 if (summary.rejectedJunkCount > 0 || summary.skippedEmptyCount > 0) {
                     val qualityNotes = buildList {
                         if (summary.rejectedJunkCount > 0) {
@@ -1013,16 +1123,171 @@ fun BulkGetResultDialog(
                                     style = MaterialTheme.typography.labelLarge,
                                     modifier = Modifier.weight(1f)
                                 )
+                                if (st.logicalPageIndex > 0) {
+                                    Text(
+                                        text = "Hal. ${st.logicalPageIndex}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
                             }
                             Text(
-                                text = friendlySourceStatusMessage(st, isEn = isEn),
+                                text = friendlySourceStatusMessage(
+                                    status = st,
+                                    isEn = isEn,
+                                    completionReason = summary.completionReason
+                                ),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                         }
                     }
                 }
-                if (hasFailures) {
+                if (showDiagnosticsCard && primaryStatus != null) {
+                    val reportText = remember(summary, allAttempts) {
+                        FetchDiagnosticSanitizer.formatDiagnosticsReport(
+                            sourceName = primaryStatus.sourceName,
+                            completionReason = summary.completionReason,
+                            pageStatus = primaryStatus.pageStatus,
+                            failureCategory = primaryStatus.failureCategory,
+                            logicalPageIndex = primaryStatus.logicalPageIndex,
+                            attempts = allAttempts
+                        )
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.8f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("bulk_result_diagnostics_card")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = if (isEn) "Testing Diagnostics" else "Diagnostik Testing",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "${summary.completionReason.name} · ${primaryStatus.pageStatus.name}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (allAttempts.size > visibleAttempts.size) {
+                                Text(
+                                    text = if (isEn) {
+                                        "Showing ${visibleAttempts.size} of ${allAttempts.size} attempts (all ${allAttempts.size} included when copied)."
+                                    } else {
+                                        "Menampilkan ${visibleAttempts.size} dari ${allAttempts.size} percobaan (semua ${allAttempts.size} disertakan saat disalin)."
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                            if (visibleAttempts.isEmpty()) {
+                                val fallbackNote = primaryStatus.errorDetail.ifBlank { primaryStatus.message }
+                                if (fallbackNote.isNotBlank()) {
+                                    Text(
+                                        text = FetchDiagnosticSanitizer.sanitizeText(fallbackNote),
+                                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace, fontSize = 11.sp),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            } else {
+                                visibleAttempts.forEachIndexed { idx, attempt ->
+                                    val line = buildString {
+                                        append("#${idx + 1} ${attempt.strategyName}")
+                                        if (attempt.httpCode > 0) append(" · HTTP ${attempt.httpCode}")
+                                        append(" · ${attempt.itemCount} item")
+                                        if (attempt.reportedCurrentPage != null) {
+                                            append(" · cur=${attempt.reportedCurrentPage}")
+                                            if (attempt.reportedTotalPages != null) append("/${attempt.reportedTotalPages}")
+                                        }
+                                        if (attempt.verifierDecision.isNotBlank()) append(" · ${attempt.verifierDecision}")
+                                        if (attempt.failureCategory != FetchFailureCategory.NONE) {
+                                            append(" · ${attempt.failureCategory.name}")
+                                        }
+                                    }
+                                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            text = line,
+                                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                        if (attempt.reason.isNotBlank()) {
+                                            Text(
+                                                text = attempt.reason,
+                                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        if (attempt.requestedUrl.isNotBlank()) {
+                                            Text(
+                                                text = attempt.requestedUrl,
+                                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace, fontSize = 10.sp),
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                    if (idx < visibleAttempts.lastIndex) {
+                                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                                    }
+                                }
+                            }
+                            if (primaryStatus.anomalyNotes.isNotEmpty()) {
+                                Text(
+                                    text = primaryStatus.anomalyNotes.joinToString(" · ") { FetchDiagnosticSanitizer.sanitizeText(it) },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.tertiary
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    clipboardManager.setText(AnnotatedString(reportText))
+                                    copiedDiagnostics = true
+                                },
+                                shape = RoundedCornerShape(50.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("popup_copy_diagnostics_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ContentCopy,
+                                    contentDescription = if (isEn) "Copy diagnostics" else "Salin diagnostik",
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = when {
+                                        copiedDiagnostics && isEn -> "Diagnostics Copied"
+                                        copiedDiagnostics -> "Diagnostik Tersalin"
+                                        isEn -> "Copy Diagnostics"
+                                        else -> "Salin Diagnostik"
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                } else if (hasFailures) {
                     Text(
                         text = if (isEn) {
                             "Technical details are available in Settings → Source Diagnostics."
@@ -1034,7 +1299,31 @@ fun BulkGetResultDialog(
                         modifier = Modifier.testTag("bulk_result_diagnostics_hint")
                     )
                 }
-                if (hasFailures) {
+                if (hasFailures || canResetPagination) {
+                    val resetTargetId = summary.activeSourceId.ifBlank { primaryStatus?.sourceId.orEmpty() }
+                    if (canResetPagination && resetTargetId.isNotBlank()) {
+                        OutlinedButton(
+                            onClick = { onResetSourcePagination(resetTargetId, summary.targetGenre) },
+                            shape = RoundedCornerShape(50.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("popup_reset_page1_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.RestartAlt,
+                                contentDescription = if (isEn) "Reset to Page 1" else "Reset ke halaman 1",
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (isEn) "Reset Page 1" else "Reset Hal. 1",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1042,22 +1331,32 @@ fun BulkGetResultDialog(
                         OutlinedButton(
                             onClick = onOpenSources,
                             shape = RoundedCornerShape(50.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                             modifier = Modifier
                                 .weight(1f)
-                                .height(48.dp)
+                                .heightIn(min = 48.dp)
                                 .testTag("popup_open_sources_button")
                         ) {
-                            Text(strings.sitesApiButton, maxLines = 1)
+                            Text(
+                                text = if (isEn) "Switch Site" else "Ganti Situs",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                         OutlinedButton(
                             onClick = onRetry,
                             shape = RoundedCornerShape(50.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                             modifier = Modifier
                                 .weight(1f)
-                                .height(48.dp)
+                                .heightIn(min = 48.dp)
                                 .testTag("popup_retry_fetch_button")
                         ) {
-                            Text(strings.retryButton, maxLines = 1)
+                            Text(
+                                text = strings.retryButton,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
                 }
@@ -1068,7 +1367,9 @@ fun BulkGetResultDialog(
                 Button(
                     onClick = onReviewDuplicates,
                     shape = RoundedCornerShape(50.dp),
-                    modifier = Modifier.testTag("popup_review_duplicates_button")
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("popup_review_duplicates_button")
                 ) {
                     Text("${strings.reviewDuplicatesNow} (${summary.duplicateGroupCount})")
                 }
@@ -1076,7 +1377,9 @@ fun BulkGetResultDialog(
                 Button(
                     onClick = onDismiss,
                     shape = RoundedCornerShape(50.dp),
-                    modifier = Modifier.testTag("popup_close_button")
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("popup_close_button")
                 ) {
                     Text(strings.close)
                 }
@@ -1087,7 +1390,9 @@ fun BulkGetResultDialog(
                 TextButton(
                     onClick = onDismiss,
                     shape = RoundedCornerShape(50.dp),
-                    modifier = Modifier.testTag("popup_close_duplicates_pending_button")
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("popup_close_duplicates_pending_button")
                 ) {
                     Text(strings.close)
                 }
