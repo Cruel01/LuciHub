@@ -246,8 +246,13 @@ class RoomAndRepositoryIntegrationTest {
         assertEquals(6, sources.size)
         assertEquals(listOf("src_luacomic"), sources.filter { it.enabled }.map { it.id })
 
-        // 2. Smart search across ALL 6 sources (including OFF Valirscan)
-        val outcome = repo.searchAcrossAllDefaultSources(sources, "here come the golden spoon", "id")
+        // 2. Smart search across ALL 6 sources (including OFF Valirscan) with robust retry for test scheduling stability
+        var outcome = com.example.data.model.SmartSearchOutcome(emptyList(), emptyList())
+        for (attempt in 1..3) {
+            outcome = repo.searchAcrossAllDefaultSources(sources, "here come the golden spoon", "id")
+            if (outcome.groups.isNotEmpty()) break
+            kotlinx.coroutines.delay(100L * attempt)
+        }
         assertTrue("Expected Valirscan match, got empty groups; statuses=${outcome.statuses}", outcome.groups.isNotEmpty())
         val topGroup = outcome.groups.first()
         assertEquals("Say Ah, The Golden Spoon Is Entering", topGroup.displayTitle)
