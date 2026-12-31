@@ -198,6 +198,32 @@ class GuestLocalRepository(
         Result.failure(e)
     }
 
+    suspend fun setSingleActiveEnabledSource(
+        activeSourceId: String,
+        allSources: List<ManhwaSource>
+    ): Result<Unit> = try {
+        curatedBuiltInSources(allSources.map(::normalizeLegacySourceInMemory)).forEach { src ->
+            val shouldEnable = src.id == activeSourceId
+            if (src.enabled != shouldEnable || allSources.none { it.id == src.id }) {
+                guestDao.upsertSource(
+                    GuestSourceEntity(
+                        id = src.id,
+                        name = src.name,
+                        baseUrl = src.baseUrl,
+                        adapterType = src.adapterType,
+                        enabled = shouldEnable,
+                        lastSyncStatus = src.lastSyncStatus
+                    )
+                )
+            }
+        }
+        Result.success(Unit)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Result.failure(e)
+    }
+
     suspend fun deleteSource(sourceId: String): Result<Unit> = try {
         guestDao.deleteSource(sourceId)
         Result.success(Unit)

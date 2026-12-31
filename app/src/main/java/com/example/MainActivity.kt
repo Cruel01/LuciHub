@@ -645,6 +645,15 @@ private fun HalamanAuthenticatedApp(
                     onResetSourcePagination = { sourceId, genre ->
                         vm.dismissBulkGetPopup(openDuplicatesIfPending = false)
                         vm.resetSourcePagination(sourceId, genre)
+                    },
+                    availableSources = state.sources,
+                    activeFetchSourceId = state.preferences.activeFetchSourceId,
+                    preferences = state.preferences,
+                    onSelectActiveFetchSource = vm::setActiveFetchSource,
+                    onFetchFromSource = { sourceId, genre ->
+                        vm.dismissBulkGetPopup(openDuplicatesIfPending = false)
+                        vm.setActiveFetchSource(sourceId)
+                        vm.syncAllSources(selectedSourceIds = setOf(sourceId), targetGenre = genre)
                     }
                 )
             }

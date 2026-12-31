@@ -447,6 +447,31 @@ class HalamanRepository(
         }
     }
 
+    suspend fun setSingleActiveEnabledSource(
+        activeSourceId: String,
+        allSources: List<ManhwaSource>
+    ): Result<Unit> {
+        if (isGuest) return guestLocal.setSingleActiveEnabledSource(activeSourceId, allSources)
+        val uid = try { requireUserId() } catch (e: Exception) { return Result.failure(e) }
+        return try {
+            val curated = curatedBuiltInSources(allSources.map(::normalizeLegacySourceInMemory))
+            curated.forEach { src ->
+                val shouldEnable = src.id == activeSourceId
+                if (src.enabled != shouldEnable) {
+                    db.collection("users").document(uid).collection("sources").document(src.id)
+                        .update(
+                            mapOf("enabled" to shouldEnable, "updatedAt" to FieldValue.serverTimestamp())
+                        ).await()
+                }
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
     suspend fun deleteSource(sourceId: String): Result<Unit> {
         if (isGuest) return guestLocal.deleteSource(sourceId)
         val uid = try { requireUserId() } catch (e: Exception) { return Result.failure(e) }

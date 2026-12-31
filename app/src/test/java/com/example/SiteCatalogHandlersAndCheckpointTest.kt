@@ -2,6 +2,7 @@ package com.example
 
 import android.content.Context
 import android.os.Looper
+import kotlinx.coroutines.flow.first
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -566,7 +567,11 @@ class SiteCatalogHandlersAndCheckpointTest {
 
             vm.syncAllSources()
             vm.syncAllSources()
-            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            repeat(20) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                if (vm.uiState.value.isSyncingSources) return@repeat
+                delay(10L)
+            }
             assertTrue(vm.uiState.value.isSyncingSources)
 
             // Reservation fails while active session holds syncSessionReserved -> pendingFetch must remain
@@ -1156,5 +1161,189 @@ class SiteCatalogHandlersAndCheckpointTest {
         assertEquals(30, recoveredFromHtmlNextUrl.items.size)
         assertTrue(recoveredFromHtmlNextUrl.attempts.size >= 2)
         assertEquals("MALFORMED_JSON", recoveredFromHtmlNextUrl.attempts.first().verifierDecision)
+    }
+
+    // #30 Switch tunggal saling eksklusif: nyalakan Valirscan otomatis matikan lainnya, larang matikan satu-satunya aktif, Smart Search tetap 6 situs
+    @Test
+    fun scenario30_singleActiveSwitchTogglesMutuallyExclusiveAndKeepsSmartSearchAllSixSites() = runBlocking {
+        val lua = builtInSource("src_luacomic")
+        val valir = builtInSource("src_valirscan")
+        val requestedFetchUrls = CopyOnWriteArrayList<String>()
+        val requestedSearchUrls = CopyOnWriteArrayList<String>()
+        val client = buildClient { url, _ ->
+            if (url.contains("query_string=") ||
+                url.contains("mangadex.org/manga") ||
+                url.contains("series?name=") ||
+                url.contains("searchTerm=") ||
+                url.contains("asurascans.com")
+            ) {
+                requestedSearchUrls.add(url)
+                Triple(200, """{"data":[]}""", "application/json")
+            } else {
+                requestedFetchUrls.add(url)
+                val prefix = if (url.contains("valirscans")) "ValirItem" else "LuaItem"
+                Triple(200, buildHeanJson(prefix, (1..30).toList(), currentPage = 1, lastPage = 3), "application/json")
+            }
+        }
+        val fetcher = MultiSourceFetcher(client = client)
+        val prefs = ReaderPreferencesRepository(context)
+        prefs.clearFetchPageCursors()
+        prefs.setActiveFetchSourceId(lua.id)
+        val repo = HalamanRepository(offlineDb = db, isGuest = true, fetcher = fetcher, paginationStore = prefs)
+        val vm = HalamanViewModel(uid = "guest", repository = repo, prefsRepository = prefs, isGuest = true)
+        val messages = CopyOnWriteArrayList<String>()
+        val uiSub = launch { vm.uiState.collect {} }
+        val msgSub = launch { vm.messages.collect { messages.add(it) } }
+        try {
+            repeat(20) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                if (vm.uiState.value.sources.size == 6) return@repeat
+                delay(20L)
+            }
+
+            // Toggle Valirscan ON -> Valirscan enabled, Luacomic & all others OFF, activeFetchSourceId = Valirscan
+            vm.toggleSourceEnabled(valir, true)
+            repeat(30) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                val srcs = vm.uiState.value.sources
+                if (vm.uiState.value.preferences.activeFetchSourceId == valir.id &&
+                    srcs.count { it.enabled } == 1 &&
+                    srcs.first { it.id == valir.id }.enabled
+                ) return@repeat
+                delay(25L)
+            }
+            val srcsAfterToggle = vm.uiState.value.sources
+            assertEquals(valir.id, vm.uiState.value.preferences.activeFetchSourceId)
+            assertEquals(1, srcsAfterToggle.count { it.enabled })
+            assertTrue(srcsAfterToggle.first { it.id == valir.id }.enabled)
+            assertFalse(srcsAfterToggle.first { it.id == lua.id }.enabled)
+
+            // Trying to turn OFF the only active site keeps it active and emits an explanatory message
+            vm.toggleSourceEnabled(srcsAfterToggle.first { it.id == valir.id }, false)
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            delay(25L)
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(valir.id, vm.uiState.value.preferences.activeFetchSourceId)
+            assertTrue(vm.uiState.value.sources.first { it.id == valir.id }.enabled)
+            assertTrue(messages.any { it.contains("1 situs aktif", ignoreCase = true) || it.contains("1 active site", ignoreCase = true) })
+
+            // Batch fetch now hits Valirscan, NOT Luacomic
+            vm.syncAllSources()
+            repeat(120) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                if (!vm.uiState.value.isSyncingSources && vm.lastSyncDiagnostics.value != null) return@repeat
+                delay(25L)
+            }
+            assertEquals(valir.id, vm.lastSyncDiagnostics.value?.activeSourceId)
+            assertTrue(requestedFetchUrls.isNotEmpty())
+            assertTrue(requestedFetchUrls.all { it.contains("valirscans") })
+
+            // Smart Search still hits ALL 6 default sites even though 5 are OFF for Fetch
+            vm.triggerSmartGlobalSearch("Solo Leveling")
+            repeat(150) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                if (vm.uiState.value.smartSearchHasSearched &&
+                    !vm.uiState.value.isSearchingGlobal &&
+                    requestedSearchUrls.any { it.contains("mangadex") }
+                ) return@repeat
+                delay(25L)
+            }
+            assertTrue(requestedSearchUrls.any { it.contains("luacomic") })
+            assertTrue(requestedSearchUrls.any { it.contains("valirscans") })
+            assertTrue(requestedSearchUrls.any { it.contains("mangadex") })
+        } finally {
+            uiSub.cancel()
+            msgSub.cancel()
+        }
+    }
+
+    // #31 Luacomic Hal. 1-3 -> pindah Valirscan mulai Hal. 1 -> kembali Luacomic lanjut Hal. 4
+    @Test
+    fun scenario31_crossSiteCursorIsolationStartsNewSiteAtPage1AndResumesPreviousSiteAtPage4() = runBlocking {
+        val lua = builtInSource("src_luacomic")
+        val valir = builtInSource("src_valirscan")
+        val requestedLuaPages = CopyOnWriteArrayList<Int>()
+        val requestedValirPages = CopyOnWriteArrayList<Int>()
+        val client = buildClient { url, _ ->
+            val pageNum = Regex("[?&]page=(\\d+)").find(url)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 1
+            when {
+                url.contains("luacomic.org/query") -> {
+                    requestedLuaPages.add(pageNum)
+                    val start = ((pageNum - 1) * 10) + 1
+                    val ids = (start until start + 10).toList()
+                    Triple(200, buildHeanJson("LuaSeq", ids, currentPage = pageNum, lastPage = 6), "application/json")
+                }
+                url.contains("valirscans.org/api/query") || url.contains("valirscans.org/query") -> {
+                    requestedValirPages.add(pageNum)
+                    val start = ((pageNum - 1) * 30) + 1
+                    val ids = (start until start + 30).toList()
+                    Triple(200, buildHeanJson("ValirSeq", ids, currentPage = pageNum, lastPage = 4), "application/json")
+                }
+                else -> Triple(404, "{}", "application/json")
+            }
+        }
+        val fetcher = MultiSourceFetcher(client = client)
+        val prefs = ReaderPreferencesRepository(context)
+        prefs.clearFetchPageCursors()
+        prefs.setActiveFetchSourceId(lua.id)
+        val repo = HalamanRepository(offlineDb = db, isGuest = true, fetcher = fetcher, paginationStore = prefs)
+        val vm = HalamanViewModel(uid = "guest", repository = repo, prefsRepository = prefs, isGuest = true)
+        val uiSub = launch { vm.uiState.collect {} }
+        try {
+            repeat(20) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                if (vm.uiState.value.sources.size == 6) return@repeat
+                delay(20L)
+            }
+
+            // 1) Fetch Luacomic (10 items/page * 3 pages = 30 quota -> advances cursor to Page 4)
+            vm.syncAllSources()
+            repeat(150) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                if (!vm.uiState.value.isSyncingSources && vm.lastSyncDiagnostics.value?.activeSourceId == lua.id) return@repeat
+                delay(25L)
+            }
+            assertEquals(listOf(1, 2, 3), requestedLuaPages)
+            val prefsAfterLua = prefs.preferencesFlow.first()
+            assertEquals(4, com.example.data.model.resolveSourceResumePageNumber(lua, prefsAfterLua))
+            assertEquals(1, com.example.data.model.resolveSourceResumePageNumber(valir, prefsAfterLua))
+
+            // 2) Switch to Valirscan -> Valirscan starts from Page 1
+            vm.toggleSourceEnabled(valir, true)
+            repeat(30) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                if (vm.uiState.value.preferences.activeFetchSourceId == valir.id) return@repeat
+                delay(20L)
+            }
+            vm.syncAllSources()
+            repeat(150) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                if (!vm.uiState.value.isSyncingSources && vm.lastSyncDiagnostics.value?.activeSourceId == valir.id) return@repeat
+                delay(25L)
+            }
+            assertEquals(listOf(1), requestedValirPages)
+
+            // 3) Switch back to Luacomic -> Luacomic resumes from Page 4 (never re-fetches 1..3)
+            vm.toggleSourceEnabled(lua, true)
+            repeat(30) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                if (vm.uiState.value.preferences.activeFetchSourceId == lua.id) return@repeat
+                delay(20L)
+            }
+            val prefsBeforeSecondLua = prefs.preferencesFlow.first()
+            assertEquals(4, com.example.data.model.resolveSourceResumePageNumber(lua, prefsBeforeSecondLua))
+
+            requestedLuaPages.clear()
+            vm.syncAllSources()
+            repeat(150) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                if (!vm.uiState.value.isSyncingSources && requestedLuaPages.isNotEmpty()) return@repeat
+                delay(25L)
+            }
+            assertEquals(4, requestedLuaPages.first())
+            assertFalse(requestedLuaPages.any { it <= 3 })
+        } finally {
+            uiSub.cancel()
+        }
     }
 }

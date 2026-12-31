@@ -75,7 +75,8 @@ class ExplorerAndCompatibilityUiTest {
         onTriggerSmartSearch: (String) -> Unit = {},
         onSaveSmartCandidate: (SmartSearchCandidate) -> Unit = {},
         onSaveSmartCandidateAndOpen: (SmartSearchCandidate) -> Unit = onSaveSmartCandidate,
-        onToggleSourceEnabled: (com.example.data.model.ManhwaSource, Boolean) -> Unit = { _, _ -> }
+        onToggleSourceEnabled: (com.example.data.model.ManhwaSource, Boolean) -> Unit = { _, _ -> },
+        onSelectActiveFetchSource: (String) -> Unit = {}
     ) {
         composeTestRule.setContent {
             val baseDensity = LocalDensity.current
@@ -106,7 +107,8 @@ class ExplorerAndCompatibilityUiTest {
                             onSaveManhwa = { _, _, _, _, _, _, _, _, _, _, _, _ -> },
                             onDeleteManhwa = {},
                             onToggleSourceEnabled = onToggleSourceEnabled,
-                            onSaveSmartCandidateAndOpen = onSaveSmartCandidateAndOpen
+                            onSaveSmartCandidateAndOpen = onSaveSmartCandidateAndOpen,
+                            onSelectActiveFetchSource = onSelectActiveFetchSource
                         )
                     }
                 }
@@ -1058,5 +1060,76 @@ class ExplorerAndCompatibilityUiTest {
         composeTestRule.onNodeWithText("Asurascan", useUnmergedTree = true).performScrollTo().assertIsDisplayed()
         composeTestRule.onNodeWithTag("popup_review_duplicates_button").performClick()
         assertTrue(reviewClicked)
+    }
+
+    @Test
+    fun `aksi jelajah dialog lets user switch active fetch site and updates button label`() {
+        var selectedId = "src_luacomic"
+        val prefs = ReaderPreferences(
+            activeFetchSourceId = "src_luacomic",
+            fetchCursorsV1 = mapOf("src_luacomic|__all__" to "p:4")
+        )
+        val state = HalamanUiState(
+            sources = curatedBuiltInSources(emptyList()),
+            preferences = prefs
+        )
+        renderExplorer(
+            state = state,
+            onSelectActiveFetchSource = { selectedId = it }
+        )
+        composeTestRule.onNodeWithTag("sync_sources_fab").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("explorer_action_source_src_luacomic").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("explorer_action_source_src_valirscan").performClick()
+        assertEquals("src_valirscan", selectedId)
+    }
+
+    @Test
+    fun `bulk get result dialog shows quick site switcher even on success and launches fetch for newly picked site`() {
+        var switchedTo = ""
+        var fetchedFrom: Pair<String, String>? = null
+        val prefs = ReaderPreferences(
+            activeFetchSourceId = "src_luacomic",
+            fetchCursorsV1 = mapOf("src_luacomic|__all__" to "p:4")
+        )
+        val summary = com.example.data.model.BulkGetSummary(
+            totalSources = 1,
+            succeededSources = 1,
+            savedUniqueCount = 30,
+            duplicateGroupCount = 0,
+            activeSourceId = "src_luacomic",
+            sourceStatuses = listOf(
+                com.example.data.model.SourceStatusSummary(
+                    sourceId = "src_luacomic",
+                    sourceName = "Luacomic",
+                    success = true,
+                    itemCount = 30,
+                    message = "Berhasil 30 judul"
+                )
+            )
+        )
+        composeTestRule.setContent {
+            CompositionLocalProvider(LocalAppStrings provides AppStrings.forCode("id")) {
+                HalamanTheme(darkTheme = true) {
+                    com.example.ui.components.BulkGetResultDialog(
+                        summary = summary,
+                        onDismiss = {},
+                        onReviewDuplicates = {},
+                        availableSources = curatedBuiltInSources(emptyList()),
+                        activeFetchSourceId = "src_luacomic",
+                        preferences = prefs,
+                        onSelectActiveFetchSource = { switchedTo = it },
+                        onFetchFromSource = { srcId, genre -> fetchedFrom = srcId to genre }
+                    )
+                }
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("popup_quick_switch_section").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("popup_quick_switch_source_src_valirscan").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        assertEquals("src_valirscan", switchedTo)
+        composeTestRule.onNodeWithTag("popup_fetch_selected_source_button").performScrollTo().performClick()
+        assertEquals("src_valirscan" to "", fetchedFrom)
     }
 }

@@ -457,6 +457,63 @@ data class ReaderPreferences(
 
 const val DEFAULT_ACTIVE_FETCH_SOURCE_ID = "src_luacomic"
 
+fun resolveSingleActiveFetchSource(
+    sources: List<ManhwaSource>,
+    preferredSourceId: String?
+): ManhwaSource? {
+    val cleanPref = preferredSourceId?.trim().orEmpty()
+    return sources.firstOrNull { cleanPref.isNotBlank() && it.id == cleanPref }
+        ?: sources.firstOrNull { it.id == DEFAULT_ACTIVE_FETCH_SOURCE_ID || it.name.contains("lua", true) }
+        ?: sources.firstOrNull()
+}
+
+fun resolveSourceResumePageNumber(
+    source: ManhwaSource,
+    prefs: ReaderPreferences,
+    targetGenre: String = ""
+): Int {
+    val pairKey = CursorPairKey.encode(source.id, targetGenre)
+    val waveStatus = prefs.sourceWaveStatuses[pairKey]
+    val rawCursor = prefs.fetchCursorsV1[pairKey]
+    val decoded = (FetchCursor.deserialize(rawCursor, source) as? CursorDecodeResult.Valid)?.cursor
+        ?: waveStatus?.cursor
+    val waveLogical = waveStatus?.logicalPageIndex?.takeIf { it >= 1 }
+    return when {
+        waveLogical != null && (decoded == null || decoded is FetchCursor.NextUrl || decoded is FetchCursor.CursorToken) ->
+            waveLogical
+        decoded != null -> maxOf(decoded.approxPageNumber(), waveLogical ?: 1)
+        waveLogical != null -> waveLogical
+        else -> 1
+    }.coerceAtLeast(1)
+}
+
+fun formatSourceResumeShortLabel(
+    source: ManhwaSource,
+    prefs: ReaderPreferences,
+    targetGenre: String = "",
+    isEn: Boolean = false
+): String {
+    val pairKey = CursorPairKey.encode(source.id, targetGenre)
+    val waveStatus = prefs.sourceWaveStatuses[pairKey]
+    val invalidReason = prefs.invalidFetchCursors[pairKey]
+    val decoded = FetchCursor.deserialize(prefs.fetchCursorsV1[pairKey], source)
+    return when {
+        invalidReason != null ||
+            decoded is CursorDecodeResult.Invalid ||
+            waveStatus?.storageState == SourceCursorStorageState.CURSOR_INVALID ->
+            "Invalid"
+        pairKey in prefs.exhaustedFetchCursors ||
+            waveStatus?.storageState == SourceCursorStorageState.EXHAUSTED ->
+            if (isEn) "Done" else "Selesai"
+        waveStatus?.storageState == SourceCursorStorageState.PAGINATION_LOOP ->
+            "Loop"
+        else -> {
+            val page = resolveSourceResumePageNumber(source, prefs, targetGenre)
+            if (isEn) "P.$page" else "Hal. $page"
+        }
+    }
+}
+
 data class WaveFetchProgress(
     val sourceId: String = "",
     val sourceName: String = "",

@@ -51,6 +51,8 @@ import com.example.data.model.UserProfile
 import com.example.data.model.WaveFetchProgress
 import com.example.data.model.cleanSynopsisText
 import com.example.data.model.curatedBuiltInSources
+import com.example.data.model.resolveSingleActiveFetchSource
+import com.example.data.model.resolveSourceResumePageNumber
 import com.example.BuildConfig
 import com.example.data.network.AppUpdateInfo
 import com.example.data.network.DEFAULT_WAVE_CAPACITY
@@ -366,9 +368,13 @@ class HalamanViewModel(
         combine(_isSyncing, _isNormalizing, _isRecommending, _aiError, _syncReport, ::OperationFlags),
         combine(_dataError, _bulkGetSummary, _pendingDuplicates, _showDuplicateReview, _detailChaptersLoading, ::ExtraUiState)
     ) { core, secondary, filters, ops, extra ->
+        val curated = curatedBuiltInSources(core.sources)
+        val activeId = resolveSingleActiveFetchSource(curated, secondary.preferences.activeFetchSourceId)?.id
+            ?: DEFAULT_ACTIVE_FETCH_SOURCE_ID
+        val syncedSources = curated.map { src -> src.copy(enabled = src.id == activeId) }
         HalamanUiState(
             profile = core.profile,
-            sources = curatedBuiltInSources(core.sources),
+            sources = syncedSources,
             library = core.library,
             progressList = core.progressList,
             bookmarks = secondary.bookmarks,
@@ -435,6 +441,27 @@ class HalamanViewModel(
             } else {
                 val currentSources = repository.observeSources(uid).first()
                 repository.ensureDefaultSourcesPresent(currentSources)
+                val curated = curatedBuiltInSources(repository.observeSources(uid).first())
+                val freshPrefs = runCatching { prefsRepository.preferencesFlow.first() }.getOrNull()
+                if (freshPrefs != null) {
+                    val onlyEnabled = curated.filter { it.enabled }
+                    val targetActiveId = if (
+                        freshPrefs.activeFetchSourceId == DEFAULT_ACTIVE_FETCH_SOURCE_ID &&
+                        onlyEnabled.size == 1 &&
+                        onlyEnabled.first().id != DEFAULT_ACTIVE_FETCH_SOURCE_ID
+                    ) {
+                        val adoptedId = onlyEnabled.first().id
+                        prefsRepository.setActiveFetchSourceId(adoptedId)
+                        adoptedId
+                    } else {
+                        resolveSingleActiveFetchSource(curated, freshPrefs.activeFetchSourceId)?.id
+                            ?: DEFAULT_ACTIVE_FETCH_SOURCE_ID
+                    }
+                    val needsAlign = curated.any { it.enabled != (it.id == targetActiveId) }
+                    if (needsAlign) {
+                        repository.setSingleActiveEnabledSource(targetActiveId, curated)
+                    }
+                }
             }
         }
         if (BuildConfig.GITHUB_RELEASES_REPO.isNotBlank()) {
@@ -713,9 +740,24 @@ class HalamanViewModel(
     }
 
     fun toggleSourceEnabled(source: ManhwaSource, enabled: Boolean) {
-        viewModelScope.launch {
-            repository.toggleSourceEnabled(source, enabled)
-                .onFailure { _messages.tryEmit(it.localizedMessage ?: "Gagal mengubah status sumber.") }
+        if (enabled) {
+            setActiveFetchSource(source.id)
+            return
+        }
+        val state = uiState.value
+        val activeId = resolveSingleActiveSource(
+            curatedBuiltInSources(state.sources),
+            state.preferences.activeFetchSourceId
+        )?.id
+        if (source.id == activeId) {
+            val isEn = state.preferences.appLanguage == "en"
+            _messages.tryEmit(
+                if (isEn) {
+                    "Batch fetch requires 1 active site (${source.name}). Turn on another site to switch."
+                } else {
+                    "Batch fetch butuh tepat 1 situs aktif (${source.name}). Nyalakan situs lain untuk berpindah."
+                }
+            )
         }
     }
 
@@ -827,25 +869,37 @@ class HalamanViewModel(
     private fun resolveSingleActiveSource(
         normalizedAll: List<ManhwaSource>,
         preferredSourceId: String?
-    ): ManhwaSource? {
-        val cleanPref = preferredSourceId?.trim().orEmpty()
-        return normalizedAll.firstOrNull { cleanPref.isNotBlank() && it.id == cleanPref }
-            ?: normalizedAll.firstOrNull { it.id == DEFAULT_ACTIVE_FETCH_SOURCE_ID || it.name.contains("lua", true) }
-            ?: normalizedAll.firstOrNull()
-    }
+    ): ManhwaSource? = resolveSingleActiveFetchSource(normalizedAll, preferredSourceId)
 
     fun setActiveFetchSource(sourceId: String) {
         viewModelScope.launch {
             val normalizedAll = curatedBuiltInSources(uiState.value.sources)
             val chosen = resolveSingleActiveSource(normalizedAll, sourceId) ?: return@launch
             prefsRepository.setActiveFetchSourceId(chosen.id)
+            repository.setSingleActiveEnabledSource(chosen.id, normalizedAll)
+                .onFailure { _messages.tryEmit(it.localizedMessage ?: "Gagal menyimpan status sumber.") }
             _pendingFetch.value?.let { req ->
                 requestFetchConfirmation(
                     selectedSourceIds = setOf(chosen.id),
                     targetGenre = req.targetGenre
                 )
             }
-            _messages.tryEmit("Sumber fetch default: ${chosen.name}.")
+            val freshPrefs = runCatching { prefsRepository.preferencesFlow.first() }
+                .getOrDefault(uiState.value.preferences)
+            val resumePage = resolveSourceResumePageNumber(chosen, freshPrefs, lastFetchTargetGenre)
+            val isEn = freshPrefs.appLanguage == "en"
+            val pageNote = if (resumePage <= 1) {
+                if (isEn) "starts at p. 1" else "mulai Hal. 1"
+            } else {
+                if (isEn) "resumes at p. $resumePage" else "lanjut Hal. $resumePage"
+            }
+            _messages.tryEmit(
+                if (isEn) {
+                    "Active Fetch site: ${chosen.name} ($pageNote). Other sites turned off for Fetch."
+                } else {
+                    "Situs Fetch aktif: ${chosen.name} ($pageNote). Situs lain dimatikan untuk Fetch."
+                }
+            )
         }
     }
 
@@ -937,7 +991,9 @@ class HalamanViewModel(
                 2 -> "${targets[0].name} & ${targets[1].name}"
                 else -> "${targets.size} situs (${targets.take(2).joinToString(", ") { it.name }}, dll.)"
             }
-            val startPages = perSourceStatuses.map { it.cursor?.approxPageNumber() ?: 1 }
+            val startPages = targets.map { src ->
+                resolveSourceResumePageNumber(src, freshPrefs, targetGenre)
+            }
             val minPage = startPages.minOrNull() ?: 1
             val maxPage = startPages.maxOrNull() ?: 1
             val wavePageLabel = if (minPage == maxPage) "Hal. $minPage" else "Hal. $minPage–$maxPage"

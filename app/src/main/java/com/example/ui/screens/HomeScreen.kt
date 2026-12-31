@@ -76,6 +76,8 @@ import com.example.core.formatRelativeTime
 import com.example.core.timeBasedGreeting
 import com.example.data.model.ManhwaItem
 import com.example.data.model.ReadingProgress
+import com.example.data.model.curatedBuiltInSources
+import com.example.data.model.resolveSingleActiveFetchSource
 import com.example.ui.components.ContinueReadingDeck
 import com.example.ui.components.FloatingTopBarSurface
 import com.example.ui.components.GlobeLanguageButton
@@ -555,9 +557,14 @@ fun HomeScreen(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        val activeSrc = state.sources.count { it.enabled }
+                        val activeFetchSourceName = remember(state.sources, state.preferences.activeFetchSourceId) {
+                            val norm = curatedBuiltInSources(state.sources)
+                            resolveSingleActiveFetchSource(norm, state.preferences.activeFetchSourceId)
+                                ?.name?.removeSuffix(" API")
+                                ?: "Luacomic"
+                        }
                         Text(
-                            text = "${state.library.size} ${strings.titlesSuffix} · $activeSrc ${strings.activeSourcesSuffix}",
+                            text = "${state.library.size} ${strings.titlesSuffix} · Fetch: $activeFetchSourceName",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,

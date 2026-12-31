@@ -160,10 +160,14 @@ import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
+import com.example.data.model.DEFAULT_ACTIVE_FETCH_SOURCE_ID
 import com.example.data.model.FetchDiagnosticSanitizer
 import com.example.data.model.FetchDiagnosticsConfig
 import com.example.data.model.PageStatus
 import com.example.data.model.WaveCompletionReason
+import com.example.data.model.curatedBuiltInSources
+import com.example.data.model.formatSourceResumeShortLabel
+import com.example.data.model.resolveSingleActiveFetchSource
 import com.example.data.model.sourceBadgeCode
 import com.example.data.network.AppUpdateInfo
 import com.example.viewmodel.ScreenRoute
@@ -963,6 +967,7 @@ fun friendlySourceStatusMessage(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun BulkGetResultDialog(
     summary: BulkGetSummary,
@@ -970,12 +975,26 @@ fun BulkGetResultDialog(
     onReviewDuplicates: () -> Unit,
     onRetry: () -> Unit = {},
     onOpenSources: () -> Unit = {},
-    onResetSourcePagination: (sourceId: String, targetGenre: String) -> Unit = { _, _ -> }
+    onResetSourcePagination: (sourceId: String, targetGenre: String) -> Unit = { _, _ -> },
+    availableSources: List<ManhwaSource> = emptyList(),
+    activeFetchSourceId: String = DEFAULT_ACTIVE_FETCH_SOURCE_ID,
+    preferences: ReaderPreferences? = null,
+    onSelectActiveFetchSource: (sourceId: String) -> Unit = {},
+    onFetchFromSource: (sourceId: String, targetGenre: String) -> Unit = { _, _ -> }
 ) {
     val strings = LocalAppStrings.current
     val isEn = strings.langCode == "en"
     val clipboardManager = LocalClipboardManager.current
     var copiedDiagnostics by remember(summary) { mutableStateOf(false) }
+    val curatedSwitchSources = remember(availableSources) {
+        if (availableSources.isEmpty()) emptyList() else curatedBuiltInSources(availableSources)
+    }
+    var selectedSwitchSourceId by remember(summary, activeFetchSourceId) {
+        mutableStateOf(
+            resolveSingleActiveFetchSource(curatedSwitchSources, activeFetchSourceId)?.id
+                ?: activeFetchSourceId
+        )
+    }
 
     val primaryStatus = summary.sourceStatuses.firstOrNull()
     val hasFailures = summary.sourceStatuses.any { !it.success } ||
@@ -1357,6 +1376,99 @@ fun BulkGetResultDialog(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
+                        }
+                    }
+                }
+                if (curatedSwitchSources.isNotEmpty()) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("popup_quick_switch_section")
+                    ) {
+                        Text(
+                            text = if (isEn) {
+                                "Switch Fetch Site (other sites start at p. 1, previous resumes)"
+                            } else {
+                                "Ganti Situs Fetch (situs lain mulai Hal. 1, situs lama lanjut)"
+                            },
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            curatedSwitchSources.forEach { src ->
+                                val isSelected = src.id == selectedSwitchSourceId
+                                val shortName = src.name.removeSuffix(" API")
+                                val pageTag = preferences?.let {
+                                    formatSourceResumeShortLabel(src, it, summary.targetGenre, isEn)
+                                }
+                                FilterChip(
+                                    selected = isSelected,
+                                    onClick = {
+                                        selectedSwitchSourceId = src.id
+                                        onSelectActiveFetchSource(src.id)
+                                    },
+                                    shape = RoundedCornerShape(50.dp),
+                                    label = {
+                                        Text(
+                                            text = if (pageTag != null) "$shortName · $pageTag" else shortName,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    },
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("popup_quick_switch_source_${src.id}")
+                                )
+                            }
+                        }
+                        val chosenSwitchSrc = curatedSwitchSources.firstOrNull { it.id == selectedSwitchSourceId }
+                        val currentSummarySourceId = summary.activeSourceId.ifBlank { primaryStatus?.sourceId.orEmpty() }
+                        if (chosenSwitchSrc != null && chosenSwitchSrc.id != currentSummarySourceId) {
+                            val chosenShort = chosenSwitchSrc.name.removeSuffix(" API")
+                            val chosenPage = preferences?.let {
+                                formatSourceResumeShortLabel(chosenSwitchSrc, it, summary.targetGenre, isEn)
+                            }.orEmpty()
+                            Button(
+                                onClick = { onFetchFromSource(chosenSwitchSrc.id, summary.targetGenre) },
+                                shape = RoundedCornerShape(50.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("popup_fetch_selected_source_button")
+                            ) {
+                                Text(
+                                    text = when {
+                                        chosenPage.isNotBlank() && isEn -> "Fetch 30 from $chosenShort ($chosenPage)"
+                                        chosenPage.isNotBlank() -> "Ambil 30 dari $chosenShort ($chosenPage)"
+                                        isEn -> "Fetch 30 from $chosenShort"
+                                        else -> "Ambil 30 dari $chosenShort"
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        } else if (!(hasFailures || canResetPagination)) {
+                            OutlinedButton(
+                                onClick = onOpenSources,
+                                shape = RoundedCornerShape(50.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("popup_open_sources_button")
+                            ) {
+                                Text(
+                                    text = if (isEn) "Open Site Manager" else "Kelola Situs & Switch",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
                 }

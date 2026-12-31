@@ -108,11 +108,15 @@ import com.example.data.model.ManhwaSource
 import com.example.data.model.ManhwaStatus
 import com.example.data.model.MatchKind
 import com.example.data.model.MatchTier
+import com.example.data.model.ReaderPreferences
 import com.example.data.model.ReloadScopeMode
 import com.example.data.model.SmartSearchCandidate
 import com.example.data.model.SmartSearchGroup
 import com.example.data.model.SourceCursorStorageState
 import com.example.data.model.SourceWaveStatus
+import com.example.data.model.formatSourceResumeShortLabel
+import com.example.data.model.resolveSingleActiveFetchSource
+import com.example.data.model.resolveSourceResumePageNumber
 import com.example.data.model.TitleMatchHelper
 import com.example.data.model.curatedBuiltInSources
 import com.example.data.model.formatChapterCountLabel
@@ -1217,18 +1221,52 @@ fun ExplorerScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
                         text = if (isEn) {
-                            "Choose whether to fetch a new wave of titles from active sources or reload your saved readings."
+                            "Choose 1 active site for Batch Fetch (each site tracks its own page) or reload saved readings."
                         } else {
-                            "Pilih untuk mengambil gelombang judul baru dari sumber aktif atau memuat ulang bacaan yang sudah tersimpan."
+                            "Pilih 1 situs aktif untuk Batch Fetch (tiap situs menyimpan halaman sendiri) atau muat ulang bacaan tersimpan."
                         },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    val activeFetchSrcName = remember(state.sources, state.preferences.activeFetchSourceId) {
-                        val norm = curatedBuiltInSources(state.sources)
-                        (norm.firstOrNull { it.id == state.preferences.activeFetchSourceId }
-                            ?: norm.firstOrNull { it.id == com.example.data.model.DEFAULT_ACTIVE_FETCH_SOURCE_ID || it.name.contains("lua", true) }
-                            ?: norm.firstOrNull())?.name?.removeSuffix(" API").orEmpty()
+                    val curatedQuickSources = remember(state.sources) {
+                        curatedBuiltInSources(state.sources)
+                    }
+                    val activeFetchSrc = remember(curatedQuickSources, state.preferences.activeFetchSourceId) {
+                        resolveSingleActiveFetchSource(curatedQuickSources, state.preferences.activeFetchSourceId)
+                    }
+                    val activeFetchSrcName = activeFetchSrc?.name?.removeSuffix(" API").orEmpty()
+                    Text(
+                        text = if (isEn) "Active Fetch Site:" else "Situs Fetch Aktif:",
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        curatedQuickSources.forEach { src ->
+                            val isSelected = src.id == activeFetchSrc?.id
+                            val pageTag = formatSourceResumeShortLabel(src, state.preferences, isEn = isEn)
+                            val shortName = src.name.removeSuffix(" API")
+                            FilterChip(
+                                selected = isSelected,
+                                onClick = {
+                                    if (!isSelected) onSelectActiveFetchSource(src.id)
+                                },
+                                shape = RoundedCornerShape(50.dp),
+                                label = {
+                                    Text(
+                                        text = "$shortName · $pageTag",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("explorer_action_source_${src.id}")
+                            )
+                        }
                     }
                     Button(
                         onClick = {
@@ -1329,7 +1367,8 @@ fun ExplorerScreen(
             sourceWaveStatuses = state.preferences.sourceWaveStatuses,
             onResetSourcePagination = onResetSourcePagination,
             activeFetchSourceId = state.preferences.activeFetchSourceId,
-            onSelectActiveFetchSource = onSelectActiveFetchSource
+            preferences = state.preferences,
+            isEn = strings.langCode == "en"
         )
     }
 
@@ -2303,7 +2342,8 @@ private fun ManageSourcesSheet(
     sourceWaveStatuses: Map<String, SourceWaveStatus> = emptyMap(),
     onResetSourcePagination: (sourceId: String, targetGenre: String) -> Unit = { _, _ -> },
     activeFetchSourceId: String = com.example.data.model.DEFAULT_ACTIVE_FETCH_SOURCE_ID,
-    onSelectActiveFetchSource: (sourceId: String) -> Unit = {}
+    preferences: ReaderPreferences = ReaderPreferences(),
+    isEn: Boolean = false
 ) {
     var selectedGenre by remember { mutableStateOf("") }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -2322,7 +2362,7 @@ private fun ManageSourcesSheet(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text(
-                text = "Tambah Bacaan & Situs",
+                text = if (isEn) "Add Readings & Sites" else "Tambah Bacaan & Situs",
                 style = MaterialTheme.typography.headlineSmall
             )
 
@@ -2336,14 +2376,19 @@ private fun ManageSourcesSheet(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text(
-                        text = "Ambil Bacaan Baru (Maks. 30 judul baru)",
+                        text = if (isEn) "Fetch New Readings (Max 30 new titles)" else "Ambil Bacaan Baru (Maks. 30 judul baru)",
                         style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.onPrimaryContainer
                     )
                     Text(
-                        text = "Pilih 1 situs aktif untuk batch fetch. 5 situs lain tetap tersedia untuk Smart Search & impor link. Judul lama dilewati otomatis dan halaman maju sendiri sampai kuota terpenuhi.",
+                        text = if (isEn) {
+                            "Switch rule: Batch Fetch runs 1 active site at a time (turning one ON turns the others OFF). Each site keeps its own page progress — switching to a new site starts at Page 1, and returning to a previous site resumes from its next page. Smart Search & URL import stay active across all 6 sites."
+                        } else {
+                            "Aturan switch: Batch Fetch hanya berjalan pada 1 situs aktif dalam satu waktu (nyalakan satu otomatis mematikan yang lain). Setiap situs menyimpan halaman sendiri — pindah ke situs lain mulai dari Hal. 1, dan kembali ke situs lama otomatis lanjut dari halaman berikutnya. Smart Search & impor link tetap aktif di semua 6 situs."
+                        },
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
+                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.88f),
+                        modifier = Modifier.testTag("sources_single_switch_rule_note")
                     )
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -2364,10 +2409,12 @@ private fun ManageSourcesSheet(
                             )
                         }
                     }
-                    val activeSrcLabel = remember(sources, activeFetchSourceId) {
-                        (sources.firstOrNull { it.id == activeFetchSourceId }
-                            ?: sources.firstOrNull { it.id == com.example.data.model.DEFAULT_ACTIVE_FETCH_SOURCE_ID || it.name.contains("lua", true) }
-                            ?: sources.firstOrNull())?.name?.removeSuffix(" API").orEmpty()
+                    val activeSrc = remember(sources, activeFetchSourceId) {
+                        resolveSingleActiveFetchSource(sources, activeFetchSourceId)
+                    }
+                    val activeSrcLabel = activeSrc?.name?.removeSuffix(" API").orEmpty()
+                    val activePageTag = remember(activeSrc, preferences, selectedGenre, isEn) {
+                        activeSrc?.let { formatSourceResumeShortLabel(it, preferences, selectedGenre, isEn) }.orEmpty()
                     }
                     Button(
                         onClick = { onFetchNewReadings(selectedGenre) },
@@ -2382,7 +2429,10 @@ private fun ManageSourcesSheet(
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             when {
-                                selectedGenre.isBlank() && activeSrcLabel.isNotBlank() -> "Ambil 30 Baru · $activeSrcLabel"
+                                selectedGenre.isBlank() && activeSrcLabel.isNotBlank() && activePageTag.isNotBlank() ->
+                                    "Ambil 30 Baru · $activeSrcLabel ($activePageTag)"
+                                selectedGenre.isBlank() && activeSrcLabel.isNotBlank() ->
+                                    "Ambil 30 Baru · $activeSrcLabel"
                                 selectedGenre.isBlank() -> "Ambil Bacaan Baru"
                                 activeSrcLabel.isNotBlank() -> "Ambil $selectedGenre · $activeSrcLabel"
                                 else -> "Ambil $selectedGenre Baru"
@@ -2420,18 +2470,29 @@ private fun ManageSourcesSheet(
                 }
             }
 
+            val activeSrcResolvedId = resolveSingleActiveFetchSource(sources, activeFetchSourceId)?.id
+                ?: activeFetchSourceId
             sources.forEach { src ->
                 val isMangaDex = src.adapter() == AdapterType.MANGADEX ||
                     src.name.contains("mangadex", true)
+                val isActiveFetch = src.id == activeSrcResolvedId
                 val pairKey = CursorPairKey.encode(src.id, selectedGenre)
                 val waveStatus = sourceWaveStatuses[pairKey]
-                val hasNonDefaultCursor = waveStatus != null && (
+                val resumePageNum = resolveSourceResumePageNumber(src, preferences, selectedGenre)
+                val hasNonDefaultCursor = resumePageNum > 1 || (waveStatus != null && (
                     waveStatus.cursor != null ||
                         waveStatus.storageState != SourceCursorStorageState.READY
-                    )
+                    ))
                 Surface(
                     shape = RoundedCornerShape(18.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    color = if (isActiveFetch) {
+                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.32f)
+                    } else {
+                        MaterialTheme.colorScheme.surfaceVariant
+                    },
+                    border = if (isActiveFetch) {
+                        BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.65f))
+                    } else null,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(
@@ -2443,7 +2504,35 @@ private fun ManageSourcesSheet(
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
-                                Text(src.name, style = MaterialTheme.typography.titleSmall)
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(src.name, style = MaterialTheme.typography.titleSmall)
+                                    Surface(
+                                        shape = RoundedCornerShape(50.dp),
+                                        color = if (isActiveFetch) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.surfaceContainerHighest
+                                        }
+                                    ) {
+                                        Text(
+                                            text = if (isActiveFetch) {
+                                                if (isEn) "Active Fetch" else "Aktif Fetch"
+                                            } else {
+                                                if (isEn) "Search Only" else "Search Saja"
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (isActiveFetch) {
+                                                MaterialTheme.colorScheme.onPrimary
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
                                 Text(
                                     src.baseUrl,
                                     style = MaterialTheme.typography.labelSmall,
@@ -2495,62 +2584,51 @@ private fun ManageSourcesSheet(
                                 }
                             }
                             IosSwitch(
-                                checked = src.enabled,
+                                checked = isActiveFetch || src.enabled,
                                 onCheckedChange = { onToggleEnabled(src, it) },
                                 modifier = Modifier.testTag("source_switch_${src.id}")
                             )
                         }
-                        val isActiveFetch = src.id == activeFetchSourceId
+                        val waveLabel = when (waveStatus?.storageState) {
+                            SourceCursorStorageState.EXHAUSTED ->
+                                if (isEn) "Done (all pages fetched)" else "Selesai (semua halaman habis)"
+                            SourceCursorStorageState.PAGINATION_LOOP ->
+                                if (isEn) "Pagination loop detected" else "Loop paginasi terdeteksi"
+                            SourceCursorStorageState.TRANSIENT_FAILURE ->
+                                if (isEn) "Temporary failure · resumes p. $resumePageNum" else "Gagal sementara · lanjut Hal. $resumePageNum"
+                            SourceCursorStorageState.CURSOR_INVALID ->
+                                "Cursor tidak dapat dibaca" + if (!waveStatus.cursorInvalidReason.isNullOrBlank()) ": ${waveStatus.cursorInvalidReason}" else ""
+                            SourceCursorStorageState.UNSUPPORTED ->
+                                if (isEn) "Pagination unsupported" else "Paginasi tidak didukung"
+                            SourceCursorStorageState.READY, null -> when {
+                                resumePageNum > 1 ->
+                                    if (isEn) "Resume position: Page $resumePageNum" else "Posisi gelombang: lanjut Hal. $resumePageNum"
+                                else ->
+                                    if (isEn) "Ready from Page 1" else "Siap mulai dari Hal. 1"
+                            }
+                        }
+                        val waveColor = when (waveStatus?.storageState) {
+                            SourceCursorStorageState.CURSOR_INVALID,
+                            SourceCursorStorageState.PAGINATION_LOOP -> MaterialTheme.colorScheme.error
+                            SourceCursorStorageState.EXHAUSTED -> MaterialTheme.colorScheme.onSurfaceVariant
+                            else -> if (resumePageNum > 1) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            FilterChip(
-                                selected = isActiveFetch,
-                                onClick = { if (!isActiveFetch) onSelectActiveFetchSource(src.id) },
-                                shape = RoundedCornerShape(50.dp),
-                                label = {
-                                    Text(
-                                        text = if (isActiveFetch) "Aktif untuk Fetch" else "Jadikan Default Fetch",
-                                        style = MaterialTheme.typography.labelSmall
-                                    )
-                                },
+                            Text(
+                                text = waveLabel,
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                                color = waveColor,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier
-                                    .heightIn(min = 48.dp)
-                                    .testTag("source_set_active_${src.id}")
+                                    .weight(1f)
+                                    .testTag("source_page_status_${src.id}")
                             )
-                        }
-                        if (hasNonDefaultCursor && waveStatus != null) {
-                            val waveLabel = when (waveStatus.storageState) {
-                                SourceCursorStorageState.EXHAUSTED -> "Selesai (semua halaman habis)"
-                                SourceCursorStorageState.PAGINATION_LOOP -> "Loop paginasi terdeteksi"
-                                SourceCursorStorageState.TRANSIENT_FAILURE -> "Gagal sementara"
-                                SourceCursorStorageState.CURSOR_INVALID ->
-                                    "Cursor tidak dapat dibaca" + if (waveStatus.cursorInvalidReason.isNotBlank()) ": ${waveStatus.cursorInvalidReason}" else ""
-                                SourceCursorStorageState.UNSUPPORTED -> "Paginasi tidak didukung"
-                                SourceCursorStorageState.READY ->
-                                    "Posisi gelombang: ${waveStatus.cursor?.displayPageLabel() ?: "Hal. 1"}"
-                            }
-                            val waveColor = when (waveStatus.storageState) {
-                                SourceCursorStorageState.CURSOR_INVALID,
-                                SourceCursorStorageState.PAGINATION_LOOP -> MaterialTheme.colorScheme.error
-                                SourceCursorStorageState.EXHAUSTED -> MaterialTheme.colorScheme.onSurfaceVariant
-                                else -> MaterialTheme.colorScheme.primary
-                            }
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(
-                                    text = waveLabel,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = waveColor,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f)
-                                )
+                            if (hasNonDefaultCursor) {
                                 TextButton(
                                     onClick = { onResetSourcePagination(src.id, selectedGenre) },
                                     modifier = Modifier
