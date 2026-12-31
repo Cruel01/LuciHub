@@ -22,6 +22,22 @@ data class TitleMatchScore(
     val relatedThemeLabel: String = ""
 )
 
+class PreparedSearchText internal constructor(
+    val raw: String,
+    val norm: String,
+    val tokens: List<String>,
+    val distinctiveWords: List<String>,
+    val distinctiveStems: List<String>,
+    val sortedUniqueBigrams: IntArray
+)
+
+class PreparedSearchQuery internal constructor(
+    val original: PreparedSearchText,
+    val allVariants: List<PreparedSearchText>,
+    val directVariants: List<PreparedSearchText>,
+    val activeRelatedThemes: List<Pair<String, String>>
+)
+
 object TitleMatchHelper {
     private val stopWords = setOf(
         "the", "a", "an", "of", "to", "in", "on", "at", "for", "with", "by", "from", "as",
@@ -34,11 +50,28 @@ object TitleMatchHelper {
         "yang", "dan", "di", "ke", "dari", "ini", "itu", "si", "sang", "aku", "kamu", "dengan", "untuk"
     )
 
+    private fun splitNormalizedTokens(norm: String): List<String> {
+        if (norm.isEmpty()) return emptyList()
+        val firstSpace = norm.indexOf(' ')
+        if (firstSpace < 0) return listOf(norm)
+        val out = ArrayList<String>(6)
+        var start = 0
+        var spaceIdx = firstSpace
+        while (spaceIdx >= 0) {
+            if (spaceIdx > start) {
+                out.add(norm.substring(start, spaceIdx))
+            }
+            start = spaceIdx + 1
+            spaceIdx = norm.indexOf(' ', start)
+        }
+        if (start < norm.length) {
+            out.add(norm.substring(start))
+        }
+        return out
+    }
+
     fun normalizeTokens(text: String): List<String> =
-        normalizeTitleKey(text)
-            .split(" ")
-            .map { it.trim() }
-            .filter { it.isNotBlank() }
+        splitNormalizedTokens(normalizeTitleKey(text))
 
     private fun simpleStem(word: String): String = when {
         word.length > 5 && word.endsWith("ing") -> word.dropLast(3)
@@ -49,14 +82,31 @@ object TitleMatchHelper {
         else -> word
     }
 
+    private fun extractDistinctiveFromTokens(raw: List<String>): List<String> {
+        if (raw.isEmpty()) return emptyList()
+        val filtered = ArrayList<String>(raw.size)
+        for (i in raw.indices) {
+            val w = raw[i]
+            if (w.length >= 2 && w !in stopWords && !filtered.contains(w)) {
+                filtered.add(w)
+            }
+        }
+        if (filtered.isNotEmpty()) return filtered
+        val fallback = ArrayList<String>(raw.size)
+        for (i in raw.indices) {
+            val w = raw[i]
+            if (w.length >= 2 && !fallback.contains(w)) {
+                fallback.add(w)
+            }
+        }
+        return fallback
+    }
+
     /**
      * Returns meaningful words (stopwords removed) in original order.
      */
-    fun extractDistinctiveWords(query: String): List<String> {
-        val raw = normalizeTokens(query)
-        val filtered = raw.filter { it.length >= 2 && it !in stopWords }
-        return if (filtered.isNotEmpty()) filtered.distinct() else raw.filter { it.length >= 2 }.distinct()
-    }
+    fun extractDistinctiveWords(query: String): List<String> =
+        extractDistinctiveFromTokens(normalizeTokens(query))
 
     /**
      * Builds compact search phrases to send to scanlation APIs so differing prefixes
@@ -113,70 +163,252 @@ object TitleMatchHelper {
         return out.take(4)
     }
 
-    private fun levenshteinAtMost(a: String, b: String, maxDist: Int = 1): Boolean {
-        if (a == b) return true
-        if (kotlin.math.abs(a.length - b.length) > maxDist) return false
-        var prev = IntArray(b.length + 1) { it }
-        var curr = IntArray(b.length + 1)
-        for (i in 1..a.length) {
-            curr[0] = i
-            var rowMin = curr[0]
-            for (j in 1..b.length) {
-                val cost = if (a[i - 1] == b[j - 1]) 0 else 1
-                curr[j] = minOf(
-                    curr[j - 1] + 1,
-                    prev[j] + 1,
-                    prev[j - 1] + cost
-                )
-                if (curr[j] < rowMin) rowMin = curr[j]
-            }
-            if (rowMin > maxDist) return false
-            val tmp = prev
-            prev = curr
-            curr = tmp
+    private fun buildSortedUniqueBigrams(norm: String): IntArray {
+        val n = norm.length
+        if (n < 2) return IntArray(0)
+        val buf = IntArray(n - 1)
+        for (i in 0 until n - 1) {
+            buf[i] = (norm[i].code shl 16) or norm[i + 1].code
         }
-        return prev[b.length] <= maxDist
+        java.util.Arrays.sort(buf)
+        var uniqueCount = 0
+        for (i in buf.indices) {
+            if (i == 0 || buf[i] != buf[i - 1]) {
+                buf[uniqueCount++] = buf[i]
+            }
+        }
+        return if (uniqueCount == buf.size) buf else buf.copyOf(uniqueCount)
     }
 
-    private fun tokenMatches(qToken: String, candidateTokens: List<String>, candidateStems: Set<String>): Boolean {
-        val qStem = simpleStem(qToken)
-        if (qStem in candidateStems || qToken in candidateTokens) return true
-        if (qToken.length >= 4 && candidateTokens.any { it.length >= 4 && (it.contains(qToken) || qToken.contains(it)) }) return true
-        if (qToken.length >= 5 && candidateTokens.any { it.length >= 5 && levenshteinAtMost(qToken, it, 1) }) return true
+    private fun bigramDiceSorted(normA: String, bigramsA: IntArray, normB: String, bigramsB: IntArray): Double {
+        if (normA.length < 2 || normB.length < 2) return if (normA == normB) 1.0 else 0.0
+        var i = 0
+        var j = 0
+        var inter = 0
+        val lenA = bigramsA.size
+        val lenB = bigramsB.size
+        while (i < lenA && j < lenB) {
+            val va = bigramsA[i]
+            val vb = bigramsB[j]
+            when {
+                va == vb -> {
+                    inter++
+                    i++
+                    j++
+                }
+                va < vb -> i++
+                else -> j++
+            }
+        }
+        return (2.0 * inter) / (lenA + lenB).coerceAtLeast(1)
+    }
+
+    private fun prepareText(raw: String): PreparedSearchText {
+        val norm = normalizeTitleKey(raw)
+        if (norm.isEmpty()) {
+            return PreparedSearchText(raw, "", emptyList(), emptyList(), emptyList(), IntArray(0))
+        }
+        val tokens = splitNormalizedTokens(norm)
+        val distinctive = extractDistinctiveFromTokens(tokens)
+        val stems = if (distinctive.isEmpty()) emptyList() else ArrayList<String>(distinctive.size).apply {
+            for (i in distinctive.indices) add(simpleStem(distinctive[i]))
+        }
+        val bigrams = buildSortedUniqueBigrams(norm)
+        return PreparedSearchText(raw, norm, tokens, distinctive, stems, bigrams)
+    }
+
+    /**
+     * Pre-computes normalized query, distinctive tokens, stems, packed character bigrams,
+     * and filtered variants/themes ONCE so scoring hundreds/thousands of candidates avoids
+     * redundant allocations and repeated normalizations.
+     */
+    fun prepareQuery(
+        originalQuery: String,
+        expandedVariants: List<String> = emptyList(),
+        relatedThemes: List<String> = emptyList()
+    ): PreparedSearchQuery {
+        val orig = prepareText(originalQuery)
+        val relatedNormSet = if (relatedThemes.isEmpty()) {
+            emptySet()
+        } else {
+            HashSet<String>(relatedThemes.size * 2).apply {
+                for (i in relatedThemes.indices) {
+                    val nk = normalizeTitleKey(relatedThemes[i])
+                    if (nk.isNotBlank()) add(nk)
+                }
+            }
+        }
+        val allVariants = if (expandedVariants.isEmpty()) {
+            emptyList()
+        } else {
+            ArrayList<PreparedSearchText>(expandedVariants.size).apply {
+                for (i in expandedVariants.indices) add(prepareText(expandedVariants[i]))
+            }
+        }
+        val directVariants = if (allVariants.isEmpty()) {
+            emptyList()
+        } else {
+            ArrayList<PreparedSearchText>(allVariants.size).apply {
+                for (i in allVariants.indices) {
+                    val v = allVariants[i]
+                    if (v.norm != orig.norm && v.norm !in relatedNormSet) {
+                        add(v)
+                    }
+                }
+            }
+        }
+        val activeRelated = if (relatedThemes.isEmpty()) {
+            emptyList()
+        } else {
+            ArrayList<Pair<String, String>>(relatedThemes.size).apply {
+                for (i in relatedThemes.indices) {
+                    val trimmed = relatedThemes[i].trim()
+                    if (trimmed.length >= 3) {
+                        val nt = normalizeTitleKey(trimmed)
+                        if (nt.length >= 3 && nt != orig.norm) {
+                            add(trimmed to nt)
+                        }
+                    }
+                }
+            }
+        }
+        return PreparedSearchQuery(
+            original = orig,
+            allVariants = allVariants,
+            directVariants = directVariants,
+            activeRelatedThemes = activeRelated
+        )
+    }
+
+    private fun levenshteinAtMost1(a: String, b: String): Boolean {
+        if (a == b) return true
+        val la = a.length
+        val lb = b.length
+        if (kotlin.math.abs(la - lb) > 1) return false
+        if (la == lb) {
+            var diffs = 0
+            for (i in 0 until la) {
+                if (a[i] != b[i]) {
+                    diffs++
+                    if (diffs > 1) return false
+                }
+            }
+            return true
+        }
+        val shorter = if (la < lb) a else b
+        val longer = if (la < lb) b else a
+        var i = 0
+        var j = 0
+        var skipped = false
+        while (i < shorter.length && j < longer.length) {
+            if (shorter[i] == longer[j]) {
+                i++
+                j++
+            } else {
+                if (skipped) return false
+                skipped = true
+                j++
+            }
+        }
+        return true
+    }
+
+    private fun tokenMatchesPrepared(
+        qToken: String,
+        qStem: String,
+        candidateTokens: List<String>,
+        candidateStems: List<String>
+    ): Boolean {
+        for (i in candidateStems.indices) {
+            if (candidateStems[i] == qStem || candidateTokens[i] == qToken) return true
+        }
+        if (qToken.length >= 4) {
+            for (i in candidateTokens.indices) {
+                val ct = candidateTokens[i]
+                if (ct.length >= 4 && (ct.contains(qToken) || qToken.contains(ct))) return true
+            }
+        }
+        if (qToken.length >= 5) {
+            for (i in candidateTokens.indices) {
+                val ct = candidateTokens[i]
+                if (ct.length >= 5 && levenshteinAtMost1(qToken, ct)) return true
+            }
+        }
         return false
     }
 
-    private fun bigramDice(a: String, b: String): Double {
-        if (a.length < 2 || b.length < 2) return if (a == b) 1.0 else 0.0
-        val setA = a.windowed(2).toSet()
-        val setB = b.windowed(2).toSet()
-        val inter = setA.intersect(setB).size.toDouble()
-        return (2.0 * inter) / (setA.size + setB.size).coerceAtLeast(1)
+    private class LazyTarget(val raw: String, val norm: String) {
+        private var prepared: Boolean = false
+        var tokens: List<String> = emptyList()
+            private set
+        var distinctiveWords: List<String> = emptyList()
+            private set
+        var stems: List<String> = emptyList()
+            private set
+        var bigrams: IntArray = IntArray(0)
+            private set
+
+        fun ensurePrepared() {
+            if (prepared) return
+            prepared = true
+            if (norm.isEmpty()) return
+            tokens = splitNormalizedTokens(norm)
+            distinctiveWords = extractDistinctiveFromTokens(tokens)
+            stems = if (tokens.isEmpty()) emptyList() else ArrayList<String>(tokens.size).apply {
+                for (i in tokens.indices) add(simpleStem(tokens[i]))
+            }
+            bigrams = buildSortedUniqueBigrams(norm)
+        }
     }
 
-    private fun scoreSinglePair(query: String, target: String): Pair<Double, List<String>> {
-        val normQ = normalizeTitleKey(query)
-        val normT = normalizeTitleKey(target)
+    private fun scoreSinglePairPrepared(
+        query: PreparedSearchText,
+        target: LazyTarget,
+        collectMatchedWords: Boolean
+    ): Pair<Double, List<String>> {
+        val normQ = query.norm
+        val normT = target.norm
         if (normQ.isBlank() || normT.isBlank()) return 0.0 to emptyList()
-        if (normQ == normT) return 1.0 to extractDistinctiveWords(query)
+        if (normQ == normT) {
+            return 1.0 to if (collectMatchedWords) query.distinctiveWords else emptyList()
+        }
         if (normT.contains(normQ) && normQ.length >= 4) {
-            return (0.90 + (normQ.length.toDouble() / normT.length.coerceAtLeast(1)) * 0.08).coerceAtMost(0.97) to
-                extractDistinctiveWords(query)
+            val s = (0.90 + (normQ.length.toDouble() / normT.length.coerceAtLeast(1)) * 0.08).coerceAtMost(0.97)
+            return s to if (collectMatchedWords) query.distinctiveWords else emptyList()
         }
         if (normQ.contains(normT) && normT.length >= 5) {
-            return 0.84 to extractDistinctiveWords(target)
+            return if (collectMatchedWords) {
+                target.ensurePrepared()
+                0.84 to target.distinctiveWords
+            } else {
+                0.84 to emptyList()
+            }
         }
 
-        val qWords = extractDistinctiveWords(query)
-        val tTokens = normalizeTokens(target)
-        val tStems = tTokens.map(::simpleStem).toSet()
-        if (qWords.isEmpty() || tTokens.isEmpty()) return 0.0 to emptyList()
+        val qWords = query.distinctiveWords
+        if (qWords.isEmpty()) return 0.0 to emptyList()
+        target.ensurePrepared()
+        val tTokens = target.tokens
+        if (tTokens.isEmpty()) return 0.0 to emptyList()
+        val tStems = target.stems
+        val qStems = query.distinctiveStems
 
-        val matchedWords = qWords.filter { tokenMatches(it, tTokens, tStems) }
-        val coverage = matchedWords.size.toDouble() / qWords.size.toDouble()
-        val dice = bigramDice(normQ, normT)
+        var matchedCount = 0
+        var matchedList: ArrayList<String>? = null
+        for (i in qWords.indices) {
+            val qw = qWords[i]
+            if (tokenMatchesPrepared(qw, qStems[i], tTokens, tStems)) {
+                matchedCount++
+                if (collectMatchedWords) {
+                    if (matchedList == null) matchedList = ArrayList(qWords.size)
+                    matchedList.add(qw)
+                }
+            }
+        }
+        val coverage = matchedCount.toDouble() / qWords.size.toDouble()
+        val dice = bigramDiceSorted(normQ, query.sortedUniqueBigrams, normT, target.bigrams)
         val combined = (coverage * 0.72) + (dice * 0.28)
-        return combined to matchedWords
+        return combined to (matchedList ?: emptyList())
     }
 
     fun scoreCandidate(
@@ -187,72 +419,96 @@ object TitleMatchHelper {
         synopsis: String = "",
         rawTags: List<String> = emptyList(),
         relatedThemes: List<String> = emptyList()
+    ): TitleMatchScore = scoreCandidate(
+        preparedQuery = prepareQuery(originalQuery, expandedVariants, relatedThemes),
+        candidateTitle = candidateTitle,
+        altTitles = altTitles,
+        synopsis = synopsis,
+        rawTags = rawTags
+    )
+
+    /**
+     * High-throughput overload sharing a [PreparedSearchQuery] across all candidates in a search.
+     * Preserves identical scoring, tiering, and badge labels as the uncached [scoreCandidate].
+     */
+    fun scoreCandidate(
+        preparedQuery: PreparedSearchQuery,
+        candidateTitle: String,
+        altTitles: List<String> = emptyList(),
+        synopsis: String = "",
+        rawTags: List<String> = emptyList()
     ): TitleMatchScore {
-        val normOrig = normalizeTitleKey(originalQuery)
+        val orig = preparedQuery.original
+        val normOrig = orig.norm
         val normTitle = normalizeTitleKey(candidateTitle)
         if (normOrig.isBlank() || normTitle.isBlank()) {
             return TitleMatchScore(0.0, MatchKind.FUZZY, "", "Dari Sumber", MatchTier.OTHER_SOURCE)
         }
-
-        val lowerSyn = synopsis.lowercase()
-        val lowerTags = rawTags.map { it.trim().lowercase() }.filter { it.isNotBlank() }
 
         // 1. Exact or strong substring match on primary title
         if (normTitle == normOrig) {
             return TitleMatchScore(1.0, MatchKind.EXACT, candidateTitle, "Cocok Persis", MatchTier.DIRECT)
         }
         if (normTitle.contains(normOrig) && normOrig.length >= 4) {
-            return TitleMatchScore(0.95, MatchKind.EXACT, originalQuery.trim(), "Cocok Persis", MatchTier.DIRECT)
+            return TitleMatchScore(0.95, MatchKind.EXACT, orig.raw.trim(), "Cocok Persis", MatchTier.DIRECT)
         }
 
         // 2. Match against candidate's real altTitles
         var bestAliasScore = 0.0
         var bestAliasTerm = ""
-        altTitles.forEach { alt ->
-            val (s, _) = scoreSinglePair(originalQuery, alt)
-            if (s > bestAliasScore) {
-                bestAliasScore = s
-                bestAliasTerm = alt
-            }
-            expandedVariants.forEach { variant ->
-                val (vs, _) = scoreSinglePair(variant, alt)
-                if (vs > bestAliasScore) {
-                    bestAliasScore = vs
+        var altNormsCache: ArrayList<String>? = null
+        if (altTitles.isNotEmpty()) {
+            altNormsCache = if (preparedQuery.activeRelatedThemes.isNotEmpty()) ArrayList(altTitles.size) else null
+            for (i in altTitles.indices) {
+                val alt = altTitles[i]
+                val altNorm = normalizeTitleKey(alt)
+                altNormsCache?.add(altNorm)
+                if (altNorm.isBlank()) continue
+                val lazyAlt = LazyTarget(alt, altNorm)
+                val (s, _) = scoreSinglePairPrepared(orig, lazyAlt, collectMatchedWords = false)
+                if (s > bestAliasScore) {
+                    bestAliasScore = s
                     bestAliasTerm = alt
                 }
-            }
-        }
-        if (bestAliasScore >= 0.72) {
-            val shortAlias = bestAliasTerm.take(36)
-            return TitleMatchScore(
-                score = (bestAliasScore * 0.94).coerceIn(0.76, 0.94),
-                kind = MatchKind.ALIAS,
-                matchedTerm = shortAlias,
-                badgeLabel = "Alias · $shortAlias",
-                tier = MatchTier.DIRECT
-            )
-        }
-
-        // 3. Match primary title against AI-expanded direct title variants (excluding related tropes)
-        val relatedNormSet = relatedThemes.map(::normalizeTitleKey).filter { it.isNotBlank() }.toSet()
-        var bestVariantScore = 0.0
-        var bestVariantTerm = ""
-        expandedVariants
-            .filter {
-                val vk = normalizeTitleKey(it)
-                vk != normOrig && vk !in relatedNormSet
-            }
-            .forEach { variant ->
-                val (vs, matched) = scoreSinglePair(variant, candidateTitle)
-                if (vs > bestVariantScore) {
-                    bestVariantScore = vs
-                    bestVariantTerm = if (matched.isNotEmpty() && vs < 0.88) {
-                        matched.take(3).joinToString(" ")
-                    } else {
-                        variant
+                val variants = preparedQuery.allVariants
+                for (j in variants.indices) {
+                    val (vs, _) = scoreSinglePairPrepared(variants[j], lazyAlt, collectMatchedWords = false)
+                    if (vs > bestAliasScore) {
+                        bestAliasScore = vs
+                        bestAliasTerm = alt
                     }
                 }
             }
+            if (bestAliasScore >= 0.72) {
+                val shortAlias = bestAliasTerm.take(36)
+                return TitleMatchScore(
+                    score = (bestAliasScore * 0.94).coerceIn(0.76, 0.94),
+                    kind = MatchKind.ALIAS,
+                    matchedTerm = shortAlias,
+                    badgeLabel = "Alias · $shortAlias",
+                    tier = MatchTier.DIRECT
+                )
+            }
+        }
+
+        val lazyTitle = LazyTarget(candidateTitle, normTitle)
+
+        // 3. Match primary title against AI-expanded direct title variants (excluding related tropes)
+        var bestVariantScore = 0.0
+        var bestVariantTerm = ""
+        val directVariants = preparedQuery.directVariants
+        for (i in directVariants.indices) {
+            val variant = directVariants[i]
+            val (vs, matched) = scoreSinglePairPrepared(variant, lazyTitle, collectMatchedWords = true)
+            if (vs > bestVariantScore) {
+                bestVariantScore = vs
+                bestVariantTerm = if (matched.isNotEmpty() && vs < 0.88) {
+                    matched.take(3).joinToString(" ")
+                } else {
+                    variant.raw
+                }
+            }
+        }
         if (bestVariantScore >= 0.70) {
             val label = if (bestVariantScore >= 0.86) "Alias Terjemahan" else "Mirip · \"${bestVariantTerm.take(28)}\""
             return TitleMatchScore(
@@ -265,8 +521,8 @@ object TitleMatchHelper {
         }
 
         // 4. Token-level fuzzy match against original query directly
-        val (directScore, matchedWords) = scoreSinglePair(originalQuery, candidateTitle)
-        if (directScore >= 0.42 || (matchedWords.size >= 2)) {
+        val (directScore, matchedWords) = scoreSinglePairPrepared(orig, lazyTitle, collectMatchedWords = true)
+        if (directScore >= 0.42 || matchedWords.size >= 2) {
             val boosted = if (matchedWords.size >= 2) maxOf(directScore, 0.62) else directScore
             val term = matchedWords.take(3).joinToString(" ")
             return TitleMatchScore(
@@ -279,17 +535,52 @@ object TitleMatchHelper {
         }
 
         // 5. Direct tag match for explicit genre/theme queries (synopsis alone is NOT enough for DIRECT/RELATED!)
-        val origWords = extractDistinctiveWords(originalQuery)
-        if (origWords.isNotEmpty()) {
-            val matchedTag = lowerTags.firstOrNull { tag ->
-                tag.contains(normOrig) || origWords.all { w -> w.length >= 4 && tag.contains(w) }
+        var lowerTagsCache: List<String>? = null
+        fun getLowerTags(): List<String> {
+            lowerTagsCache?.let { return it }
+            val built = if (rawTags.isEmpty()) {
+                emptyList()
+            } else {
+                ArrayList<String>(rawTags.size).apply {
+                    for (i in rawTags.indices) {
+                        val lt = rawTags[i].trim().lowercase()
+                        if (lt.isNotBlank()) add(lt)
+                    }
+                }
+            }
+            lowerTagsCache = built
+            return built
+        }
+
+        val origWords = orig.distinctiveWords
+        if (origWords.isNotEmpty() && rawTags.isNotEmpty()) {
+            val lowerTags = getLowerTags()
+            var matchedTag: String? = null
+            for (i in lowerTags.indices) {
+                val tag = lowerTags[i]
+                if (tag.contains(normOrig)) {
+                    matchedTag = tag
+                    break
+                }
+                var allLongMatch = true
+                for (j in origWords.indices) {
+                    val w = origWords[j]
+                    if (w.length < 4 || !tag.contains(w)) {
+                        allLongMatch = false
+                        break
+                    }
+                }
+                if (allLongMatch) {
+                    matchedTag = tag
+                    break
+                }
             }
             if (matchedTag != null) {
                 val label = matchedTag.replaceFirstChar { it.uppercase() }.take(24)
                 return TitleMatchScore(
                     score = 0.68,
                     kind = MatchKind.FUZZY,
-                    matchedTerm = originalQuery.trim(),
+                    matchedTerm = orig.raw.trim(),
                     badgeLabel = "Cocok Tema · $label",
                     tier = MatchTier.DIRECT
                 )
@@ -309,28 +600,42 @@ object TitleMatchHelper {
         }
 
         // 7. Category 2: Related Theme / Trope discovery (e.g. regression when user searched reincarnation)
-        val candidateTropeHaystack = buildString {
-            append(normTitle).append(' ')
-            append(altTitles.joinToString(" ") { normalizeTitleKey(it) }).append(' ')
-            append(lowerTags.joinToString(" "))
-        }
-        val matchedTheme = relatedThemes
-            .map { it.trim() }
-            .filter { it.length >= 3 && normalizeTitleKey(it) != normOrig }
-            .firstOrNull { theme ->
-                val normTheme = normalizeTitleKey(theme)
-                normTheme.length >= 3 && candidateTropeHaystack.contains(normTheme)
+        val activeThemes = preparedQuery.activeRelatedThemes
+        if (activeThemes.isNotEmpty()) {
+            val lowerTags = getLowerTags()
+            val candidateTropeHaystack = buildString {
+                append(normTitle)
+                if (altNormsCache != null && altNormsCache.isNotEmpty()) {
+                    for (i in altNormsCache.indices) {
+                        val an = altNormsCache[i]
+                        if (an.isNotEmpty()) append(' ').append(an)
+                    }
+                }
+                if (lowerTags.isNotEmpty()) {
+                    for (i in lowerTags.indices) {
+                        append(' ').append(lowerTags[i])
+                    }
+                }
             }
-        if (matchedTheme != null) {
-            val pretty = matchedTheme.replaceFirstChar { it.uppercase() }.take(24)
-            return TitleMatchScore(
-                score = 0.45,
-                kind = MatchKind.RELATED_THEME,
-                matchedTerm = pretty,
-                badgeLabel = "Terkait Tema · $pretty",
-                tier = MatchTier.RELATED,
-                relatedThemeLabel = pretty
-            )
+            var matchedThemeRaw: String? = null
+            for (i in activeThemes.indices) {
+                val (rawTheme, normTheme) = activeThemes[i]
+                if (candidateTropeHaystack.contains(normTheme)) {
+                    matchedThemeRaw = rawTheme
+                    break
+                }
+            }
+            if (matchedThemeRaw != null) {
+                val pretty = matchedThemeRaw.replaceFirstChar { it.uppercase() }.take(24)
+                return TitleMatchScore(
+                    score = 0.45,
+                    kind = MatchKind.RELATED_THEME,
+                    matchedTerm = pretty,
+                    badgeLabel = "Terkait Tema · $pretty",
+                    tier = MatchTier.RELATED,
+                    relatedThemeLabel = pretty
+                )
+            }
         }
 
         // 8. Do NOT return unrelated/synopsis-only candidates ("Hasil Lainnya" removed)
@@ -356,14 +661,35 @@ object TitleMatchHelper {
     ): Boolean {
         val clean = query.trim()
         if (clean.isBlank()) return true
-        if (title.contains(clean, ignoreCase = true) ||
-            author.contains(clean, ignoreCase = true) ||
-            synopsis.contains(clean, ignoreCase = true) ||
-            altTitles.any { it.contains(clean, ignoreCase = true) }
+        return matchesLocalSmartQuery(
+            preparedQuery = prepareQuery(clean),
+            cleanQuery = clean,
+            title = title,
+            altTitles = altTitles,
+            author = author,
+            synopsis = synopsis
+        )
+    }
+
+    /**
+     * Fast overload reusing a [PreparedSearchQuery] across all items in the local library filter.
+     */
+    fun matchesLocalSmartQuery(
+        preparedQuery: PreparedSearchQuery,
+        cleanQuery: String,
+        title: String,
+        altTitles: List<String>,
+        author: String,
+        synopsis: String
+    ): Boolean {
+        if (cleanQuery.isBlank()) return true
+        if (title.contains(cleanQuery, ignoreCase = true) ||
+            author.contains(cleanQuery, ignoreCase = true) ||
+            synopsis.contains(cleanQuery, ignoreCase = true) ||
+            altTitles.any { it.contains(cleanQuery, ignoreCase = true) }
         ) return true
         val score = scoreCandidate(
-            originalQuery = clean,
-            expandedVariants = emptyList(),
+            preparedQuery = preparedQuery,
             candidateTitle = title,
             altTitles = altTitles,
             synopsis = synopsis

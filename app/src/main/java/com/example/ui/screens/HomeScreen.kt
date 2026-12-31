@@ -146,16 +146,12 @@ fun HomeScreen(
         }
     }
 
-    // Storefront curation lists
+    // Storefront curation lists (bounded Top-K selection avoids full O(N log N) library sort)
     val trendingList = remember(state.library) {
-        state.library.sortedWith(
-            compareByDescending<ManhwaItem> { if (it.favorite) 1 else 0 }
-                .thenByDescending { it.rating }
-                .thenByDescending { it.totalChapters }
-        ).take(10)
+        com.example.data.model.selectTopTrending(state.library, limit = 10)
     }
     val latestUpdatesList = remember(state.library) {
-        state.library.sortedByDescending { it.effectiveUpdatedMillis() }.take(8)
+        com.example.data.model.selectTopLatestUpdates(state.library, limit = 8)
     }
 
     Box(

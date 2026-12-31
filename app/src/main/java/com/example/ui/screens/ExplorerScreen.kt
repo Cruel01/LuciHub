@@ -235,9 +235,12 @@ fun ExplorerScreen(
         state.selectedSourceFilters,
         state.selectedGenreFilters
     ) {
+        val cleanQuery = state.searchQuery.trim()
+        val preparedQuery = if (cleanQuery.isBlank()) null else TitleMatchHelper.prepareQuery(cleanQuery)
         state.library.filter { item ->
-            val matchesQuery = TitleMatchHelper.matchesLocalSmartQuery(
-                query = state.searchQuery,
+            val matchesQuery = preparedQuery == null || TitleMatchHelper.matchesLocalSmartQuery(
+                preparedQuery = preparedQuery,
+                cleanQuery = cleanQuery,
                 title = item.title,
                 altTitles = item.altTitles,
                 author = item.author,

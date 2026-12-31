@@ -347,9 +347,11 @@ class AndroidHeadlessWebViewProvider(
                                 view: WebView?,
                                 detail: RenderProcessGoneDetail?
                             ): Boolean {
+                                val didCrash = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) detail?.didCrash() else null
+                                val priority = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) detail?.rendererPriorityAtExit() else null
                                 android.util.Log.w(
                                     "HeadlessWebView",
-                                    "Renderer process gone (didCrash=${detail?.didCrash()}, priority=${detail?.rendererPriorityAtExit()})"
+                                    "Renderer process gone (didCrash=$didCrash, priority=$priority)"
                                 )
                                 rendererDead = true
                                 activeSignal?.let { sig ->

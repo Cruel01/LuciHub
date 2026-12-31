@@ -9,7 +9,6 @@ import com.example.data.model.FetchFailureCategory
 import com.example.data.model.ManhwaSource
 import com.example.data.model.ManhwaStatus
 import com.example.data.model.PageStatus
-import com.example.data.model.TitleMatchHelper
 import com.example.data.model.normalizeTitleKey
 import com.example.data.network.FetchedManhwaDraft
 import com.example.data.network.MangaRouteParser
@@ -89,13 +88,22 @@ class VerifiedFetcherBrowseHandler(
     }
 }
 
+private val canonicalGenreLookup: Map<String, String> =
+    CanonicalGenres.ALL.associateBy { it.lowercase() }
+
 private fun normalizeBrowseGenres(raw: List<String>): List<String> {
-    val canonicalLookup = CanonicalGenres.ALL.associateBy { it.lowercase() }
-    return raw.mapNotNull { item ->
-        val trimmed = item.trim()
-        if (trimmed.isBlank()) null
-        else canonicalLookup[trimmed.lowercase()] ?: trimmed.replaceFirstChar { it.uppercase() }
-    }.distinctBy { it.lowercase() }
+    if (raw.isEmpty()) return emptyList()
+    val out = ArrayList<String>(raw.size)
+    val seenLower = HashSet<String>(raw.size * 2)
+    for (i in raw.indices) {
+        val trimmed = raw[i].trim()
+        if (trimmed.isBlank()) continue
+        val lower = trimmed.lowercase()
+        if (seenLower.add(lower)) {
+            out.add(canonicalGenreLookup[lower] ?: trimmed.replaceFirstChar { it.uppercase() })
+        }
+    }
+    return out
 }
 
 internal fun applyLocalBrowseFilters(
@@ -276,26 +284,37 @@ object CatalogWorkDeduplicator {
     internal fun variantIdentityTitle(variant: CatalogSourceVariant): String =
         variant.canonicalUrl.substringAfterLast('/').replace('-', ' ').replace('_', ' ')
 
-    private fun computeConfidence(
-        aTitle: String,
-        aAlts: List<String>,
-        aAuthor: String,
+    private fun extractNormalizedNames(primaryTitle: String, altTitles: List<String>): Set<String> {
+        val names = LinkedHashSet<String>((1 + altTitles.size) * 2)
+        val pNorm = normalizeTitleKey(primaryTitle)
+        if (pNorm.length >= 3) names.add(pNorm)
+        for (i in altTitles.indices) {
+            val aNorm = normalizeTitleKey(altTitles[i])
+            if (aNorm.length >= 3) names.add(aNorm)
+        }
+        return names
+    }
+
+    private fun extractGenreLowerSet(rawTags: List<String>): Set<String> {
+        if (rawTags.isEmpty()) return emptySet()
+        val normalized = normalizeBrowseGenres(rawTags)
+        if (normalized.isEmpty()) return emptySet()
+        val out = HashSet<String>(normalized.size * 2)
+        for (i in normalized.indices) {
+            out.add(normalized[i].lowercase())
+        }
+        return out
+    }
+
+    private fun computeConfidencePrepared(
+        aNormAuthor: String,
         aGenres: Set<String>,
-        bTitle: String,
-        bAlts: List<String>,
-        bAuthor: String,
+        bNormAuthor: String,
         bGenres: Set<String>
     ): Double {
-        val aNames = (listOf(aTitle) + aAlts).map(::normalizeTitleKey).filter { it.length >= 3 }.toSet()
-        val bNames = (listOf(bTitle) + bAlts).map(::normalizeTitleKey).filter { it.length >= 3 }.toSet()
-        val exactNameOverlap = aNames.intersect(bNames).isNotEmpty()
-        if (!exactNameOverlap) return 0.0
-
         var score = 0.65
-        val normAuthorA = normalizeTitleKey(aAuthor)
-        val normAuthorB = normalizeTitleKey(bAuthor)
-        if (normAuthorA.isNotBlank() && normAuthorB.isNotBlank()) {
-            if (normAuthorA == normAuthorB) {
+        if (aNormAuthor.isNotBlank() && bNormAuthor.isNotBlank()) {
+            if (aNormAuthor == bNormAuthor) {
                 score += 0.30
             } else {
                 // Conflicting known authors => distinct works even if titles match!
@@ -303,72 +322,138 @@ object CatalogWorkDeduplicator {
             }
         }
         val genreOverlap = if (aGenres.isNotEmpty() && bGenres.isNotEmpty()) {
-            aGenres.intersect(bGenres).size.toDouble() / minOf(aGenres.size, bGenres.size).toDouble()
+            var inter = 0
+            val (smaller, larger) = if (aGenres.size <= bGenres.size) aGenres to bGenres else bGenres to aGenres
+            for (g in smaller) {
+                if (g in larger) inter++
+            }
+            inter.toDouble() / minOf(aGenres.size, bGenres.size).toDouble()
         } else 0.0
         if (genreOverlap >= 0.5) score += 0.25
         else if (aGenres.isEmpty() || bGenres.isEmpty()) score += 0.20
         return score.coerceAtMost(1.0)
     }
 
+    private class GroupAccumulator(
+        val firstPair: Pair<String, CatalogSourceVariant>,
+        val firstTitleNorm: String
+    ) {
+        val entries = ArrayList<Pair<String, CatalogSourceVariant>>(4).apply { add(firstPair) }
+        val sourceIds = HashSet<String>(8).apply { add(firstPair.second.sourceId) }
+        private var cachedAuthor: String? = null
+        private var cachedGenres: Set<String>? = null
+
+        fun repNormAuthor(): String {
+            cachedAuthor?.let { return it }
+            return normalizeTitleKey(firstPair.second.author).also { cachedAuthor = it }
+        }
+
+        fun repGenres(): Set<String> {
+            cachedGenres?.let { return it }
+            return extractGenreLowerSet(firstPair.second.rawTags).also { cachedGenres = it }
+        }
+    }
+
     fun groupVariants(
         items: List<Pair<String, CatalogSourceVariant>>, // (displayTitle, variant)
         category: BrowseCategory
     ): List<CatalogWorkGroup> {
-        val groups = mutableListOf<MutableList<Pair<String, CatalogSourceVariant>>>()
-        val seenSameSource = mutableSetOf<String>()
+        if (items.isEmpty()) return emptyList()
+        val groups = ArrayList<GroupAccumulator>(items.size)
+        val seenSameSource = HashSet<String>(items.size * 2)
+        val nameToGroupIndices = HashMap<String, MutableList<Int>>(items.size * 2)
+        val popSuffixCache = if (category.isPopularityMetric()) "${category.labelId} di " else ""
 
-        items.forEach { pair ->
-            val (title, variant) = pair
+        for (i in items.indices) {
+            val pair = items[i]
+            val title = pair.first
+            val variant = pair.second
+            val vTitleNorm = normalizeTitleKey(title)
             val sameSourceKey = when {
                 variant.externalId.isNotBlank() -> "${variant.sourceId}|ext:${variant.externalId.lowercase()}"
                 variant.canonicalUrl.isNotBlank() -> "${variant.sourceId}|url:${variant.canonicalUrl.lowercase()}"
-                else -> "${variant.sourceId}|t:${normalizeTitleKey(title)}"
+                else -> "${variant.sourceId}|t:$vTitleNorm"
             }
-            if (!seenSameSource.add(sameSourceKey)) return@forEach
+            if (!seenSameSource.add(sameSourceKey)) continue
 
-            val vGenres = normalizeBrowseGenres(variant.rawTags).map { it.lowercase() }.toSet()
-            val matchIdx = groups.indexOfFirst { existingList ->
-                val (repTitle, repVar) = existingList.first()
-                if (existingList.any { it.second.sourceId == variant.sourceId }) return@indexOfFirst false
-                val repGenres = normalizeBrowseGenres(repVar.rawTags).map { it.lowercase() }.toSet()
-                computeConfidence(
-                    aTitle = repTitle,
-                    aAlts = repVar.altTitles,
-                    aAuthor = repVar.author,
-                    aGenres = repGenres,
-                    bTitle = title,
-                    bAlts = variant.altTitles,
-                    bAuthor = variant.author,
-                    bGenres = vGenres
-                ) >= CROSS_SOURCE_MERGE_THRESHOLD
-            }
-            if (matchIdx >= 0) {
-                groups[matchIdx].add(pair)
+            val vNames = if (variant.altTitles.isEmpty()) {
+                if (vTitleNorm.length >= 3) listOf(vTitleNorm) else emptyList()
             } else {
-                groups.add(mutableListOf(pair))
+                extractNormalizedNames(title, variant.altTitles).toList()
+            }
+
+            var bestMatchIdx = Int.MAX_VALUE
+            if (vNames.isNotEmpty()) {
+                var vNormAuthor: String? = null
+                var vGenres: Set<String>? = null
+                for (nIdx in vNames.indices) {
+                    val bucket = nameToGroupIndices[vNames[nIdx]] ?: continue
+                    for (bIdx in bucket.indices) {
+                        val groupIdx = bucket[bIdx]
+                        if (groupIdx >= bestMatchIdx) continue
+                        val acc = groups[groupIdx]
+                        if (variant.sourceId in acc.sourceIds) continue
+                        val authorA = acc.repNormAuthor()
+                        val authorB = vNormAuthor ?: normalizeTitleKey(variant.author).also { vNormAuthor = it }
+                        val genresA = acc.repGenres()
+                        val genresB = vGenres ?: extractGenreLowerSet(variant.rawTags).also { vGenres = it }
+                        if (computeConfidencePrepared(authorA, genresA, authorB, genresB) >= CROSS_SOURCE_MERGE_THRESHOLD) {
+                            bestMatchIdx = groupIdx
+                        }
+                    }
+                }
+            }
+
+            if (bestMatchIdx < groups.size) {
+                val matched = groups[bestMatchIdx]
+                matched.entries.add(pair)
+                matched.sourceIds.add(variant.sourceId)
+            } else {
+                val newIdx = groups.size
+                groups.add(GroupAccumulator(pair, vTitleNorm))
+                for (nIdx in vNames.indices) {
+                    val name = vNames[nIdx]
+                    val list = nameToGroupIndices.getOrPut(name) { ArrayList(2) }
+                    list.add(newIdx)
+                }
             }
         }
 
-        return groups.map { entries ->
-            val repPair = entries.maxByOrNull { (_, v) ->
-                (if (v.coverUrl.isNotBlank()) 40 else 0) +
+        return groups.map { acc ->
+            val entries = acc.entries
+            var repPair = entries[0]
+            var bestMetaScore = -1
+            var verifiedTimestamp = 0L
+            val allVariants = ArrayList<CatalogSourceVariant>(entries.size)
+            for (j in entries.indices) {
+                val entry = entries[j]
+                val v = entry.second
+                allVariants.add(v)
+                val metaScore = (if (v.coverUrl.isNotBlank()) 40 else 0) +
                     (if (v.hasReliableTimestamp) 20 else 0) +
                     (if (v.totalChapters > 0L) 15 else 0) +
                     (if (v.status != ManhwaStatus.UNKNOWN) 10 else 0)
-            } ?: entries.first()
+                if (metaScore > bestMetaScore) {
+                    bestMetaScore = metaScore
+                    repPair = entry
+                }
+                if (v.hasReliableTimestamp && v.updatedAtMillis > verifiedTimestamp) {
+                    verifiedTimestamp = v.updatedAtMillis
+                }
+            }
             val repTitle = repPair.first
             val repVar = repPair.second
-            val verifiedTimestamp = entries.mapNotNull { (_, v) ->
-                v.updatedAtMillis.takeIf { v.hasReliableTimestamp && it > 0L }
-            }.maxOrNull() ?: 0L
-            val allVariants = entries.map { it.second }
-            val normalizedKey = normalizeTitleKey(repTitle).ifBlank { repVar.externalId.ifBlank { repVar.sourceId } }
-            val popLabel = if (category.isPopularityMetric()) {
-                "${category.labelId} di ${repVar.sourceName}"
+            val normalizedKey = (if (repPair === acc.firstPair) acc.firstTitleNorm else normalizeTitleKey(repTitle))
+                .ifBlank { repVar.externalId.ifBlank { repVar.sourceId } }
+            val popLabel = if (popSuffixCache.isNotEmpty()) {
+                popSuffixCache + repVar.sourceName
             } else ""
+            val cleanTitle = repTitle.trim().take(180).takeIf {
+                it.length >= 2 && normalizeTitleKey(it).isNotBlank()
+            } ?: repTitle
             CatalogWorkGroup(
                 groupKey = "${repVar.sourceId}|$normalizedKey|${repVar.externalId.ifBlank { repVar.canonicalUrl.hashCode().toString() }}",
-                title = TitleMatchHelper.mergeAltTitles(repTitle).firstOrNull() ?: repTitle,
+                title = cleanTitle,
                 coverUrl = repVar.coverUrl,
                 coverRefererUrl = repVar.coverRefererUrl,
                 genres = normalizeBrowseGenres(repVar.rawTags).take(4),
@@ -390,34 +475,57 @@ object CatalogWorkDeduplicator {
  * - For popularity categories: interleaves groups per source without comparing disparate raw metrics.
  */
 object CatalogBrowseMergeEngine {
+    private fun interleaveBySource(groups: List<CatalogWorkGroup>): List<CatalogWorkGroup> {
+        if (groups.isEmpty()) return emptyList()
+        val bySource = LinkedHashMap<String, ArrayList<CatalogWorkGroup>>()
+        for (i in groups.indices) {
+            val g = groups[i]
+            val src = g.variants.firstOrNull()?.sourceId.orEmpty()
+            bySource.getOrPut(src) { ArrayList() }.add(g)
+        }
+        val queues = bySource.values.toList()
+        val out = ArrayList<CatalogWorkGroup>(groups.size)
+        var round = 0
+        while (out.size < groups.size) {
+            var progressed = false
+            for (qIdx in queues.indices) {
+                val list = queues[qIdx]
+                if (round < list.size) {
+                    out.add(list[round])
+                    progressed = true
+                }
+            }
+            if (!progressed) break
+            round++
+        }
+        return out
+    }
+
     fun mergeAndOrder(
         groups: List<CatalogWorkGroup>,
         category: BrowseCategory
     ): List<CatalogWorkGroup> {
+        if (groups.isEmpty()) return emptyList()
         if (category.isPopularityMetric()) {
-            val bySource = groups.groupBy { it.variants.firstOrNull()?.sourceId.orEmpty() }
-            val queues = bySource.values.map { ArrayDeque(it) }.toMutableList()
-            val out = mutableListOf<CatalogWorkGroup>()
-            while (queues.any { it.isNotEmpty() }) {
-                queues.forEach { q ->
-                    if (q.isNotEmpty()) out.add(q.removeFirst())
-                }
-            }
-            return out
+            return interleaveBySource(groups)
         }
 
-        val withValidTime = groups
-            .filter { it.orderingVerified && it.updatedAtMillis > 0L }
-            .sortedByDescending { it.updatedAtMillis }
-        val withoutTime = groups.filterNot { it.orderingVerified && it.updatedAtMillis > 0L }
-        val unverifiedBySource = withoutTime.groupBy { it.variants.firstOrNull()?.sourceId.orEmpty() }
-        val unverifiedQueues = unverifiedBySource.values.map { ArrayDeque(it) }.toMutableList()
-        val interleavedUnverified = mutableListOf<CatalogWorkGroup>()
-        while (unverifiedQueues.any { it.isNotEmpty() }) {
-            unverifiedQueues.forEach { q ->
-                if (q.isNotEmpty()) interleavedUnverified.add(q.removeFirst())
+        val withValidTime = ArrayList<CatalogWorkGroup>(groups.size)
+        val withoutTime = ArrayList<CatalogWorkGroup>()
+        for (i in groups.indices) {
+            val g = groups[i]
+            if (g.orderingVerified && g.updatedAtMillis > 0L) {
+                withValidTime.add(g)
+            } else {
+                withoutTime.add(g)
             }
         }
-        return withValidTime + interleavedUnverified
+        withValidTime.sortByDescending { it.updatedAtMillis }
+        if (withoutTime.isEmpty()) return withValidTime
+        val interleavedUnverified = interleaveBySource(withoutTime)
+        val result = ArrayList<CatalogWorkGroup>(withValidTime.size + interleavedUnverified.size)
+        result.addAll(withValidTime)
+        result.addAll(interleavedUnverified)
+        return result
     }
 }

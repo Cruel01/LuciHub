@@ -111,19 +111,19 @@ object SmartSearchCoordinator {
         query: String,
         allScoringVariants: List<String>,
         relatedThemes: List<String>
-    ): List<SmartSearchCandidate> = results.filter { it.success }.flatMap { res ->
-        res.items.mapNotNull { d ->
-            val cleanSyn = cleanSynopsisText(d.synopsis)
-            val match = TitleMatchHelper.scoreCandidate(
-                originalQuery = query,
-                expandedVariants = allScoringVariants,
-                candidateTitle = d.title,
-                altTitles = d.altTitles,
-                synopsis = cleanSyn,
-                rawTags = d.rawTags,
-                relatedThemes = relatedThemes
-            )
-            if (match.score <= 0.0 || match.tier != MatchTier.DIRECT) return@mapNotNull null
+    ): List<SmartSearchCandidate> {
+        val preparedQuery = TitleMatchHelper.prepareQuery(query, allScoringVariants, relatedThemes)
+        return results.filter { it.success }.flatMap { res ->
+            res.items.mapNotNull { d ->
+                val cleanSyn = cleanSynopsisText(d.synopsis)
+                val match = TitleMatchHelper.scoreCandidate(
+                    preparedQuery = preparedQuery,
+                    candidateTitle = d.title,
+                    altTitles = d.altTitles,
+                    synopsis = cleanSyn,
+                    rawTags = d.rawTags
+                )
+                if (match.score <= 0.0 || match.tier != MatchTier.DIRECT) return@mapNotNull null
 
             val savedAliases = TitleMatchHelper.mergeAltTitles(
                 d.title,
@@ -170,6 +170,7 @@ object SmartSearchCoordinator {
                 chapterCountKind = d.chapterCountKind
             )
         }
+    }
     }
 
     fun buildRankedGroups(candidates: List<SmartSearchCandidate>): List<SmartSearchGroup> =

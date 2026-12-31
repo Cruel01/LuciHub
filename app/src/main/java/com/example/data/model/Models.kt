@@ -580,11 +580,123 @@ object AchievementCatalog {
     }
 }
 
-fun normalizeTitleKey(title: String): String =
-    title.lowercase()
-        .replace(Regex("""[^\p{L}\p{M}\p{N}\s]"""), " ")
-        .replace(Regex("""\s+"""), " ")
-        .trim()
+private val badgeNonAlnumRegex = Regex("[^A-Za-z0-9]")
+private val whitespaceRunRegex = Regex("""\s+""")
+private val multiSpaceTabRegex = Regex("""[ \t]{2,}""")
+private val htmlHexEntityRegex = Regex("""&#[xX]([0-9a-fA-F]{1,6});""")
+private val htmlDecEntityRegex = Regex("""&#(\d{1,7});""")
+private val namedHtmlEntities: Array<Pair<String, String>> = arrayOf(
+    "&amp;" to "&",
+    "&lt;" to "<",
+    "&gt;" to ">",
+    "&quot;" to "\"",
+    "&apos;" to "'",
+    "&#39;" to "'",
+    "&#039;" to "'",
+    "&#x27;" to "'",
+    "&#X27;" to "'",
+    "&nbsp;" to " ",
+    "&rsquo;" to "'",
+    "&lsquo;" to "'",
+    "&rdquo;" to "\"",
+    "&ldquo;" to "\"",
+    "&ndash;" to "-",
+    "&mdash;" to "—",
+    "&hellip;" to "..."
+)
+private val genericSiteSloganRegex = Regex(
+    """^(?:read\s+(?:the\s+)?latest\s+(?:manga|manhwa|manhua|comics?|webtoons?)|""" +
+        """read\s+(?:manga|manhwa|manhua|comics?|webtoons?)(?:\s+and\s+(?:manga|manhwa|manhua|comics?|webtoons?))*\s+online(?:\s+for\s+free)?|""" +
+        """read\s+.{0,60}\s+online\s+(?:for\s+free|in\s+high\s+quality|free\s+at)|""" +
+        """discover\s+the\s+best\s+(?:manga|manhwa|manhua|comics?|webtoons?)|""" +
+        """welcome\s+to\s+(?:asura|lua|valir|nyx|vortex|our\s+(?:site|website|comic))|""" +
+        """(?:asura|lua|valir|nyx|vortex)\s*(?:scans?|comics?)\s*[-–|]\s*read\s+)""",
+    RegexOption.IGNORE_CASE
+)
+private val comicMediaWordRegex = Regex("""\b(?:manga|manhwa|manhua|comics?|webtoons?)\b""", RegexOption.IGNORE_CASE)
+private val numericRelativeTimeRegex = Regex(
+    """\b(\d+|an?|one)\s*(sec(?:ond)?s?|min(?:ute)?s?|h(?:ou)?rs?|days?|weeks?|mo(?:nth)?s?|y(?:ea)?rs?|detik|menit|mnt|jam|hari|minggu|bulan|bln|tahun|thn)\s*(?:ago|yang\s+lalu|lalu)\b""",
+    RegexOption.IGNORE_CASE
+)
+private val wordRelativeTimeRegex = Regex(
+    """\b(just\s+now|baru\s+saja|today|hari\s+ini|yesterday|kemarin|last\s+week|minggu\s+lalu|last\s+month|bulan\s+lalu|last\s+year|tahun\s+lalu)\b""",
+    RegexOption.IGNORE_CASE
+)
+private val compactRelativeTimeRegex = Regex("""\b(\d+)\s*([smhdwy])\s*ago\b""", RegexOption.IGNORE_CASE)
+private val bareDurationBadgeRegex = Regex(
+    """\b(\d+)\s*(sec(?:ond)?s?|min(?:ute)?s?|h(?:ou)?rs?|days?|weeks?|mo(?:nth)?s?|y(?:ea)?rs?)\s*$""",
+    RegexOption.IGNORE_CASE
+)
+private val trailingNewBadgeRegex = Regex("""\s+(?:new|baru)\s*$""", RegexOption.IGNORE_CASE)
+private val trailingPunctuationRegex = Regex("""\s*[-–—|·•,:]+\s*$""")
+private val leadingPunctuationRegex = Regex("""^\s*[-–—|·•,:]+\s*""")
+private val multiSpaceTwoPlusRegex = Regex("""\s{2,}""")
+private val htmlTagRegex = Regex("<[^>]*>")
+private val synopsisCutMarkers: Array<Regex> = arrayOf(
+    Regex("\\n\\s*---+[\\s\\S]*$"),
+    Regex("\\n?\\s*\\*\\*\\s*Original\\s+Webtoon[\\s\\S]*$", RegexOption.IGNORE_CASE),
+    Regex("\\n?\\s*\\*\\*\\s*Original\\s+Novel[\\s\\S]*$", RegexOption.IGNORE_CASE),
+    Regex("\\n?\\s*\\*\\*\\s*Official\\s+Translations?[\\s\\S]*$", RegexOption.IGNORE_CASE),
+    Regex("\\n?\\s*\\*\\*\\s*Alt(ernate)?\\s+Titles?[\\s\\S]*$", RegexOption.IGNORE_CASE),
+    Regex("\\n?\\s*\\*\\*\\s*Links?[\\s\\S]*$", RegexOption.IGNORE_CASE),
+    Regex("\\n?\\s*Original\\s+Webtoon\\s*:[\\s\\S]*$", RegexOption.IGNORE_CASE),
+    Regex("\\n?\\s*Official\\s+Translations?\\s*:[\\s\\S]*$", RegexOption.IGNORE_CASE)
+)
+private val markdownLinkRegex = Regex("\\[([^\\]]+)]\\([^)]+\\)")
+private val bareUrlRegex = Regex("https?://\\S+")
+private val markdownDecorationRegex = Regex("[*_`~]+")
+
+fun normalizeTitleKey(title: String): String {
+    if (title.isEmpty()) return ""
+    val len = title.length
+    var hasNonAscii = false
+    for (i in 0 until len) {
+        if (title[i].code >= 128) {
+            hasNonAscii = true
+            break
+        }
+    }
+    val sb = StringBuilder(len)
+    var pendingSpace = false
+    if (!hasNonAscii) {
+        for (i in 0 until len) {
+            val c = title[i]
+            val lowerC = when {
+                c in 'a'..'z' || c in '0'..'9' -> c
+                c in 'A'..'Z' -> (c.code + 32).toChar()
+                else -> {
+                    if (sb.isNotEmpty()) pendingSpace = true
+                    continue
+                }
+            }
+            if (pendingSpace) {
+                sb.append(' ')
+                pendingSpace = false
+            }
+            sb.append(lowerC)
+        }
+    } else {
+        val lower = title.lowercase()
+        var i = 0
+        while (i < lower.length) {
+            val cp = lower.codePointAt(i)
+            val cc = Character.charCount(cp)
+            val type = Character.getType(cp)
+            // Unicode general categories: 1..5 (\p{L}), 6..8 (\p{M}), 9..11 (\p{N})
+            if (type in 1..11) {
+                if (pendingSpace) {
+                    sb.append(' ')
+                    pendingSpace = false
+                }
+                sb.appendCodePoint(cp)
+            } else if (sb.isNotEmpty()) {
+                pendingSpace = true
+            }
+            i += cc
+        }
+    }
+    return sb.toString()
+}
 
 fun sourceBadgeCode(sourceName: String): String {
     val lower = sourceName.lowercase()
@@ -597,7 +709,7 @@ fun sourceBadgeCode(sourceName: String): String {
         lower.contains("vortex") -> "VTX"
         lower.contains("manual") -> "MAN"
         sourceName.isBlank() -> "SRC"
-        else -> sourceName.replace(Regex("[^A-Za-z0-9]"), "").take(3).uppercase().ifBlank { "SRC" }
+        else -> sourceName.replace(badgeNonAlnumRegex, "").take(3).uppercase().ifBlank { "SRC" }
     }
 }
 
@@ -641,40 +753,24 @@ fun computeUnreadChaptersCount(item: ManhwaItem, progress: ReadingProgress?): In
 fun decodeHtmlEntities(raw: String): String {
     if (raw.isEmpty() || !raw.contains('&')) return raw
     var text = raw
-    val named = listOf(
-        "&amp;" to "&",
-        "&lt;" to "<",
-        "&gt;" to ">",
-        "&quot;" to "\"",
-        "&apos;" to "'",
-        "&#39;" to "'",
-        "&#039;" to "'",
-        "&#x27;" to "'",
-        "&#X27;" to "'",
-        "&nbsp;" to " ",
-        "&rsquo;" to "'",
-        "&lsquo;" to "'",
-        "&rdquo;" to "\"",
-        "&ldquo;" to "\"",
-        "&ndash;" to "-",
-        "&mdash;" to "—",
-        "&hellip;" to "..."
-    )
     // Run up to 2 passes to handle double-escaped entities like `&amp;#x27;`
     repeat(2) {
         if (!text.contains('&')) return text
-        named.forEach { (entity, replacement) ->
+        for (i in namedHtmlEntities.indices) {
+            val (entity, replacement) = namedHtmlEntities[i]
             if (text.contains(entity, ignoreCase = entity != "&nbsp;")) {
                 text = text.replace(entity, replacement, ignoreCase = true)
             }
         }
-        text = text.replace(Regex("""&#[xX]([0-9a-fA-F]{1,6});""")) { m ->
-            val cp = m.groupValues[1].toIntOrNull(16)
-            if (cp != null && cp in 1..0x10FFFF) String(Character.toChars(cp)) else m.value
-        }
-        text = text.replace(Regex("""&#(\d{1,7});""")) { m ->
-            val cp = m.groupValues[1].toIntOrNull()
-            if (cp != null && cp in 1..0x10FFFF) String(Character.toChars(cp)) else m.value
+        if (text.contains("&#")) {
+            text = text.replace(htmlHexEntityRegex) { m ->
+                val cp = m.groupValues[1].toIntOrNull(16)
+                if (cp != null && cp in 1..0x10FFFF) String(Character.toChars(cp)) else m.value
+            }
+            text = text.replace(htmlDecEntityRegex) { m ->
+                val cp = m.groupValues[1].toIntOrNull()
+                if (cp != null && cp in 1..0x10FFFF) String(Character.toChars(cp)) else m.value
+            }
         }
     }
     return text
@@ -687,19 +783,10 @@ fun decodeHtmlEntities(raw: String): String {
 fun isGenericSiteSlogan(text: String): Boolean {
     val trimmed = decodeHtmlEntities(text).trim()
     if (trimmed.isBlank()) return false
-    val rx = Regex(
-        """^(?:read\s+(?:the\s+)?latest\s+(?:manga|manhwa|manhua|comics?|webtoons?)|""" +
-            """read\s+(?:manga|manhwa|manhua|comics?|webtoons?)(?:\s+and\s+(?:manga|manhwa|manhua|comics?|webtoons?))*\s+online(?:\s+for\s+free)?|""" +
-            """read\s+.{0,60}\s+online\s+(?:for\s+free|in\s+high\s+quality|free\s+at)|""" +
-            """discover\s+the\s+best\s+(?:manga|manhwa|manhua|comics?|webtoons?)|""" +
-            """welcome\s+to\s+(?:asura|lua|valir|nyx|vortex|our\s+(?:site|website|comic))|""" +
-            """(?:asura|lua|valir|nyx|vortex)\s*(?:scans?|comics?)\s*[-–|]\s*read\s+)""",
-        RegexOption.IGNORE_CASE
-    )
-    if (rx.containsMatchIn(trimmed)) return true
+    if (genericSiteSloganRegex.containsMatchIn(trimmed)) return true
     if (trimmed.length <= 120 &&
         trimmed.contains("online for free", ignoreCase = true) &&
-        Regex("""\b(?:manga|manhwa|manhua|comics?|webtoons?)\b""", RegexOption.IGNORE_CASE).containsMatchIn(trimmed)
+        comicMediaWordRegex.containsMatchIn(trimmed)
     ) {
         return true
     }
@@ -715,20 +802,11 @@ fun cleanChapterSubtitleAndTimestamp(
     rawTitle: String,
     nowMs: Long = System.currentTimeMillis()
 ): Pair<String, Long> {
-    var text = decodeHtmlEntities(rawTitle).replace(Regex("""\s+"""), " ").trim()
+    var text = decodeHtmlEntities(rawTitle).replace(whitespaceRunRegex, " ").trim()
     if (text.isBlank()) return "" to 0L
     var parsedMs = 0L
 
-    val numericRelRx = Regex(
-        """\b(\d+|an?|one)\s*(sec(?:ond)?s?|min(?:ute)?s?|h(?:ou)?rs?|days?|weeks?|mo(?:nth)?s?|y(?:ea)?rs?|detik|menit|mnt|jam|hari|minggu|bulan|bln|tahun|thn)\s*(?:ago|yang\s+lalu|lalu)\b""",
-        RegexOption.IGNORE_CASE
-    )
-    val wordRelRx = Regex(
-        """\b(just\s+now|baru\s+saja|today|hari\s+ini|yesterday|kemarin|last\s+week|minggu\s+lalu|last\s+month|bulan\s+lalu|last\s+year|tahun\s+lalu)\b""",
-        RegexOption.IGNORE_CASE
-    )
-
-    val numMatch = numericRelRx.find(text)
+    val numMatch = numericRelativeTimeRegex.find(text)
     if (numMatch != null) {
         val qtyRaw = numMatch.groupValues[1].lowercase()
         val qty = qtyRaw.toLongOrNull() ?: 1L
@@ -747,13 +825,13 @@ fun cleanChapterSubtitleAndTimestamp(
         if (unitMs > 0L) {
             parsedMs = (nowMs - qty * unitMs).coerceAtLeast(1L)
         }
-        text = numericRelRx.replace(text, " ")
+        text = numericRelativeTimeRegex.replace(text, " ")
     }
 
-    val wordMatch = wordRelRx.find(text)
+    val wordMatch = wordRelativeTimeRegex.find(text)
     if (wordMatch != null) {
         if (parsedMs <= 0L) {
-            val token = wordMatch.groupValues[1].lowercase().replace(Regex("""\s+"""), " ")
+            val token = wordMatch.groupValues[1].lowercase().replace(whitespaceRunRegex, " ")
             parsedMs = when (token) {
                 "just now", "baru saja" -> nowMs
                 "today", "hari ini" -> nowMs
@@ -764,12 +842,10 @@ fun cleanChapterSubtitleAndTimestamp(
                 else -> 0L
             }
         }
-        text = wordRelRx.replace(text, " ")
+        text = wordRelativeTimeRegex.replace(text, " ")
     }
 
-    // Also strip short compact date/time pills like "1d ago" / "3h ago" / "12m ago"
-    val compactRelRx = Regex("""\b(\d+)\s*([smhdwy])\s*ago\b""", RegexOption.IGNORE_CASE)
-    val compactMatch = compactRelRx.find(text)
+    val compactMatch = compactRelativeTimeRegex.find(text)
     if (compactMatch != null) {
         if (parsedMs <= 0L) {
             val qty = compactMatch.groupValues[1].toLongOrNull() ?: 1L
@@ -784,15 +860,10 @@ fun cleanChapterSubtitleAndTimestamp(
             }
             if (unitMs > 0L) parsedMs = (nowMs - qty * unitMs).coerceAtLeast(1L)
         }
-        text = compactRelRx.replace(text, " ")
+        text = compactRelativeTimeRegex.replace(text, " ")
     }
 
-    // Also strip bare trailing duration badges like "Chapter 48 6 days" (without "ago")
-    val bareDurationRx = Regex(
-        """\b(\d+)\s*(sec(?:ond)?s?|min(?:ute)?s?|h(?:ou)?rs?|days?|weeks?|mo(?:nth)?s?|y(?:ea)?rs?)\s*$""",
-        RegexOption.IGNORE_CASE
-    )
-    val bareMatch = bareDurationRx.find(text)
+    val bareMatch = bareDurationBadgeRegex.find(text)
     if (bareMatch != null) {
         if (parsedMs <= 0L) {
             val qty = bareMatch.groupValues[1].toLongOrNull() ?: 1L
@@ -809,17 +880,13 @@ fun cleanChapterSubtitleAndTimestamp(
             }
             if (unitMs > 0L) parsedMs = (nowMs - qty * unitMs).coerceAtLeast(1L)
         }
-        text = bareDurationRx.replace(text, " ").trim()
+        text = bareDurationBadgeRegex.replace(text, " ").trim()
     }
 
-    // Strip trailing "New" / "Baru" badge word when attached after chapter title/number
-    text = text.replace(Regex("""\s+(?:new|baru)\s*$""", RegexOption.IGNORE_CASE), "")
-
-    // Clean leftover separators around stripped timestamps
-    text = text
-        .replace(Regex("""\s*[-–—|·•,:]+\s*$"""), "")
-        .replace(Regex("""^\s*[-–—|·•,:]+\s*"""), "")
-        .replace(Regex("""\s{2,}"""), " ")
+    text = text.replace(trailingNewBadgeRegex, "")
+        .replace(trailingPunctuationRegex, "")
+        .replace(leadingPunctuationRegex, "")
+        .replace(multiSpaceTwoPlusRegex, " ")
         .trim()
     return text to parsedMs
 }
@@ -830,27 +897,26 @@ fun cleanChapterSubtitleAndTimestamp(
  */
 fun cleanSynopsisText(raw: String): String {
     if (raw.isBlank() || raw.trim().equals("null", ignoreCase = true)) return ""
-    var text = raw.replace("\r\n", "\n").replace("\r", "\n")
-    // Strip HTML tags first, then decode entities (handles &#x27;, &amp;, etc.)
-    text = text.replace(Regex("<[^>]*>"), " ")
+    var text = raw
+    if (text.indexOf('\r') >= 0) {
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    }
+    if (text.indexOf('<') >= 0) {
+        text = text.replace(htmlTagRegex, " ")
+    }
     text = decodeHtmlEntities(text)
-    // Drop trailing metadata sections commonly appended on MangaDex
-    val cutMarkers = listOf(
-        Regex("\\n\\s*---+[\\s\\S]*$"),
-        Regex("\\n?\\s*\\*\\*\\s*Original\\s+Webtoon[\\s\\S]*$", RegexOption.IGNORE_CASE),
-        Regex("\\n?\\s*\\*\\*\\s*Original\\s+Novel[\\s\\S]*$", RegexOption.IGNORE_CASE),
-        Regex("\\n?\\s*\\*\\*\\s*Official\\s+Translations?[\\s\\S]*$", RegexOption.IGNORE_CASE),
-        Regex("\\n?\\s*\\*\\*\\s*Alt(ernate)?\\s+Titles?[\\s\\S]*$", RegexOption.IGNORE_CASE),
-        Regex("\\n?\\s*\\*\\*\\s*Links?[\\s\\S]*$", RegexOption.IGNORE_CASE),
-        Regex("\\n?\\s*Original\\s+Webtoon\\s*:[\\s\\S]*$", RegexOption.IGNORE_CASE),
-        Regex("\\n?\\s*Official\\s+Translations?\\s*:[\\s\\S]*$", RegexOption.IGNORE_CASE)
-    )
-    cutMarkers.forEach { rx -> text = text.replace(rx, "") }
-    // Convert markdown links [Label](url) -> Label, drop bare URLs & stray emphasis
-    text = text.replace(Regex("\\[([^\\]]+)]\\([^)]+\\)"), "$1")
-    text = text.replace(Regex("https?://\\S+"), "")
-    text = text.replace(Regex("[*_`~]+"), "")
+    for (i in synopsisCutMarkers.indices) {
+        text = text.replace(synopsisCutMarkers[i], "")
+    }
+    if (text.indexOf('[') >= 0) {
+        text = text.replace(markdownLinkRegex, "$1")
+    }
+    if (text.contains("http")) {
+        text = text.replace(bareUrlRegex, "")
+    }
+    text = text.replace(markdownDecorationRegex, "")
     text = text.lines()
+        .asSequence()
         .map { it.trim() }
         .filter { line ->
             line.isNotBlank() &&
@@ -858,7 +924,7 @@ fun cleanSynopsisText(raw: String): String {
                 !line.startsWith("Source:", ignoreCase = true)
         }
         .joinToString("\n\n")
-        .replace(Regex("[ \\t]{2,}"), " ")
+        .replace(multiSpaceTabRegex, " ")
         .trim()
     if (isGenericSiteSlogan(text)) return ""
     return text
@@ -1184,4 +1250,72 @@ data class SourceDiagnosticProbeResult(
     val pagesNote: String = "",
     val technicalTrace: String = ""
 )
+
+private fun isBetterTrending(a: ManhwaItem, b: ManhwaItem): Boolean {
+    val favA = if (a.favorite) 1 else 0
+    val favB = if (b.favorite) 1 else 0
+    if (favA != favB) return favA > favB
+    if (a.rating != b.rating) return a.rating > b.rating
+    return a.totalChapters > b.totalChapters
+}
+
+/**
+ * Bounded Top-K selector for HomeScreen Trending shelf (preserves exact stable tie order
+ * matching `sortedWith(favorite desc, rating desc, totalChapters desc).take(limit)` without
+ * sorting the full library or allocating boxing comparators).
+ */
+fun selectTopTrending(items: List<ManhwaItem>, limit: Int = 10): List<ManhwaItem> {
+    if (limit <= 0 || items.isEmpty()) return emptyList()
+    if (items.size <= limit) {
+        return items.sortedWith(
+            compareByDescending<ManhwaItem> { if (it.favorite) 1 else 0 }
+                .thenByDescending { it.rating }
+                .thenByDescending { it.totalChapters }
+        )
+    }
+    val top = arrayOfNulls<ManhwaItem>(limit)
+    var count = 0
+    for (i in items.indices) {
+        val item = items[i]
+        if (count == limit && !isBetterTrending(item, top[limit - 1]!!)) continue
+        var pos = if (count < limit) count else limit - 1
+        while (pos > 0 && isBetterTrending(item, top[pos - 1]!!)) {
+            top[pos] = top[pos - 1]
+            pos--
+        }
+        top[pos] = item
+        if (count < limit) count++
+    }
+    return List(count) { top[it]!! }
+}
+
+/**
+ * Bounded primitive-timestamp Top-K selector for HomeScreen Latest Updates shelf (preserves
+ * exact stable tie order matching `sortedByDescending { effectiveUpdatedMillis() }.take(limit)`
+ * without boxing `Long` or sorting the entire collection).
+ */
+fun selectTopLatestUpdates(items: List<ManhwaItem>, limit: Int = 8): List<ManhwaItem> {
+    if (limit <= 0 || items.isEmpty()) return emptyList()
+    if (items.size <= limit) {
+        return items.sortedByDescending { it.effectiveUpdatedMillis() }
+    }
+    val topItems = arrayOfNulls<ManhwaItem>(limit)
+    val topTimes = LongArray(limit)
+    var count = 0
+    for (i in items.indices) {
+        val item = items[i]
+        val t = item.effectiveUpdatedMillis()
+        if (count == limit && t <= topTimes[limit - 1]) continue
+        var pos = if (count < limit) count else limit - 1
+        while (pos > 0 && t > topTimes[pos - 1]) {
+            topItems[pos] = topItems[pos - 1]
+            topTimes[pos] = topTimes[pos - 1]
+            pos--
+        }
+        topItems[pos] = item
+        topTimes[pos] = t
+        if (count < limit) count++
+    }
+    return List(count) { topItems[it]!! }
+}
 
