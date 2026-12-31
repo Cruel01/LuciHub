@@ -37,6 +37,7 @@ import com.example.ui.components.SettingsBottomSheet
 import com.example.ui.theme.HalamanTheme
 import com.example.viewmodel.ScreenRoute
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
@@ -199,7 +200,7 @@ class SixSitesAndSearchUxAuditTest {
     }
 
     @Test
-    fun guestLocalRepository_searchAcrossAllDefaultSources_succeedsWithoutFirebaseAiBlocking() = runTest {
+    fun guestLocalRepository_searchAcrossAllDefaultSources_succeedsWithoutFirebaseAiBlocking() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val db = Room.inMemoryDatabaseBuilder(context, HalamanDatabase::class.java)
             .allowMainThreadQueries()

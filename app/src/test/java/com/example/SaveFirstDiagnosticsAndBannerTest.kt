@@ -79,11 +79,11 @@ class SaveFirstDiagnosticsAndBannerTest {
         assertTrue(cfMsg.contains("verifikasi", ignoreCase = true))
         assertFalse(cfMsg.contains("403"))
         assertTrue(rateMsg.contains("sibuk", ignoreCase = true))
-        assertTrue(serverMsg.contains("gangguan", ignoreCase = true))
+        assertTrue(serverMsg.contains("tidak dapat diakses", ignoreCase = true))
     }
 
     @Test
-    fun `settings diagnostics panel expands to reveal HTTP URL and error detail`() {
+    fun `settings diagnostics panel is hidden from user SettingsBottomSheet`() {
         val diag = BulkGetSummary(
             totalSources = 2,
             succeededSources = 1,
@@ -128,15 +128,12 @@ class SaveFirstDiagnosticsAndBannerTest {
             }
         }
         composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithTag("settings_diagnostics_toggle").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("settings_diagnostics_card").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("settings_diagnostics_toggle").assertDoesNotExist()
         composeTestRule.onNodeWithTag("settings_diagnostics_panel").assertDoesNotExist()
-
-        composeTestRule.onNodeWithTag("settings_diagnostics_toggle").performClick()
-        composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithTag("settings_diagnostics_panel").performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithText("HTTP 403", substring = false).performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithText("URL: https://api.valirscans.org/api/posts", substring = true).performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithText("cf-mitigated: challenge", substring = true).performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithText("HTTP 403", substring = true).assertDoesNotExist()
+        composeTestRule.onNodeWithText("api.valirscans.org", substring = true).assertDoesNotExist()
+        composeTestRule.onNodeWithText("cf-mitigated", substring = true).assertDoesNotExist()
     }
 
     @Test

@@ -1,7 +1,10 @@
 package com.example.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import com.example.ui.theme.LuciHubTheme
+import com.example.ui.theme.luciHubScreenBackground
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -152,7 +155,7 @@ fun ProfileScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
+            .luciHubScreenBackground()
     ) {
         val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
         val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
@@ -163,10 +166,15 @@ fun ProfileScreen(
         ) {
             // User Card & XP Level Progress
             item {
+                val g = LuciHubTheme.gradients
                 Surface(
                     shape = RoundedCornerShape(26.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant,
-                    modifier = Modifier.fillMaxWidth()
+                    color = Color.Transparent,
+                    contentColor = MaterialTheme.colorScheme.onSurface,
+                    border = BorderStroke(1.dp, g.heroCardBorder),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(g.heroCardSurface, RoundedCornerShape(26.dp))
                 ) {
                     Column(
                         modifier = Modifier.padding(18.dp),
@@ -337,9 +345,9 @@ fun ProfileScreen(
 
                         Text(
                             text = if (isEn) {
-                                "Reading history, bookmarks, and chapters stay safely on your device. Export a JSON backup anytime to move data across phones."
+                                "Reading history, bookmarks, and chapters stay safely on your device. Export a backup anytime to move data across phones."
                             } else {
-                                "Riwayat baca, bookmark, dan progres tersimpan aman langsung di perangkat ini. Ekspor atau impor file JSON kapan saja untuk pindah perangkat."
+                                "Riwayat baca, bookmark, dan progres tersimpan aman langsung di perangkat ini. Ekspor atau impor cadangan kapan saja untuk pindah perangkat."
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.88f)
@@ -368,7 +376,7 @@ fun ProfileScreen(
                             ) {
                                 Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text(if (isEn) "Backup JSON" else "Ekspor JSON", maxLines = 1)
+                                Text(if (isEn) "Backup" else "Ekspor", maxLines = 1)
                             }
                             OutlinedButton(
                                 onClick = {
@@ -385,7 +393,7 @@ fun ProfileScreen(
                             ) {
                                 Icon(Icons.Rounded.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text(if (isEn) "Import" else "Impor JSON", maxLines = 1)
+                                Text(if (isEn) "Import" else "Impor", maxLines = 1)
                             }
                         }
                     }
@@ -396,16 +404,22 @@ fun ProfileScreen(
             item {
                 Text(
                     text = strings.realtimeMonitor,
-                    style = MaterialTheme.typography.titleLarge
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.onBackground
                 )
             }
 
             if (state.progressList.isEmpty()) {
                 item {
+                    val g = LuciHubTheme.gradients
                     Surface(
                         shape = RoundedCornerShape(20.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant,
-                        modifier = Modifier.fillMaxWidth()
+                        color = Color.Transparent,
+                        contentColor = MaterialTheme.colorScheme.onSurface,
+                        border = BorderStroke(1.dp, g.cardBorder),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(g.cardSurface, RoundedCornerShape(20.dp))
                     ) {
                         Text(
                             text = if (isEn) {
@@ -421,10 +435,15 @@ fun ProfileScreen(
                 }
             } else {
                 item {
+                    val g = LuciHubTheme.gradients
                     Surface(
                         shape = RoundedCornerShape(22.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant,
-                        modifier = Modifier.fillMaxWidth()
+                        color = Color.Transparent,
+                        contentColor = MaterialTheme.colorScheme.onSurface,
+                        border = BorderStroke(1.dp, g.cardBorder),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(g.cardSurface, RoundedCornerShape(22.dp))
                     ) {
                         Column(
                             modifier = Modifier.padding(16.dp),
@@ -454,15 +473,23 @@ fun ProfileScreen(
                                             color = MaterialTheme.colorScheme.primary
                                         )
                                     }
-                                    LinearProgressIndicator(
-                                        progress = { (prog.percentComplete / 100.0).toFloat().coerceIn(0f, 1f) },
+                                    val barProgress = (prog.percentComplete / 100.0).toFloat().coerceIn(0f, 1f)
+                                    val barG = LuciHubTheme.gradients
+                                    Box(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .height(6.dp)
-                                            .clip(RoundedCornerShape(50.dp)),
-                                        color = MaterialTheme.colorScheme.primary,
-                                        trackColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
-                                    )
+                                            .clip(RoundedCornerShape(50.dp))
+                                            .background(barG.progressTrack)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth(barProgress)
+                                                .height(6.dp)
+                                                .clip(RoundedCornerShape(50.dp))
+                                                .background(barG.progressFill)
+                                        )
+                                    }
                                     Text(
                                         text = if (isEn) {
                                             "$cleanChTitle · Stopped at page ${prog.lastPageIndex + 1}/${prog.totalPages.coerceAtLeast(1)}"
@@ -482,11 +509,15 @@ fun ProfileScreen(
             // Favorite Genre Round / Donut Chart
             if (genreSlices.isNotEmpty()) {
                 item {
+                    val g = LuciHubTheme.gradients
                     Surface(
                         shape = RoundedCornerShape(24.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        color = Color.Transparent,
+                        contentColor = MaterialTheme.colorScheme.onSurface,
+                        border = BorderStroke(1.dp, g.cardBorder),
                         modifier = Modifier
                             .fillMaxWidth()
+                            .background(g.cardSurface, RoundedCornerShape(24.dp))
                             .testTag("profile_genre_donut_card")
                     ) {
                         Column(
@@ -600,7 +631,8 @@ fun ProfileScreen(
             item {
                 Text(
                     text = strings.achievementBadges,
-                    style = MaterialTheme.typography.titleLarge
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.onBackground
                 )
             }
             item {
@@ -680,7 +712,8 @@ fun ProfileScreen(
                     ) {
                         Icon(
                             Icons.Rounded.Settings,
-                            contentDescription = if (isEn) "Settings" else "Pengaturan"
+                            contentDescription = if (isEn) "Settings" else "Pengaturan",
+                            tint = MaterialTheme.colorScheme.onSurface
                         )
                     }
                 }
@@ -757,10 +790,13 @@ private fun StatMiniCard(
     icon: ImageVector,
     modifier: Modifier = Modifier
 ) {
+    val g = LuciHubTheme.gradients
     Surface(
         shape = RoundedCornerShape(18.dp),
-        color = MaterialTheme.colorScheme.surface,
-        modifier = modifier
+        color = Color.Transparent,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        border = BorderStroke(1.dp, g.cardBorder),
+        modifier = modifier.background(g.cardSurface, RoundedCornerShape(18.dp))
     ) {
         Column(
             modifier = Modifier.padding(10.dp),

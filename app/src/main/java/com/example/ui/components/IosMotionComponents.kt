@@ -583,11 +583,19 @@ fun IosExpandableCard(
         label = "expandPlusTint"
     )
 
+    val g = com.example.ui.theme.LuciHubTheme.gradients
+    val useGradient = containerColor == MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
     Surface(
         shape = RoundedCornerShape(18.dp),
-        color = containerColor,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
-        modifier = modifier.fillMaxWidth()
+        color = if (useGradient) Color.Transparent else containerColor,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        border = BorderStroke(1.dp, if (useGradient) g.cardBorder else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+        modifier = modifier
+            .fillMaxWidth()
+            .then(
+                if (useGradient) Modifier.background(g.cardSurface, RoundedCornerShape(18.dp))
+                else Modifier
+            )
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             Row(

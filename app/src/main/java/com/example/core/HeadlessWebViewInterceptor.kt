@@ -106,9 +106,16 @@ object WebViewRequestFilter {
     fun disposeDeadWebView(view: WebView?) {
         if (view == null) return
         runCatching {
+            view.stopLoading()
+        }
+        runCatching {
+            view.webChromeClient = null
+            view.webViewClient = WebViewClient()
+        }
+        runCatching {
             (view.parent as? ViewGroup)?.removeView(view)
         }
-        runCatching { view.stopLoading() }
+        runCatching { view.onPause() }
         runCatching { view.removeAllViews() }
         runCatching { view.destroy() }
     }
@@ -179,10 +186,10 @@ class AndroidHeadlessWebViewProvider(
                   if (!text || typeof text !== 'string') return;
                   var trimmed = text.trimStart();
                   if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return;
-                  if (window.__halaman_intercepted.length >= 24) return;
+                  if (window.__halaman_intercepted.length >= 16) return;
                   window.__halaman_intercepted.push({
                     url: String(url || ''),
-                    body: trimmed.slice(0, 350000)
+                    body: trimmed.slice(0, 180000)
                   });
                 } catch (_) {}
               }
@@ -231,7 +238,7 @@ class AndroidHeadlessWebViewProvider(
                   title: String(document.title || ''),
                   textSample: String((document.body && document.body.innerText) ? document.body.innerText.slice(0, 1200) : ''),
                   intercepted: Array.isArray(window.__halaman_intercepted) ? window.__halaman_intercepted : [],
-                  html: (document.documentElement && document.documentElement.outerHTML) ? document.documentElement.outerHTML.slice(0, 900000) : ''
+                  html: (document.documentElement && document.documentElement.outerHTML) ? document.documentElement.outerHTML.slice(0, 500000) : ''
                 });
               } catch (e) {
                 return JSON.stringify({ finalUrl: '', title: '', textSample: '', intercepted: [], html: '' });
@@ -340,6 +347,10 @@ class AndroidHeadlessWebViewProvider(
                                 view: WebView?,
                                 detail: RenderProcessGoneDetail?
                             ): Boolean {
+                                android.util.Log.w(
+                                    "HeadlessWebView",
+                                    "Renderer process gone (didCrash=${detail?.didCrash()}, priority=${detail?.rendererPriorityAtExit()})"
+                                )
                                 rendererDead = true
                                 activeSignal?.let { sig ->
                                     if (!sig.isCompleted) sig.complete(false)
@@ -426,11 +437,10 @@ class AndroidHeadlessWebViewProvider(
                     webView = null
                     toDestroy?.apply {
                         runCatching { stopLoading() }
-                        runCatching { loadUrl("about:blank") }
                         runCatching { clearHistory() }
                         runCatching { clearFormData() }
-                        runCatching { onPause() }
-                        runCatching { pauseTimers() }
+                        // Do NOT call loadUrl("about:blank") right before destroy() or global pauseTimers()
+                        // (pauseTimers affects all WebViews process-wide; immediate loadUrl+destroy can trigger renderer SIGKILL -1)
                         WebViewRequestFilter.disposeDeadWebView(this)
                     }
                 }

@@ -16,6 +16,7 @@ import com.example.data.model.ManhwaStatus
 import com.example.data.network.MultiSourceFetcher
 import com.example.data.repository.GuestLocalRepository
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
@@ -93,7 +94,7 @@ class EndToEndSimulationAndBenchmarkTest {
     }
 
     @Test
-    fun `Track A - 8-cycle Functional E2E Simulation with deterministic backend error and AI matrix`() = runTest {
+    fun `Track A - 8-cycle Functional E2E Simulation with deterministic backend error and AI matrix`() = runBlocking {
         val catalogCalls = AtomicInteger(0)
         val valirSeriesCalls = AtomicInteger(0)
         val mangadexCalls = AtomicInteger(0)

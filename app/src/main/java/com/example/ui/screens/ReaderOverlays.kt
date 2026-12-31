@@ -24,15 +24,18 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.tappableElement
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
@@ -739,7 +742,7 @@ internal fun ReaderSettingsSheet(
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text(if (useWebViewMode) "Kembali ke Mode Panel" else "Buka Mode WebView (Anti-Blokir)")
+                    Text(if (useWebViewMode) "Kembali ke Mode Baca" else "Buka Halaman Situs")
                 }
             }
 
@@ -836,7 +839,8 @@ internal fun ReaderProgressIndicatorOverlay(
             ProgressLinePosition.BOTTOM -> Box(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
-                    .windowInsetsPadding(WindowInsets.navigationBars)
+                    // Flush at screen bottom on gesture nav / immersive; clears opaque 3-button nav bar
+                    .windowInsetsPadding(WindowInsets.tappableElement.only(WindowInsetsSides.Bottom))
                     .fillMaxWidth()
                     .height(3.dp)
                     .background(trackColor)
@@ -853,7 +857,7 @@ internal fun ReaderProgressIndicatorOverlay(
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .windowInsetsPadding(WindowInsets.statusBars)
-                    .windowInsetsPadding(WindowInsets.navigationBars)
+                    .windowInsetsPadding(WindowInsets.tappableElement.only(WindowInsetsSides.Bottom))
                     .width(3.dp)
                     .fillMaxHeight()
                     .background(trackColor)
@@ -870,7 +874,7 @@ internal fun ReaderProgressIndicatorOverlay(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .windowInsetsPadding(WindowInsets.statusBars)
-                    .windowInsetsPadding(WindowInsets.navigationBars)
+                    .windowInsetsPadding(WindowInsets.tappableElement.only(WindowInsetsSides.Bottom))
                     .width(3.dp)
                     .fillMaxHeight()
                     .background(trackColor)
@@ -901,6 +905,7 @@ internal fun ReaderWebViewFallback(
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var renderProcessGone by remember(chapterUrl) { mutableStateOf(false) }
     var reloadNonce by remember(chapterUrl) { mutableIntStateOf(0) }
+    var lastLoadedUrl by remember(chapterUrl, reloadNonce) { mutableStateOf("") }
 
     DisposableEffect(reloadNonce) {
         onDispose {
@@ -938,13 +943,13 @@ internal fun ReaderWebViewFallback(
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = chapterTitle.ifBlank { "Mode WebView" },
+                        text = chapterTitle.ifBlank { "Halaman Situs" },
                         style = MaterialTheme.typography.titleSmall,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "Mode WebView dalam aplikasi",
+                        text = "Tampilan situs sumber",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.primary
                     )
@@ -997,7 +1002,7 @@ internal fun ReaderWebViewFallback(
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Text(
-                    text = "Mode WebView dihentikan sistem untuk menghemat memori.",
+                    text = "Halaman situs ditutup sementara untuk menghemat memori.",
                     style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.onBackground
                 )
@@ -1029,8 +1034,12 @@ internal fun ReaderWebViewFallback(
                 AndroidView(
                     factory = { ctx ->
                         WebView(ctx).apply {
+                            onResume()
+                            resumeTimers()
                             settings.javaScriptEnabled = true
                             settings.domStorageEnabled = true
+                            settings.allowFileAccess = false
+                            settings.allowContentAccess = false
                             settings.useWideViewPort = true
                             settings.loadWithOverviewMode = true
                             settings.builtInZoomControls = true
@@ -1081,6 +1090,10 @@ internal fun ReaderWebViewFallback(
                                     view: WebView?,
                                     detail: RenderProcessGoneDetail?
                                 ): Boolean {
+                                    android.util.Log.w(
+                                        "ReaderWebView",
+                                        "Renderer process gone (didCrash=${detail?.didCrash()}, priority=${detail?.rendererPriorityAtExit()})"
+                                    )
                                     val deadView = view ?: webViewRef
                                     webViewRef = null
                                     WebViewRequestFilter.disposeDeadWebView(deadView)
@@ -1089,6 +1102,7 @@ internal fun ReaderWebViewFallback(
                                     return true
                                 }
                             }
+                            lastLoadedUrl = chapterUrl
                             loadUrl(chapterUrl)
                             webViewRef = this
                         }
@@ -1096,10 +1110,17 @@ internal fun ReaderWebViewFallback(
                     update = { webView ->
                         if (!renderProcessGone) {
                             webViewRef = webView
-                            if (webView.url != chapterUrl && chapterUrl.startsWith("http")) {
+                            if (lastLoadedUrl != chapterUrl && chapterUrl.startsWith("http")) {
+                                lastLoadedUrl = chapterUrl
                                 webView.loadUrl(chapterUrl)
                             }
                         }
+                    },
+                    onRelease = { webView ->
+                        if (webViewRef === webView) {
+                            webViewRef = null
+                        }
+                        WebViewRequestFilter.disposeDeadWebView(webView)
                     },
                     modifier = Modifier.fillMaxSize()
                 )

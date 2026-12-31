@@ -363,10 +363,10 @@ class QualityScorerAndQueueUiTest {
         composeTestRule.onNodeWithTag("settings_how_it_works_panel")
             .performScrollTo()
             .assertIsDisplayed()
-        composeTestRule.onNodeWithText("API Cepat + Antrean 1 Headless WebView", substring = true)
+        composeTestRule.onNodeWithText("Pemuatan Cepat & Hemat Data", substring = true)
             .performScrollTo()
             .assertIsDisplayed()
-        composeTestRule.onNodeWithText("Bab Berbayar Disembunyikan & Cek Ulang", substring = true)
+        composeTestRule.onNodeWithText("Bab Berbayar Disembunyikan", substring = true)
             .performScrollTo()
             .assertIsDisplayed()
     }

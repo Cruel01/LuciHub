@@ -1,9 +1,11 @@
 package com.example.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import com.example.ui.theme.luciHubScreenBackground
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -159,7 +161,7 @@ fun HomeScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
+            .luciHubScreenBackground()
     ) {
         val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
         val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
@@ -380,12 +382,16 @@ fun HomeScreen(
 
             if (state.library.isEmpty()) {
                 item {
+                    val g = com.example.ui.theme.LuciHubTheme.gradients
                     Surface(
                         shape = RoundedCornerShape(24.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        color = Color.Transparent,
+                        contentColor = MaterialTheme.colorScheme.onSurface,
+                        border = BorderStroke(1.dp, g.cardBorder),
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 18.dp)
+                            .background(g.heroCardSurface, RoundedCornerShape(24.dp))
                     ) {
                         Column(
                             modifier = Modifier
@@ -403,7 +409,7 @@ fun HomeScreen(
                             )
                             Text("Rak LuciHub masih kosong", style = MaterialTheme.typography.titleMedium)
                             Text(
-                                "Ketuk tombol di bawah untuk mengambil library dari MangaDex API, Luacomic, Valirscan, Asurascan, Nyxscan, & Vortexscan.",
+                                "Ketuk tombol di bawah untuk mengambil bacaan dari sumber komik yang tersedia.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -455,14 +461,18 @@ fun HomeScreen(
                                 }
                                 val tileInteraction = remember { MutableInteractionSource() }
                                 val haptics = rememberIosHaptic()
+                                val g = com.example.ui.theme.LuciHubTheme.gradients
                                 Surface(
                                     shape = RoundedCornerShape(20.dp),
-                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    color = Color.Transparent,
+                                    contentColor = MaterialTheme.colorScheme.onSurface,
+                                    border = BorderStroke(1.dp, g.cardBorder),
                                     modifier = Modifier
                                         .weight(1f)
                                         .height(86.dp)
                                         .pressScale(tileInteraction, pressedScale = 0.96f)
                                         .clip(RoundedCornerShape(20.dp))
+                                        .background(g.cardSurface, RoundedCornerShape(20.dp))
                                         .clickable(
                                             interactionSource = tileInteraction,
                                             indication = LocalIndication.current
@@ -564,7 +574,7 @@ fun HomeScreen(
                                 ?: "Luacomic"
                         }
                         Text(
-                            text = "${state.library.size} ${strings.titlesSuffix} · Fetch: $activeFetchSourceName",
+                            text = "${state.library.size} ${strings.titlesSuffix} · $activeFetchSourceName",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -622,13 +632,17 @@ private fun LatestUpdateStoreCard(
     val interactionSource = remember { MutableInteractionSource() }
     val haptics = rememberIosHaptic()
 
+    val g = com.example.ui.theme.LuciHubTheme.gradients
     Surface(
         shape = RoundedCornerShape(22.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant,
+        color = Color.Transparent,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        border = BorderStroke(1.dp, g.cardBorder),
         modifier = modifier
             .fillMaxWidth()
             .pressScale(interactionSource, pressedScale = 0.975f)
             .clip(RoundedCornerShape(22.dp))
+            .background(g.cardSurface, RoundedCornerShape(22.dp))
             .clickable(
                 interactionSource = interactionSource,
                 indication = LocalIndication.current
@@ -822,12 +836,15 @@ private fun CompactManhwaCard(
                 )
             }
             if (!rankBadge.isNullOrBlank()) {
+                val g = com.example.ui.theme.LuciHubTheme.gradients
                 Surface(
                     shape = RoundedCornerShape(50.dp),
-                    color = MaterialTheme.colorScheme.primary,
+                    color = Color.Transparent,
+                    contentColor = Color.White,
                     modifier = Modifier
                         .align(Alignment.TopStart)
                         .padding(6.dp)
+                        .background(g.accentFill, RoundedCornerShape(50.dp))
                 ) {
                     Text(
                         text = rankBadge,
@@ -888,13 +905,17 @@ private fun RecommendationCard(
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val haptics = rememberIosHaptic()
+    val g = com.example.ui.theme.LuciHubTheme.gradients
     Surface(
         shape = RoundedCornerShape(22.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant,
+        color = Color.Transparent,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        border = BorderStroke(1.dp, g.cardBorder),
         modifier = Modifier
             .width(256.dp)
             .pressScale(interactionSource, pressedScale = 0.97f)
             .clip(RoundedCornerShape(22.dp))
+            .background(g.heroCardSurface, RoundedCornerShape(22.dp))
             .clickable(
                 interactionSource = interactionSource,
                 indication = LocalIndication.current

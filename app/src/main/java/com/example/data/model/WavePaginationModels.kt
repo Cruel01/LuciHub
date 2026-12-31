@@ -344,7 +344,13 @@ data class CatalogPageResult(
     val anomalyNotes: List<String> = emptyList(),
     val verifierDecision: String = "",
     val logicalPageIndex: Int = 1,
-    val schemaRecognized: Boolean = true
+    val schemaRecognized: Boolean = true,
+    val responseOutcome: CatalogResponseOutcome = when {
+        items.isNotEmpty() || rawItemCount > 0 -> CatalogResponseOutcome.PARSED_WITH_ITEMS
+        status == PageStatus.EXHAUSTED -> CatalogResponseOutcome.RECOGNIZED_EMPTY
+        !schemaRecognized -> CatalogResponseOutcome.SCHEMA_UNRECOGNIZED
+        else -> CatalogResponseOutcome.HTTP_ERROR
+    }
 ) {
     companion object {
         /**

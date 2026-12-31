@@ -1128,240 +1128,33 @@ class HalamanRepository(
         return updated to failed
     }
 
+    fun searchAcrossAllDefaultSourcesProgressive(
+        sources: List<ManhwaSource>,
+        query: String,
+        preferredLang: String = "id"
+    ): Flow<SmartSearchOutcome> {
+        if (isGuest) return guestLocal.searchAcrossAllDefaultSourcesProgressive(sources, query, preferredLang)
+        val searchTargets = curatedBuiltInSources(sources.map(::normalizeLegacySourceInMemory))
+        return com.example.data.network.SmartSearchCoordinator.searchProgressive(
+            fetcher = fetcher,
+            searchTargets = searchTargets,
+            query = query,
+            preferredLang = preferredLang,
+            cacheMap = validSearchCache,
+            expandQuery = { q -> aiService.expandManhwaSearchQuery(q).getOrNull() }
+        )
+    }
+
     suspend fun searchAcrossAllDefaultSources(
         sources: List<ManhwaSource>,
         query: String,
         preferredLang: String = "id"
-    ): SmartSearchOutcome = kotlinx.coroutines.coroutineScope {
-        if (isGuest) return@coroutineScope guestLocal.searchAcrossAllDefaultSources(sources, query, preferredLang)
-        val searchTargets = curatedBuiltInSources(sources.map(::normalizeLegacySourceInMemory))
-        val localCorePhrases = TitleMatchHelper.extractCoreSearchPhrases(query)
-        val localRelatedThemes = TitleMatchHelper.extractLocalRelatedThemes(query)
-        val queryNorm = normalizeTitleKey(query)
-
-        val aiDeferred = async {
-            kotlinx.coroutines.withTimeoutOrNull(2_600L) {
-                aiService.expandManhwaSearchQuery(query).getOrNull()
-            }
+    ): SmartSearchOutcome {
+        var lastOutcome = SmartSearchOutcome(emptyList(), emptyList())
+        searchAcrossAllDefaultSourcesProgressive(sources, query, preferredLang).collect {
+            lastOutcome = it
         }
-
-        val initialResults = fetcher.searchTitlesAcrossSources(
-            sources = searchTargets,
-            query = query,
-            expandedQueries = localCorePhrases,
-            preferredLang = preferredLang,
-            limitPerSource = DEFAULT_SEARCH_DISPLAY_LIMIT
-        )
-
-        val aiExpansion = aiDeferred.await()
-
-        val relatedThemes = buildList {
-            aiExpansion?.relatedThemes?.let(::addAll)
-            addAll(localRelatedThemes)
-        }.map { it.trim() }
-            .filter { it.length >= 3 && normalizeTitleKey(it) != queryNorm }
-            .distinctBy { normalizeTitleKey(it) }
-            .take(4)
-
-        val localKeySet = (localCorePhrases + query).map(::normalizeTitleKey).toSet()
-        val aiOnlyFetchKeywords = buildList {
-            aiExpansion?.coreKeywords?.let(::addAll)
-            aiExpansion?.primaryVariants?.let(::addAll)
-        }.map { it.trim() }
-            .filter { it.length >= 3 && normalizeTitleKey(it) !in localKeySet }
-            .distinctBy { normalizeTitleKey(it) }
-            .take(2)
-
-        val retryTargetIds = initialResults
-            .filter { it.success && it.items.isEmpty() }
-            .map { it.sourceId }
-            .toSet()
-        val results = if (aiOnlyFetchKeywords.isNotEmpty() && retryTargetIds.isNotEmpty()) {
-            val retrySources = searchTargets.filter { it.id in retryTargetIds }
-            val extraById = fetcher.searchTitlesAcrossSources(
-                sources = retrySources,
-                query = aiOnlyFetchKeywords.first(),
-                expandedQueries = aiOnlyFetchKeywords.drop(1),
-                preferredLang = preferredLang,
-                limitPerSource = DEFAULT_SEARCH_DISPLAY_LIMIT
-            ).associateBy { it.sourceId }
-            initialResults.map { res ->
-                val extra = extraById[res.sourceId]
-                if (extra != null && extra.items.isNotEmpty()) extra else res
-            }
-        } else {
-            initialResults
-        }
-
-        val allScoringVariants = buildList {
-            aiExpansion?.allAliases?.let(::addAll)
-            aiExpansion?.primaryVariants?.let(::addAll)
-            aiExpansion?.coreKeywords?.let(::addAll)
-            addAll(localCorePhrases)
-        }.map { it.trim() }
-            .filter { it.length >= 3 }
-            .distinctBy { normalizeTitleKey(it) }
-        val statuses = results.map {
-            SourceStatusSummary(
-                sourceName = it.sourceName,
-                success = it.success,
-                itemCount = it.items.size,
-                message = it.statusMessage,
-                httpCode = it.httpCode,
-                endpointUrl = it.endpointUrl,
-                errorDetail = it.errorDetail,
-                rejectedJunkCount = it.rejectedJunkCount,
-                fetchState = it.fetchState,
-                failureCategory = it.failureCategory,
-                finalUrl = it.finalUrl,
-                contentType = it.contentType,
-                responseSnippet = it.responseSnippet
-            )
-        }
-        val freshDirectCandidates = results.filter { it.success }.flatMap { res ->
-            res.items.mapNotNull { d ->
-                val cleanSyn = cleanSynopsisText(d.synopsis)
-                val match = TitleMatchHelper.scoreCandidate(
-                    originalQuery = query,
-                    expandedVariants = allScoringVariants,
-                    candidateTitle = d.title,
-                    altTitles = d.altTitles,
-                    synopsis = cleanSyn,
-                    rawTags = d.rawTags,
-                    relatedThemes = relatedThemes
-                )
-                if (match.score <= 0.0 || match.tier != MatchTier.DIRECT) return@mapNotNull null
-
-                val savedAliases = TitleMatchHelper.mergeAltTitles(
-                    d.title,
-                    d.altTitles,
-                    if (match.kind == MatchKind.EXACT || match.kind == MatchKind.ALIAS || match.score >= 0.75) {
-                        listOf(query.trim())
-                    } else {
-                        emptyList()
-                    },
-                    if (match.kind == MatchKind.ALIAS && match.matchedTerm.isNotBlank()) {
-                        listOf(match.matchedTerm)
-                    } else {
-                        emptyList()
-                    }
-                )
-                val resolvedReferer = d.coverRefererUrl.ifBlank {
-                    MangaRouteParser.pickBestCoverReferer(d.coverUrl, "", listOf(d.sourceUrl))
-                }
-                SmartSearchCandidate(
-                    candidateId = "${d.sourceId}_${d.externalId.ifBlank { d.normalizedKey }}",
-                    title = d.title,
-                    normalizedKey = d.normalizedKey.ifBlank { normalizeTitleKey(d.title) },
-                    synopsis = cleanSyn,
-                    coverUrl = d.coverUrl,
-                    author = d.author,
-                    status = d.status,
-                    rating = d.rating,
-                    totalChapters = d.totalChapters,
-                    rawTags = d.rawTags,
-                    sourceId = d.sourceId,
-                    sourceName = d.sourceName,
-                    sourceUrl = d.sourceUrl,
-                    externalId = d.externalId,
-                    lastUpdatedMillis = d.lastUpdatedMillis,
-                    latestChapterLabel = d.latestChapterLabel,
-                    recentChaptersSummary = d.recentChaptersSummary,
-                    altTitles = savedAliases,
-                    matchScore = match.score,
-                    matchKind = match.kind,
-                    matchLabel = match.badgeLabel,
-                    matchTier = MatchTier.DIRECT,
-                    relatedThemeLabel = match.relatedThemeLabel,
-                    coverRefererUrl = resolvedReferer,
-                    chapterCountKind = d.chapterCountKind
-                )
-            }
-        }
-        val cacheKey = queryNorm
-        val freshBySourceId = freshDirectCandidates.groupBy { it.sourceId }
-        val successfulSourceIds = results.filter { it.success }.map { it.sourceId }.toSet()
-        val cachedBySourceId = if (cacheKey.isNotBlank()) {
-            val previous = validSearchCache[cacheKey].orEmpty()
-            val mergedMap = LinkedHashMap<String, List<SmartSearchCandidate>>()
-            previous.forEach { (srcId, list) ->
-                if (srcId !in successfulSourceIds) mergedMap[srcId] = list
-            }
-            freshBySourceId.forEach { (srcId, list) ->
-                if (list.isNotEmpty()) mergedMap[srcId] = list
-            }
-            if (mergedMap.isNotEmpty()) {
-                validSearchCache[cacheKey] = mergedMap
-            }
-            mergedMap
-        } else {
-            freshBySourceId
-        }
-        val allCandidates = cachedBySourceId.values.flatten()
-        val rankedGroups = allCandidates
-            .filter { it.normalizedKey.isNotBlank() }
-            .groupBy { it.normalizedKey }
-            .map { (key, list) ->
-                val uniqueBySource = list
-                    .sortedByDescending { it.matchScore }
-                    .distinctBy { it.sourceName.lowercase() }
-                    .sortedWith(
-                        compareByDescending<SmartSearchCandidate> { it.matchScore }
-                            .thenBy { c ->
-                                DefaultSourcesCatalog.ALL.indexOfFirst {
-                                    it.id == c.sourceId || it.name.equals(c.sourceName, ignoreCase = true)
-                                }.takeIf { it >= 0 } ?: 99
-                            }
-                    )
-                val representative = uniqueBySource.maxByOrNull { c ->
-                    var score = (c.matchScore * 100.0).toInt()
-                    if (c.coverUrl.isNotBlank()) score += 40
-                    if (c.status != ManhwaStatus.UNKNOWN) score += 15
-                    if (c.totalChapters > 0L) score += 15
-                    score
-                } ?: uniqueBySource.first()
-                // Strict per-source isolation: cover, referer, genres, status, and chapter count come ONLY from representative!
-                val genres = representative.rawTags.distinct().take(4)
-                val mergedAlts = TitleMatchHelper.mergeAltTitles(
-                    representative.title,
-                    representative.altTitles
-                )
-                SmartSearchGroup(
-                    normalizedKey = key,
-                    displayTitle = representative.title,
-                    coverUrl = representative.coverUrl,
-                    genres = genres,
-                    candidates = uniqueBySource,
-                    altTitles = mergedAlts,
-                    matchScore = representative.matchScore,
-                    matchKind = representative.matchKind,
-                    matchLabel = representative.matchLabel,
-                    matchTier = MatchTier.DIRECT,
-                    relatedThemeLabel = representative.relatedThemeLabel,
-                    coverRefererUrl = representative.coverRefererUrl,
-                    representativeCandidateId = representative.candidateId
-                )
-            }
-            .sortedWith(
-                compareByDescending<SmartSearchGroup> { it.matchScore }
-                    .thenByDescending { it.candidates.size }
-            )
-        val groups = rankedGroups.take(24)
-
-        val displayVariants = buildList {
-            aiExpansion?.coreKeywords?.firstOrNull()?.let(::add)
-            aiExpansion?.primaryVariants?.let(::addAll)
-            if (isEmpty()) addAll(localCorePhrases)
-        }.map { it.trim() }
-            .filter { it.length >= 3 && normalizeTitleKey(it) != queryNorm }
-            .distinctBy { normalizeTitleKey(it) }
-            .take(4)
-
-        return@coroutineScope SmartSearchOutcome(
-            groups = groups,
-            statuses = emptyList(),
-            expandedVariants = displayVariants
-        )
+        return lastOutcome
     }
 
     suspend fun enrichSmartSearchCandidate(
@@ -1497,6 +1290,43 @@ class HalamanRepository(
             handleFirestoreError(e, OperationType.WRITE, ref.path)
             Result.failure(e)
         }
+    }
+
+    fun createBrowseHandlerRegistry(): com.example.data.browse.SiteBrowseHandlerRegistry =
+        com.example.data.browse.SiteBrowseHandlerRegistry(fetcher)
+
+    suspend fun saveBrowseVariant(
+        title: String,
+        variant: com.example.data.browse.CatalogSourceVariant
+    ): Result<String> {
+        val normKey = normalizeTitleKey(title).ifBlank { variant.externalId.ifBlank { variant.sourceId } }
+        val candidate = SmartSearchCandidate(
+            candidateId = "${variant.sourceId}_${variant.externalId.ifBlank { normKey }}",
+            title = title.trim().ifBlank { normKey },
+            normalizedKey = normKey,
+            synopsis = variant.synopsis,
+            coverUrl = variant.coverUrl,
+            author = variant.author,
+            status = variant.status,
+            rating = variant.rating,
+            totalChapters = variant.totalChapters,
+            rawTags = variant.rawTags,
+            sourceId = variant.sourceId,
+            sourceName = variant.sourceName,
+            sourceUrl = variant.canonicalUrl,
+            externalId = variant.externalId,
+            lastUpdatedMillis = if (variant.hasReliableTimestamp) variant.updatedAtMillis else 0L,
+            latestChapterLabel = variant.latestChapter,
+            altTitles = variant.altTitles,
+            matchScore = 1.0,
+            matchKind = MatchKind.EXACT,
+            matchLabel = "Jelajah Katalog",
+            matchTier = MatchTier.DIRECT,
+            coverRefererUrl = variant.coverRefererUrl.ifBlank {
+                MangaRouteParser.pickBestCoverReferer(variant.coverUrl, "", listOf(variant.canonicalUrl))
+            }
+        )
+        return saveSingleSmartMatch(candidate)
     }
 
     suspend fun saveSelectedDuplicateCandidate(candidate: DuplicateCandidate): Result<Unit> {

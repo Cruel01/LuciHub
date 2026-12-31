@@ -2,7 +2,9 @@ package com.example.ui.components
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -10,6 +12,7 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -25,8 +28,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.pager.HorizontalPager
-import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -40,6 +41,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -48,20 +51,28 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import com.example.data.model.ReadingProgress
 import kotlinx.coroutines.launch
+import kotlin.math.PI
 import kotlin.math.absoluteValue
+import kotlin.math.roundToInt
+import kotlin.math.sign
+import kotlin.math.sin
 
 /**
  * Adaptive Continue Reading section:
  * - Single item: renders a full-width editorial featured card with zero dead space.
- * - Multiple items (2+): renders a centered HorizontalPager carousel where adjacent cards
- *   peek subtly as silhouettes on both edges, supporting natural left/right swipe with
- *   centered indicator dots and page count below.
+ * - Multiple items (2+): renders a compact, two-sided physical stacked card deck where upcoming
+ *   cards peek behind on the right and already-passed cards stack behind on the left, supporting
+ *   free horizontal drag/fling with subtle tilt and peel arc.
  */
 @Composable
 fun ContinueReadingDeck(
@@ -94,7 +105,7 @@ fun ContinueReadingDeck(
                     .padding(horizontal = 18.dp)
             )
         } else {
-            CenteredPeekingContinueCarousel(
+            LayeredContinueCardDeck(
                 items = capped,
                 sourceNameFor = sourceNameFor,
                 langCode = langCode,
@@ -115,15 +126,18 @@ private fun FullWidthContinueCard(
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val percent = (progress.percentComplete / 100.0).toFloat().coerceIn(0f, 1f)
+    val g = com.example.ui.theme.LuciHubTheme.gradients
     Box(modifier = modifier.testTag("continue_full_width_card")) {
         Surface(
             shape = RoundedCornerShape(24.dp),
-            color = MaterialTheme.colorScheme.surfaceVariant,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.28f)),
+            color = Color.Transparent,
+            contentColor = MaterialTheme.colorScheme.onSurface,
+            border = BorderStroke(1.dp, g.heroCardBorder),
             modifier = Modifier
                 .fillMaxWidth()
                 .pressScale(interactionSource, pressedScale = 0.98f)
                 .clip(RoundedCornerShape(24.dp))
+                .background(g.heroCardSurface, RoundedCornerShape(24.dp))
                 .clickable(
                     interactionSource = interactionSource,
                     indication = androidx.compose.material3.ripple(),
@@ -218,15 +232,21 @@ private fun FullWidthContinueCard(
                         color = MaterialTheme.colorScheme.primary
                     )
                 }
-                LinearProgressIndicator(
-                    progress = { percent },
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(5.dp)
-                        .clip(RoundedCornerShape(4.dp)),
-                    color = MaterialTheme.colorScheme.primary,
-                    trackColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
-                )
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(g.progressTrack)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(percent)
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(g.progressFill)
+                    )
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -249,12 +269,13 @@ private fun FullWidthContinueCard(
                         onClick = onClick,
                         shape = RoundedCornerShape(50.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = MaterialTheme.colorScheme.primary,
-                            contentColor = MaterialTheme.colorScheme.onPrimary
+                            containerColor = Color.Transparent,
+                            contentColor = Color.White
                         ),
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
                         modifier = Modifier
                             .heightIn(min = 48.dp)
+                            .background(g.accentFill, RoundedCornerShape(50.dp))
                             .testTag("continue_resume_cta_${progress.manhwaId}")
                     ) {
                         Icon(
@@ -276,8 +297,101 @@ private fun FullWidthContinueCard(
     }
 }
 
+internal data class DeckCardTransform(
+    val translationXDp: Float,
+    val scale: Float,
+    val alpha: Float,
+    val rotationZDeg: Float,
+    val zIndex: Float,
+    val visible: Boolean,
+    val elevationDp: Float
+)
+
+/**
+ * Pure geometry for the two-sided stacked Continue Reading card deck.
+ * - delta == 0f: active front card centered at full size.
+ * - delta > 0f: upcoming cards peeking behind on the right edge.
+ * - delta < 0f: passed cards stacked behind on the left edge.
+ * Compensates for scale shrinkage so the visible peek stays crisp across phone/tablet widths.
+ */
+internal fun computeDeckCardTransform(
+    delta: Float,
+    cardWidthDp: Float,
+    reduceMotion: Boolean
+): DeckCardTransform {
+    val absDelta = delta.absoluteValue
+    if (absDelta > 2.35f) {
+        return DeckCardTransform(
+            translationXDp = 0f,
+            scale = 0.80f,
+            alpha = 0f,
+            rotationZDeg = 0f,
+            zIndex = 0f,
+            visible = false,
+            elevationDp = 0f
+        )
+    }
+
+    val dir = delta.sign
+    val peekLayer1 = (cardWidthDp * 0.044f).coerceIn(11f, 16f)
+    val peekLayer2 = (cardWidthDp * 0.078f).coerceIn(20f, 28f)
+
+    val scale = when {
+        absDelta <= 1f -> 1f - 0.08f * absDelta
+        absDelta <= 2f -> 0.92f - 0.08f * (absDelta - 1f)
+        else -> (0.84f - 0.04f * (absDelta - 2f)).coerceAtLeast(0.78f)
+    }
+    val alpha = when {
+        absDelta <= 1f -> 1f - 0.14f * absDelta
+        absDelta <= 2f -> 0.86f - 0.24f * (absDelta - 1f)
+        else -> (0.62f * (1f - (absDelta - 2f) / 0.35f)).coerceIn(0f, 0.62f)
+    }
+    val desiredPeekDp = when {
+        absDelta <= 1f -> peekLayer1 * absDelta
+        absDelta <= 2f -> peekLayer1 + (peekLayer2 - peekLayer1) * (absDelta - 1f)
+        else -> peekLayer2 + 6f * (absDelta - 2f)
+    }
+    // Compensate half of the horizontal shrinkage from scaling so the stack edge visibly peeks out
+    val halfWidthShrinkDp = (cardWidthDp * (1f - scale)) / 2f
+    // Subtle outward peel arc while actively transitioning between front (0) and layer 1 (1)
+    val peelArcDp = if (!reduceMotion && absDelta < 1f) {
+        sin(absDelta * PI).toFloat() * (cardWidthDp * 0.11f).coerceIn(24f, 42f)
+    } else 0f
+
+    val rotationZ = if (!reduceMotion && absDelta < 1.6f) {
+        if (absDelta <= 1f) {
+            val peelTilt = sin(absDelta * PI).toFloat() * 4.2f
+            dir * (peelTilt + absDelta * 1.1f)
+        } else {
+            val settleFade = 1f - ((absDelta - 1f) / 0.6f).coerceIn(0f, 1f)
+            dir * 1.1f * settleFade
+        }
+    } else 0f
+
+    val zIndex = when {
+        absDelta < 0.5f -> 10f - absDelta
+        absDelta <= 1.5f -> 6f - absDelta
+        else -> 3f - absDelta.coerceAtMost(2.5f)
+    }
+    val elevationDp = when {
+        absDelta < 0.5f -> 6f
+        absDelta < 1.5f -> 3f
+        else -> 1f
+    }
+
+    return DeckCardTransform(
+        translationXDp = dir * (halfWidthShrinkDp + desiredPeekDp + peelArcDp),
+        scale = scale,
+        alpha = alpha,
+        rotationZDeg = rotationZ,
+        zIndex = zIndex,
+        visible = alpha > 0.02f,
+        elevationDp = elevationDp
+    )
+}
+
 @Composable
-private fun CenteredPeekingContinueCarousel(
+private fun LayeredContinueCardDeck(
     items: List<ReadingProgress>,
     sourceNameFor: (String) -> String,
     langCode: String,
@@ -285,7 +399,37 @@ private fun CenteredPeekingContinueCarousel(
     modifier: Modifier = Modifier
 ) {
     val scope = rememberCoroutineScope()
-    val pagerState = rememberPagerState(initialPage = 0, pageCount = { items.size })
+    val density = LocalDensity.current
+    val reduceMotion = LocalReduceMotion.current
+    val haptics = rememberIosHaptic()
+    val lastIndex = (items.size - 1).coerceAtLeast(0)
+    val position = remember { Animatable(0f) }
+
+    LaunchedEffect(lastIndex) {
+        position.updateBounds(lowerBound = -0.35f, upperBound = lastIndex + 0.35f)
+        if (position.value > lastIndex.toFloat()) {
+            position.snapTo(lastIndex.toFloat())
+        }
+    }
+
+    val currentIndex by remember(lastIndex) {
+        derivedStateOf { position.value.roundToInt().coerceIn(0, lastIndex) }
+    }
+
+    fun settleTo(targetPage: Int, notifyHaptic: Boolean = false) {
+        val clamped = targetPage.coerceIn(0, lastIndex)
+        if (notifyHaptic && clamped != currentIndex) haptics.tick()
+        scope.launch {
+            if (reduceMotion) {
+                position.snapTo(clamped.toFloat())
+            } else {
+                position.animateTo(
+                    targetValue = clamped.toFloat(),
+                    animationSpec = MotionTokens.iosFluidSpring()
+                )
+            }
+        }
+    }
 
     Column(
         modifier = modifier.testTag("continue_stacked_deck"),
@@ -293,50 +437,103 @@ private fun CenteredPeekingContinueCarousel(
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-            val horizontalInset = if (maxWidth > 540.dp) {
-                ((maxWidth - 460.dp) / 2f).coerceAtLeast(40.dp)
-            } else {
-                38.dp
+            val horizontalInset = when {
+                maxWidth > 540.dp -> ((maxWidth - 420.dp) / 2f).coerceAtLeast(48.dp)
+                maxWidth < 380.dp -> 34.dp
+                else -> 38.dp
             }
-            HorizontalPager(
-                state = pagerState,
-                contentPadding = PaddingValues(horizontal = horizontalInset),
-                pageSpacing = 10.dp,
-                beyondViewportPageCount = 1,
-                key = { idx -> items[idx].manhwaId },
+            val cardWidth = (maxWidth - horizontalInset * 2f).coerceAtLeast(220.dp)
+            val cardWidthDp = cardWidth.value
+            val cardWidthPx = with(density) { cardWidth.toPx() }.coerceAtLeast(1f)
+            val velocityTracker = remember { VelocityTracker() }
+
+            Box(
+                contentAlignment = Alignment.Center,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(156.dp)
                     .testTag("continue_pager")
-            ) { page ->
-                val prog = items[page]
-                val pageOffset = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction)
-                    .absoluteValue
-                    .coerceIn(0f, 1f)
-                val smoothScale = 1f - 0.085f * pageOffset
-                val smoothAlpha = (1f - 0.36f * pageOffset).coerceIn(0.62f, 1f)
-                val isCentered = page == pagerState.currentPage
+                    .pointerInput(lastIndex, cardWidthPx, reduceMotion) {
+                        var dragStartPage = 0
+                        var dragPosition = 0f
+                        detectHorizontalDragGestures(
+                            onDragStart = {
+                                dragPosition = position.value
+                                dragStartPage = dragPosition.roundToInt().coerceIn(0, lastIndex)
+                                velocityTracker.resetTracking()
+                                scope.launch { position.stop() }
+                            },
+                            onHorizontalDrag = { change, dragAmount ->
+                                change.consume()
+                                velocityTracker.addPosition(change.uptimeMillis, change.position)
+                                val rawDelta = -dragAmount / cardWidthPx
+                                val dampedDelta = if (
+                                    (dragPosition < 0f && rawDelta < 0f) ||
+                                    (dragPosition > lastIndex.toFloat() && rawDelta > 0f)
+                                ) {
+                                    rawDelta * 0.28f
+                                } else {
+                                    rawDelta
+                                }
+                                dragPosition = (dragPosition + dampedDelta).coerceIn(-0.32f, lastIndex + 0.32f)
+                                val snapTarget = dragPosition
+                                scope.launch { position.snapTo(snapTarget) }
+                            },
+                            onDragCancel = {
+                                settleTo(dragPosition.roundToInt())
+                            },
+                            onDragEnd = {
+                                val velocityX = velocityTracker.calculateVelocity().x
+                                val cur = dragPosition
+                                val travel = cur - dragStartPage
+                                val target = when {
+                                    velocityX < -650f -> maxOf(dragStartPage + 1, cur.roundToInt())
+                                    velocityX > 650f -> minOf(dragStartPage - 1, cur.roundToInt())
+                                    travel >= 0.28f -> kotlin.math.ceil(cur).toInt()
+                                    travel <= -0.28f -> kotlin.math.floor(cur).toInt()
+                                    else -> dragStartPage
+                                }.coerceIn(0, lastIndex)
+                                settleTo(target, notifyHaptic = true)
+                            }
+                        )
+                    }
+            ) {
+                items.forEachIndexed { idx, prog ->
+                    val delta = idx - position.value
+                    val t = computeDeckCardTransform(
+                        delta = delta,
+                        cardWidthDp = cardWidthDp,
+                        reduceMotion = reduceMotion
+                    )
+                    if (!t.visible) return@forEachIndexed
+                    val isFront = idx == currentIndex
 
-                DeckCardFace(
-                    progress = prog,
-                    sourceName = sourceNameFor(prog.manhwaId),
-                    langCode = langCode,
-                    isFront = isCentered,
-                    onClick = {
-                        if (isCentered) {
-                            onResume(prog)
-                        } else {
-                            scope.launch { pagerState.animateScrollToPage(page) }
-                        }
-                    },
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer {
-                            scaleX = smoothScale
-                            scaleY = smoothScale
-                            alpha = smoothAlpha
-                        }
-                )
+                    DeckCardFace(
+                        progress = prog,
+                        sourceName = sourceNameFor(prog.manhwaId),
+                        langCode = langCode,
+                        isFront = isFront,
+                        elevationDp = t.elevationDp,
+                        onClick = {
+                            if (isFront) {
+                                onResume(prog)
+                            } else {
+                                settleTo(idx, notifyHaptic = true)
+                            }
+                        },
+                        modifier = Modifier
+                            .width(cardWidth)
+                            .height(156.dp)
+                            .zIndex(t.zIndex)
+                            .graphicsLayer {
+                                translationX = with(density) { t.translationXDp.dp.toPx() }
+                                scaleX = t.scale
+                                scaleY = t.scale
+                                alpha = t.alpha
+                                rotationZ = t.rotationZDeg
+                            }
+                    )
+                }
             }
         }
 
@@ -349,10 +546,10 @@ private fun CenteredPeekingContinueCarousel(
             verticalAlignment = Alignment.CenterVertically
         ) {
             items.forEachIndexed { idx, _ ->
-                val active = idx == pagerState.currentPage
+                val active = idx == currentIndex
                 val dotWidth by animateDpAsState(
                     targetValue = if (active) 20.dp else 6.dp,
-                    animationSpec = MotionTokens.snappySpring(),
+                    animationSpec = if (reduceMotion) snap() else MotionTokens.snappySpring(),
                     label = "deckDotWidth"
                 )
                 val dotColor by animateColorAsState(
@@ -361,21 +558,25 @@ private fun CenteredPeekingContinueCarousel(
                     } else {
                         MaterialTheme.colorScheme.outline.copy(alpha = 0.55f)
                     },
-                    animationSpec = tween(MotionTokens.QUICK_MS),
+                    animationSpec = tween(if (reduceMotion) 0 else MotionTokens.QUICK_MS),
                     label = "deckDotColor"
                 )
+                val g = com.example.ui.theme.LuciHubTheme.gradients
                 Box(
                     modifier = Modifier
                         .padding(horizontal = 3.dp)
                         .height(6.dp)
                         .width(dotWidth)
                         .clip(CircleShape)
-                        .background(dotColor)
+                        .then(
+                            if (active) Modifier.background(g.progressFill)
+                            else Modifier.background(dotColor)
+                        )
                 )
             }
             Spacer(modifier = Modifier.width(6.dp))
             Text(
-                text = "${pagerState.currentPage + 1}/${items.size}",
+                text = "${currentIndex + 1}/${items.size}",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -389,27 +590,32 @@ private fun DeckCardFace(
     sourceName: String,
     langCode: String,
     isFront: Boolean,
+    elevationDp: Float = if (isFront) 6f else 2f,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val percent = (progress.percentComplete / 100.0).toFloat().coerceIn(0f, 1f)
     val interactionSource = remember { MutableInteractionSource() }
     val haptics = rememberIosHaptic()
+    val g = com.example.ui.theme.LuciHubTheme.gradients
+    val cardShape = RoundedCornerShape(24.dp)
     Surface(
-        shape = RoundedCornerShape(24.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant,
+        shape = cardShape,
+        color = Color.Transparent,
+        contentColor = MaterialTheme.colorScheme.onSurface,
         border = BorderStroke(
             width = 1.dp,
-            color = if (isFront) {
-                MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)
-            } else {
-                MaterialTheme.colorScheme.outline.copy(alpha = 0.32f)
-            }
+            color = if (isFront) g.heroCardBorder else g.backCardBorder
         ),
-        shadowElevation = if (isFront) 6.dp else 2.dp,
         modifier = modifier
             .pressScale(interactionSource, pressedScale = 0.975f)
-            .clip(RoundedCornerShape(24.dp))
+            .graphicsLayer {
+                shadowElevation = elevationDp.dp.toPx()
+                shape = cardShape
+                clip = false
+            }
+            .clip(cardShape)
+            .background(if (isFront) g.heroCardSurface else g.backCardSurface, cardShape)
             .clickable(
                 interactionSource = interactionSource,
                 indication = androidx.compose.material3.ripple()
@@ -486,15 +692,21 @@ private fun DeckCardFace(
                         color = MaterialTheme.colorScheme.primary
                     )
                 }
-                LinearProgressIndicator(
-                    progress = { percent },
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(5.dp)
-                        .clip(RoundedCornerShape(4.dp)),
-                    color = MaterialTheme.colorScheme.primary,
-                    trackColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
-                )
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(g.progressTrack)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(percent)
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(g.progressFill)
+                    )
+                }
             }
         }
     }

@@ -1,10 +1,14 @@
 package com.example.ui.screens
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.ui.graphics.Color
+import com.example.ui.theme.LuciHubTheme
+import com.example.ui.theme.luciHubScreenBackground
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -124,7 +128,7 @@ fun LibraryScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
+            .luciHubScreenBackground()
     ) {
         FloatingTopBarSurface {
             Row(
@@ -265,14 +269,18 @@ fun LibraryScreen(
                             itemsIndexed(favoriteBooks, key = { _, it -> it.id }) { idx, item ->
                                 val cardInteraction = remember { MutableInteractionSource() }
                                 val haptics = rememberIosHaptic()
+                                val g = LuciHubTheme.gradients
                                 Surface(
                                     shape = RoundedCornerShape(18.dp),
-                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    color = Color.Transparent,
+                                    contentColor = MaterialTheme.colorScheme.onSurface,
+                                    border = BorderStroke(1.dp, g.cardBorder),
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .staggeredEntrance(index = idx, key = "lib_fav_${item.id}")
                                         .pressScale(cardInteraction, pressedScale = 0.975f)
                                         .clip(RoundedCornerShape(18.dp))
+                                        .background(g.cardSurface, RoundedCornerShape(18.dp))
                                         .clickable(
                                             interactionSource = cardInteraction,
                                             indication = LocalIndication.current
@@ -353,12 +361,16 @@ fun LibraryScreen(
 
                     LibraryTab.PAGES -> {
                         items(pageBookmarks, key = { it.id }) { bm ->
+                            val g = LuciHubTheme.gradients
                             Surface(
                                 shape = RoundedCornerShape(18.dp),
-                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                color = Color.Transparent,
+                                contentColor = MaterialTheme.colorScheme.onSurface,
+                                border = BorderStroke(1.dp, g.cardBorder),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(18.dp))
+                                    .background(g.cardSurface, RoundedCornerShape(18.dp))
                                     .clickable { onOpenReader(bm.manhwaId, bm.chapterId.ifBlank { null }) }
                             ) {
                                 Row(
@@ -394,12 +406,16 @@ fun LibraryScreen(
 
                     LibraryTab.OFFLINE -> {
                         items(state.offlineChapters, key = { it.chapterKey }) { off ->
+                            val g = LuciHubTheme.gradients
                             Surface(
                                 shape = RoundedCornerShape(18.dp),
-                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                color = Color.Transparent,
+                                contentColor = MaterialTheme.colorScheme.onSurface,
+                                border = BorderStroke(1.dp, g.cardBorder),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(18.dp))
+                                    .background(g.cardSurface, RoundedCornerShape(18.dp))
                                     .clickable { onOpenReader(off.manhwaId, off.chapterId) }
                             ) {
                                 Row(
@@ -431,12 +447,16 @@ fun LibraryScreen(
 
                     LibraryTab.HISTORY -> {
                         items(state.progressList, key = { it.manhwaId }) { prog ->
+                            val g = LuciHubTheme.gradients
                             Surface(
                                 shape = RoundedCornerShape(18.dp),
-                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                color = Color.Transparent,
+                                contentColor = MaterialTheme.colorScheme.onSurface,
+                                border = BorderStroke(1.dp, g.cardBorder),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(18.dp))
+                                    .background(g.cardSurface, RoundedCornerShape(18.dp))
                                     .clickable { onOpenReader(prog.manhwaId, prog.chapterId) }
                             ) {
                                 Row(
@@ -475,14 +495,21 @@ fun LibraryScreen(
             // Bottom terracotta CTA matching left screen in reference
             item {
                 Spacer(modifier = Modifier.height(8.dp))
+                val g = LuciHubTheme.gradients
                 Button(
                     onClick = onSyncAll,
                     enabled = !state.isSyncingSources,
                     shape = RoundedCornerShape(50.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color.Transparent,
+                        contentColor = Color.White,
+                        disabledContainerColor = Color.Transparent,
+                        disabledContentColor = Color.White.copy(alpha = 0.7f)
+                    ),
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(54.dp)
+                        .background(g.accentFill, RoundedCornerShape(50.dp))
                         .testTag("library_sync_cta")
                 ) {
                     Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -517,10 +544,15 @@ private fun LibraryEmptyState(tab: LibraryTab) {
         LibraryTab.OFFLINE -> "Unduh bab dari halaman detail manhwa agar bisa dibaca tanpa internet."
         LibraryTab.HISTORY -> "Riwayat dan posisi halaman terakhir akan tercatat otomatis saat kamu membaca."
     }
+    val g = LuciHubTheme.gradients
     Surface(
         shape = RoundedCornerShape(22.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant,
-        modifier = Modifier.fillMaxWidth()
+        color = Color.Transparent,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        border = BorderStroke(1.dp, g.cardBorder),
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(g.heroCardSurface, RoundedCornerShape(22.dp))
     ) {
         Column(
             modifier = Modifier

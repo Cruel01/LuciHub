@@ -949,8 +949,48 @@ enum class FetchFailureCategory {
     ENDPOINT_NOT_FOUND_404,
     RATE_LIMITED_429,
     SERVER_ERROR_5XX,
-    PAYWALLED
+    PAYWALLED,
+    PARSER_FAILURE
 }
+
+enum class CatalogResponseOutcome {
+    PARSED_WITH_ITEMS,
+    RECOGNIZED_EMPTY,
+    HTML_EMPTY,
+    SCHEMA_UNRECOGNIZED,
+    MALFORMED_RESPONSE,
+    HTTP_ERROR
+}
+
+enum class CatalogFallbackPolicy {
+    NETWORK_ONLY,
+    NETWORK_WITH_WEBVIEW,
+    MANUAL_VERIFICATION_ONLY
+}
+
+enum class SmartSearchSourceStatusCode {
+    LOADING,
+    SUCCESS_WITH_RESULTS,
+    EMPTY_CONFIRMED,
+    PARSER_FAILURE,
+    HTTP_ERROR,
+    TIMEOUT,
+    RATE_LIMITED,
+    CLOUDFLARE_BLOCKED,
+    NETWORK_ERROR,
+    UNSUPPORTED,
+    CANCELLED
+}
+
+data class SmartSearchSourceStatus(
+    val sourceId: String,
+    val sourceName: String,
+    val statusCode: SmartSearchSourceStatusCode,
+    val itemCount: Int = 0,
+    val durationMs: Long = 0L,
+    val httpCode: Int = 0,
+    val message: String = ""
+)
 
 data class CoverSource(
     val imageUrl: String = "",
@@ -980,7 +1020,14 @@ data class SourceStatusSummary(
     val logicalPageIndex: Int = 1,
     val attempts: List<FetchAttemptDiagnostic> = emptyList(),
     val anomalyNotes: List<String> = emptyList(),
-    val sourceId: String = ""
+    val sourceId: String = "",
+    val durationMs: Long = 0L,
+    val responseOutcome: CatalogResponseOutcome = when {
+        success && itemCount > 0 -> CatalogResponseOutcome.PARSED_WITH_ITEMS
+        success && itemCount == 0 -> CatalogResponseOutcome.RECOGNIZED_EMPTY
+        failureCategory == FetchFailureCategory.PARSER_FAILURE -> CatalogResponseOutcome.SCHEMA_UNRECOGNIZED
+        else -> CatalogResponseOutcome.HTTP_ERROR
+    }
 )
 
 data class BulkGetSummary(
@@ -1102,7 +1149,19 @@ data class SmartSearchGroup(
 data class SmartSearchOutcome(
     val groups: List<SmartSearchGroup>,
     val statuses: List<SourceStatusSummary>,
-    val expandedVariants: List<String> = emptyList()
+    val expandedVariants: List<String> = emptyList(),
+    val sourceStatuses: List<SmartSearchSourceStatus> = emptyList()
+)
+
+data class SmartSearchUiState(
+    val isSearching: Boolean = false,
+    val activeQuery: String = "",
+    val hasSearched: Boolean = false,
+    val sessionId: Long = 0L,
+    val groups: List<SmartSearchGroup> = emptyList(),
+    val expandedVariants: List<String> = emptyList(),
+    val sourceStatuses: List<SmartSearchSourceStatus> = emptyList(),
+    val errorMessage: String? = null
 )
 
 data class SourceDiagnosticProbeResult(

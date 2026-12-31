@@ -373,9 +373,9 @@ class FrontendScanlationAuditUiTest {
         assertTrue(nyxSearch.success)
         assertEquals(1, nyxSearch.items.size)
 
-        // Drive live source tester UI inside SettingsBottomSheet
+        // SettingsBottomSheet intentionally keeps developer diagnostics hidden from users
         composeTestRule.setContent {
-            var currentProbe by remember { mutableStateOf<SourceDiagnosticProbeResult?>(null) }
+            var currentProbe by remember { mutableStateOf<SourceDiagnosticProbeResult?>(probeBySource["src_vortexscan"]) }
             CompositionLocalProvider(LocalAppStrings provides AppStrings.forCode("id")) {
                 HalamanTheme(darkTheme = true) {
                     SettingsBottomSheet(
@@ -397,22 +397,13 @@ class FrontendScanlationAuditUiTest {
             }
         }
         composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithTag("settings_diagnostics_toggle").performScrollTo().performClick()
-        composeTestRule.waitForIdle()
-
-        composeTestRule.onNodeWithTag("probe_source_chip_src_vortexscan").performScrollTo().performClick()
-        composeTestRule.onNodeWithTag("settings_run_live_probe_button").performScrollTo().performClick()
-        composeTestRule.waitForIdle()
-
-        composeTestRule.onNodeWithTag("settings_live_probe_result").performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithText("Hasil Uji: Vortexscan", substring = false).assertIsDisplayed()
-        composeTestRule.onNodeWithText("1. Daftar Judul", substring = true).assertIsDisplayed()
-        composeTestRule.onNodeWithText("3. Halaman Isi Komik", substring = true).assertIsDisplayed()
-        composeTestRule.onNodeWithText("3 halaman komik berhasil dimuat", substring = true).assertIsDisplayed()
+        composeTestRule.onNodeWithTag("settings_diagnostics_card").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("settings_diagnostics_toggle").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("settings_live_probe_result").assertDoesNotExist()
     }
 
     @Test
-    fun `cloudflare blocked probe offers WebView verification button and invokes handler`() {
+    fun `cloudflare blocked probe reports blocked status cleanly while Settings hides diagnostic panel`() {
         val fetcher = buildSixSourceFetcher(asuraBlocked = true)
         val repo = HalamanRepository(offlineDb = db, isGuest = true, fetcher = fetcher)
         val sources = allSixSources()
@@ -421,7 +412,6 @@ class FrontendScanlationAuditUiTest {
         assertFalse(probe.catalogOk)
         assertEquals(ChapterAccessStatus.BLOCKED, probe.accessStatus)
 
-        var webViewOpenedFor = ""
         composeTestRule.setContent {
             CompositionLocalProvider(LocalAppStrings provides AppStrings.forCode("id")) {
                 HalamanTheme(darkTheme = true) {
@@ -436,21 +426,15 @@ class FrontendScanlationAuditUiTest {
                         onSignOut = {},
                         sources = sources,
                         liveProbeResult = probe,
-                        onOpenSourceWebView = { src -> webViewOpenedFor = src.name }
+                        onOpenSourceWebView = {}
                     )
                 }
             }
         }
         composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithTag("settings_diagnostics_toggle").performScrollTo().performClick()
-        composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithTag("settings_probe_open_webview_button")
-            .performScrollTo()
-            .assertIsDisplayed()
-            .assertHeightIsAtLeast(48.dp)
-            .performClick()
-        composeTestRule.waitForIdle()
-        assertEquals("Asurascan", webViewOpenedFor)
+        composeTestRule.onNodeWithTag("settings_diagnostics_card").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("settings_diagnostics_toggle").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("settings_probe_open_webview_button").assertDoesNotExist()
     }
 
     @Test
@@ -614,13 +598,9 @@ class FrontendScanlationAuditUiTest {
             }
         }
         composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithTag("settings_diagnostics_toggle").performScrollTo().performClick()
-        composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithTag("settings_live_probe_result").performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithText("Hasil Uji: Valirscan").performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithText("3. Halaman Isi Komik: 3 halaman komik berhasil dimuat", substring = true)
-            .performScrollTo()
-            .assertIsDisplayed()
+        composeTestRule.onNodeWithTag("settings_diagnostics_card").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("settings_diagnostics_toggle").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("settings_live_probe_result").assertDoesNotExist()
     }
 
     @Test

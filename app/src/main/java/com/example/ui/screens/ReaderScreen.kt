@@ -509,13 +509,13 @@ fun ReaderScreen(
                         Text(
                             text = when {
                                 isPaywalled && readerState.accessMessage.isNotBlank() ->
-                                    "${readerState.accessMessage}. Jika kamu memiliki akses di situs sumber, buka lewat Mode WebView atau Browser."
+                                    "${readerState.accessMessage}. Jika kamu memiliki akses di situs sumber, buka langsung lewat halaman situs atau browser."
                                 isPaywalled ->
-                                    "Bab ini terkunci atau memerlukan koin/akses awal di situs sumber. Kamu tetap bisa membukanya di Mode WebView atau pindah ke bab gratis."
+                                    "Bab ini terkunci atau memerlukan akses awal di situs sumber. Kamu tetap bisa membukanya di halaman situs atau pindah ke bab gratis."
                                 readerState.accessMessage.isNotBlank() ->
-                                    "${readerState.accessMessage} Kamu bisa langsung mencoba Mode WebView di dalam aplikasi."
+                                    "${readerState.accessMessage} Kamu bisa langsung membukanya lewat halaman situs di dalam aplikasi."
                                 else ->
-                                    "Situs sumber mungkin memakai proteksi Cloudflare/JavaScript. Kamu bisa langsung membuka bab ini dengan Mode WebView di dalam aplikasi."
+                                    "Halaman ini memerlukan verifikasi di situs sumber. Kamu bisa langsung membukanya lewat halaman situs di dalam aplikasi."
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -537,7 +537,7 @@ fun ReaderScreen(
                                 ) {
                                     Icon(Icons.Rounded.Language, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(modifier = Modifier.width(8.dp))
-                                    Text("Buka Mode WebView")
+                                    Text("Buka Halaman Situs")
                                 }
                             }
                             if (isPaywalled && (prevFree != null || nextFree != null)) {
@@ -978,7 +978,7 @@ fun ReaderScreen(
                                     verticalArrangement = Arrangement.spacedBy(10.dp)
                                 ) {
                                     Text(
-                                        text = "Hanya ${readerState.pages.size} panel terdeteksi. Jika isi bab tidak lengkap, coba Mode WebView di dalam aplikasi.",
+                                        text = "Hanya ${readerState.pages.size} panel terdeteksi. Jika isi bab belum lengkap, coba buka halaman situs di dalam aplikasi.",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSecondaryContainer
                                     )
@@ -996,7 +996,7 @@ fun ReaderScreen(
                                             ) {
                                                 Icon(Icons.Rounded.Language, contentDescription = null, modifier = Modifier.size(18.dp))
                                                 Spacer(modifier = Modifier.width(6.dp))
-                                                Text("Mode WebView")
+                                                Text("Buka Situs")
                                             }
                                         }
                                         readerState.activeChapter?.let { active ->
@@ -1040,7 +1040,7 @@ fun ReaderScreen(
                                     verticalArrangement = Arrangement.spacedBy(10.dp)
                                 ) {
                                     Text(
-                                        text = "${failedPageReasons.size} dari ${readerState.pages.size} panel gagal dimuat. Server gambar mungkin memblokir hotlink atau perlu WebView.",
+                                        text = "${failedPageReasons.size} dari ${readerState.pages.size} panel gagal dimuat. Coba muat ulang atau buka halaman situs.",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onErrorContainer
                                     )
@@ -1072,7 +1072,7 @@ fun ReaderScreen(
                                             ) {
                                                 Icon(Icons.Rounded.Language, contentDescription = null, modifier = Modifier.size(18.dp))
                                                 Spacer(modifier = Modifier.width(6.dp))
-                                                Text("WebView")
+                                                Text("Buka Situs")
                                             }
                                         }
                                     }
@@ -1846,7 +1846,7 @@ private fun ReaderPageErrorCard(
                     ) {
                         Icon(Icons.Rounded.Language, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("WebView")
+                        Text("Buka Situs")
                     }
                 }
             }
@@ -1855,22 +1855,17 @@ private fun ReaderPageErrorCard(
 }
 
 private fun formatReaderImageError(throwable: Throwable?, imageUrl: String): String {
-    val host = runCatching { URI(imageUrl).host.orEmpty() }.getOrDefault("")
-    val hostSuffix = if (host.isNotBlank()) " ($host)" else ""
     return when (throwable) {
-        is HttpException -> when (val code = throwable.response.code) {
-            403 -> "Ditolak server / proteksi hotlink (HTTP 403)$hostSuffix"
-            404 -> "Gambar tidak ditemukan (HTTP 404)$hostSuffix"
-            429 -> "Terlalu banyak permintaan ke CDN (HTTP 429)$hostSuffix"
-            503 -> "Proteksi Cloudflare / server sibuk (HTTP 503)$hostSuffix"
-            else -> "Gagal unduh gambar (HTTP $code)$hostSuffix"
+        is HttpException -> when (throwable.response.code) {
+            403 -> "Akses gambar dibatasi sementara"
+            404 -> "Gambar tidak ditemukan"
+            429 -> "Sumber sedang sibuk, coba lagi sebentar"
+            503 -> "Situs sumber sedang sibuk"
+            else -> "Gagal memuat gambar"
         }
-        is SocketTimeoutException -> "Koneksi ke server gambar timeout$hostSuffix"
-        is UnknownHostException -> "Domain gambar tidak dapat dijangkau$hostSuffix"
-        is SSLException -> "Koneksi SSL ke server gambar diblokir/gagal$hostSuffix"
-        else -> {
-            val raw = throwable?.localizedMessage?.take(90).orEmpty()
-            if (raw.isNotBlank()) "$raw$hostSuffix" else "Gagal memuat gambar$hostSuffix"
-        }
+        is SocketTimeoutException -> "Waktu muat gambar habis"
+        is UnknownHostException -> "Situs gambar tidak dapat dijangkau"
+        is SSLException -> "Koneksi aman gagal saat memuat gambar"
+        else -> "Gagal memuat gambar"
     }
 }

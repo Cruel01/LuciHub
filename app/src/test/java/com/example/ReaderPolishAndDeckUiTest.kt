@@ -23,13 +23,16 @@ import com.example.data.model.ManhwaItem
 import com.example.data.model.ReaderPreferences
 import com.example.data.model.ReadingProgress
 import com.example.ui.components.ContinueReadingDeck
+import com.example.ui.components.computeDeckCardTransform
 import com.example.ui.screens.ExplorerScreen
 import com.example.ui.screens.ReaderScreen
 import com.example.ui.theme.HalamanTheme
 import com.example.viewmodel.HalamanUiState
 import com.example.viewmodel.ReaderSessionState
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import kotlin.math.abs
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -129,6 +132,52 @@ class ReaderPolishAndDeckUiTest {
         }
         composeRule.waitForIdle()
         composeRule.onNodeWithText("1/3").assertIsDisplayed()
+    }
+
+    @Test
+    fun computeDeckCardTransform_handlesTwoSidedStackPeeksAndVisibleCompensation() {
+        val cardWidthDp = 335f
+        val front = computeDeckCardTransform(delta = 0f, cardWidthDp = cardWidthDp, reduceMotion = false)
+        assertEquals(0f, front.translationXDp, 0.01f)
+        assertEquals(1f, front.scale, 0.001f)
+        assertEquals(1f, front.alpha, 0.001f)
+        assertEquals(0f, front.rotationZDeg, 0.001f)
+        assertTrue(front.visible)
+
+        // Position 1/3: upcoming cards peek cleanly to the right with compensated scale shrinkage
+        val right1 = computeDeckCardTransform(delta = 1f, cardWidthDp = cardWidthDp, reduceMotion = false)
+        val right2 = computeDeckCardTransform(delta = 2f, cardWidthDp = cardWidthDp, reduceMotion = false)
+        assertTrue(right1.translationXDp > 0f)
+        assertTrue(right2.translationXDp > right1.translationXDp)
+        assertTrue(front.zIndex > right1.zIndex && right1.zIndex > right2.zIndex)
+        assertTrue(front.scale > right1.scale && right1.scale > right2.scale)
+        assertTrue(front.alpha > right1.alpha && right1.alpha > right2.alpha)
+
+        val visiblePeek1 = right1.translationXDp - (cardWidthDp * (1f - right1.scale)) / 2f
+        val visiblePeek2 = right2.translationXDp - (cardWidthDp * (1f - right2.scale)) / 2f
+        assertTrue("Layer 1 peek ($visiblePeek1 dp) should visibly protrude", visiblePeek1 in 11f..16f)
+        assertTrue("Layer 2 peek ($visiblePeek2 dp) should visibly protrude beyond layer 1", visiblePeek2 in 20f..28f)
+
+        // Position 3/3: passed cards stack symmetrically to the left
+        val left1 = computeDeckCardTransform(delta = -1f, cardWidthDp = cardWidthDp, reduceMotion = false)
+        val left2 = computeDeckCardTransform(delta = -2f, cardWidthDp = cardWidthDp, reduceMotion = false)
+        assertEquals(-right1.translationXDp, left1.translationXDp, 0.01f)
+        assertEquals(-right2.translationXDp, left2.translationXDp, 0.01f)
+        assertEquals(right1.scale, left1.scale, 0.001f)
+        assertEquals(right1.alpha, left1.alpha, 0.001f)
+        assertEquals(-right1.rotationZDeg, left1.rotationZDeg, 0.001f)
+
+        // Position 2/3: mid-drag peel arc & tilt vs reduced motion
+        val midMotion = computeDeckCardTransform(delta = 0.5f, cardWidthDp = cardWidthDp, reduceMotion = false)
+        val midReduced = computeDeckCardTransform(delta = 0.5f, cardWidthDp = cardWidthDp, reduceMotion = true)
+        assertTrue(abs(midMotion.rotationZDeg) > 1f)
+        assertTrue(midMotion.translationXDp > midReduced.translationXDp)
+        assertEquals(0f, midReduced.rotationZDeg, 0.001f)
+
+        // Beyond layer 2: hidden for lightweight rendering
+        val hidden = computeDeckCardTransform(delta = 2.5f, cardWidthDp = cardWidthDp, reduceMotion = false)
+        assertFalse(hidden.visible)
+        assertEquals(0f, hidden.alpha, 0.001f)
     }
 
     @Test

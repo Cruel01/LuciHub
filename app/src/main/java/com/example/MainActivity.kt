@@ -66,6 +66,7 @@ import com.example.ui.components.SettingsBottomSheet
 import com.example.ui.components.SourceVerificationWebViewDialog
 import com.example.ui.components.UpdateAvailableDialog
 import com.example.ui.components.isSystemReduceMotionEnabled
+import com.example.ui.screens.CatalogBrowseScreen
 import com.example.ui.screens.DetailScreen
 import com.example.ui.screens.ExplorerScreen
 import com.example.ui.screens.HomeScreen
@@ -139,6 +140,7 @@ private fun HalamanAuthenticatedApp(
     val readerState by vm.readerState.collectAsStateWithLifecycle()
     val lastSyncDiagnostics by vm.lastSyncDiagnostics.collectAsStateWithLifecycle()
     val liveProbeResult by vm.liveProbeResult.collectAsStateWithLifecycle()
+    val browseState by vm.browseState.collectAsStateWithLifecycle()
 
     val isDarkNow = shouldUseDarkTheme(state.preferences, systemDark)
     val systemReduceMotion = remember(context) { isSystemReduceMotionEnabled(context) }
@@ -286,6 +288,8 @@ private fun HalamanAuthenticatedApp(
         ) {
             Box(modifier = Modifier.fillMaxSize()) {
                 Scaffold(
+                    containerColor = androidx.compose.ui.graphics.Color.Transparent,
+                    contentColor = androidx.compose.material3.MaterialTheme.colorScheme.onBackground,
                     contentWindowInsets = WindowInsets(0),
                     snackbarHost = {
                         SnackbarHost(
@@ -388,7 +392,11 @@ private fun HalamanAuthenticatedApp(
                                     onCoverLoadFailed = { item, kind -> vm.recoverSavedItemCover(item, failureKind = kind, allowReplaceCover = true) },
                                     onRequestMissingCovers = vm::enqueueMissingCoverRecovery,
                                     onResetSourcePagination = { srcId, genre -> vm.resetSourcePagination(srcId, genre) },
-                                    onSelectActiveFetchSource = vm::setActiveFetchSource
+                                    onSelectActiveFetchSource = vm::setActiveFetchSource,
+                                    onOpenBrowseCatalog = {
+                                        vm.openBrowseCatalog()
+                                        overlayRoute = ScreenRoute.BrowseCatalog
+                                    }
                                 )
 
                                 2 -> LibraryScreen(
@@ -440,6 +448,7 @@ private fun HalamanAuthenticatedApp(
                             contentKey = { route ->
                                 when (route) {
                                     null -> "tabs_visible"
+                                    ScreenRoute.BrowseCatalog -> "browse_catalog"
                                     is ScreenRoute.Detail -> "detail_${route.manhwaId}"
                                     is ScreenRoute.Reader -> "reader_${route.manhwaId}"
                                     else -> "tabs_visible"
@@ -449,6 +458,25 @@ private fun HalamanAuthenticatedApp(
                             modifier = Modifier.fillMaxSize()
                         ) { route ->
                             when (route) {
+                                ScreenRoute.BrowseCatalog -> {
+                                    CatalogBrowseScreen(
+                                        browseState = browseState,
+                                        onBack = { overlayRoute = null },
+                                        onUpdateFilter = vm::updateBrowseFilter,
+                                        onRefresh = vm::refreshBrowseCatalog,
+                                        onLoadMore = vm::loadMoreBrowse,
+                                        onRetrySource = vm::retryBrowseSource,
+                                        onSaveVariant = { groupKey, title, variant ->
+                                            vm.saveBrowseVariantToLibrary(groupKey, title, variant)
+                                        },
+                                        onReadVariant = { groupKey, title, variant ->
+                                            vm.saveBrowseVariantToLibrary(groupKey, title, variant) { savedId ->
+                                                overlayRoute = ScreenRoute.Detail(savedId)
+                                            }
+                                        }
+                                    )
+                                }
+
                                 is ScreenRoute.Detail -> {
                                     val manhwa = state.library.firstOrNull { it.id == route.manhwaId }
                                     if (manhwa == null) {

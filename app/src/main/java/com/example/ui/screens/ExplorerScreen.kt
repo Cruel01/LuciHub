@@ -12,6 +12,9 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.ui.graphics.Color
+import com.example.ui.theme.LuciHubTheme
+import com.example.ui.theme.luciHubScreenBackground
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -184,7 +187,8 @@ fun ExplorerScreen(
     onCoverLoadFailed: (ManhwaItem, com.example.core.ImageFailureKind) -> Unit = { _, _ -> },
     onRequestMissingCovers: (List<ManhwaItem>) -> Unit = {},
     onResetSourcePagination: (sourceId: String, targetGenre: String) -> Unit = { _, _ -> },
-    onSelectActiveFetchSource: (sourceId: String) -> Unit = {}
+    onSelectActiveFetchSource: (sourceId: String) -> Unit = {},
+    onOpenBrowseCatalog: () -> Unit = {}
 ) {
     val strings = LocalAppStrings.current
     val missingCoverIdsKey = remember(state.library) {
@@ -257,7 +261,7 @@ fun ExplorerScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
+            .luciHubScreenBackground()
     ) {
         val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
         val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
@@ -297,6 +301,33 @@ fun ExplorerScreen(
                         .padding(horizontal = 18.dp)
                         .testTag("explorer_search_input")
                 )
+            }
+
+            // Dedicated entry point to live multi-source Browse Catalog (decoupled from Batch Fetch)
+            if (state.searchQuery.isBlank()) {
+                item {
+                    val isEn = strings.langCode == "en"
+                    FilledTonalButton(
+                        onClick = onOpenBrowseCatalog,
+                        shape = RoundedCornerShape(50.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 18.dp)
+                            .heightIn(min = 48.dp)
+                            .testTag("explorer_open_browse_catalog_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Public,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (isEn) "Browse Multi-Source Catalog" else "Jelajah Katalog Multisumber",
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                    }
+                }
             }
 
             // Quick Theme Chips & Recent Search History (shown when search box is empty)
@@ -756,12 +787,16 @@ fun ExplorerScreen(
             if (filteredLibrary.isEmpty()) {
                 if (hasActiveSearchQuery && state.smartSearchResults.isNotEmpty()) {
                     item {
+                        val g = LuciHubTheme.gradients
                         Surface(
                             shape = RoundedCornerShape(16.dp),
-                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            color = Color.Transparent,
+                            contentColor = MaterialTheme.colorScheme.onSurface,
+                            border = BorderStroke(1.dp, g.cardBorder),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 18.dp, vertical = 6.dp)
+                                .background(g.heroCardSurface, RoundedCornerShape(16.dp))
                                 .testTag("explorer_compact_global_hint")
                         ) {
                             Row(
@@ -794,12 +829,16 @@ fun ExplorerScreen(
                     }
                 } else {
                 item {
+                    val g = LuciHubTheme.gradients
                     Surface(
                         shape = RoundedCornerShape(24.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        color = Color.Transparent,
+                        contentColor = MaterialTheme.colorScheme.onSurface,
+                        border = BorderStroke(1.dp, g.cardBorder),
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 18.dp, vertical = 10.dp)
+                            .background(g.heroCardSurface, RoundedCornerShape(24.dp))
                     ) {
                         Column(
                             modifier = Modifier.padding(horizontal = 24.dp, vertical = 26.dp),
@@ -827,7 +866,7 @@ fun ExplorerScreen(
                                 text = when {
                                     hasActiveSearchQuery -> "Judul \"${state.searchQuery.trim()}\" belum ada di pustaka. Cari melalui situs scanlation?"
                                     hasLibraryItems -> "Coba ubah filter sumber atau genre."
-                                    else -> "Ketuk tombol Fetch di kanan bawah untuk mengambil katalog terbaru dari situs yang aktif."
+                                    else -> "Ketuk tombol di kanan bawah untuk mengambil bacaan terbaru."
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -959,36 +998,71 @@ fun ExplorerScreen(
                 }
             }
 
-            // Smart Global Search Results (ALWAYS shown when user runs site search, even if local matches exist)
-            if (hasActiveSearchQuery && state.isSearchingGlobal) {
-                item {
-                    Surface(
-                        shape = RoundedCornerShape(20.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 18.dp)
-                            .testTag("smart_search_loading_card")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(18.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+            // Smart Global Search Results (progressive streaming while loading + honest per-site status)
+            if (hasActiveSearchQuery && (state.isSearchingGlobal || state.smartSearchHasSearched)) {
+                if (state.isSearchingGlobal) {
+                    item {
+                        Surface(
+                            shape = RoundedCornerShape(20.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 18.dp)
+                                .testTag("smart_search_loading_card")
                         ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(22.dp),
-                                strokeWidth = 2.5.dp,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                            Text(
-                                text = "Mencari \"${state.searchQuery.trim()}\" di 6 situs scanlation...",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(20.dp),
+                                        strokeWidth = 2.5.dp,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                    val doneCount = state.smartSearchSourceStatuses.count {
+                                        it.statusCode != com.example.data.model.SmartSearchSourceStatusCode.LOADING
+                                    }
+                                    val totalCount = state.smartSearchSourceStatuses.size.coerceAtLeast(6)
+                                    Text(
+                                        text = if (strings.langCode == "en") {
+                                            "Searching \"${state.searchQuery.trim()}\" ($doneCount/$totalCount sites)..."
+                                        } else {
+                                            "Mencari \"${state.searchQuery.trim()}\" ($doneCount/$totalCount situs)..."
+                                        },
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                                if (state.smartSearchSourceStatuses.isNotEmpty()) {
+                                    SmartSearchPerSiteStatusRow(
+                                        statuses = state.smartSearchSourceStatuses,
+                                        modifier = Modifier.testTag("smart_search_status_row_loading")
+                                    )
+                                }
+                            }
                         }
                     }
+                } else if (state.smartSearchSourceStatuses.isNotEmpty() && state.smartSearchResults.isEmpty()) {
+                    // Handled below inside empty status card for clean layout
+                } else if (state.smartSearchSourceStatuses.any {
+                        it.statusCode != com.example.data.model.SmartSearchSourceStatusCode.SUCCESS_WITH_RESULTS &&
+                            it.statusCode != com.example.data.model.SmartSearchSourceStatusCode.EMPTY_CONFIRMED
+                    }
+                ) {
+                    item {
+                        SmartSearchPerSiteStatusRow(
+                            statuses = state.smartSearchSourceStatuses,
+                            modifier = Modifier
+                                .padding(horizontal = 18.dp)
+                                .testTag("smart_search_status_row_partial")
+                        )
+                    }
                 }
-            } else if (hasActiveSearchQuery && state.smartSearchHasSearched) {
+
                 if (state.smartSearchVariants.isNotEmpty()) {
                     item {
                         Surface(
@@ -1043,6 +1117,7 @@ fun ExplorerScreen(
                         }
                     }
                 }
+
                 val directGroups = state.smartSearchResults.filter { it.matchTier == MatchTier.DIRECT }
                 if (directGroups.isNotEmpty()) {
                     item {
@@ -1073,14 +1148,29 @@ fun ExplorerScreen(
                             modifier = Modifier.padding(horizontal = 18.dp)
                         )
                     }
-                } else if (filteredLibrary.isEmpty()) {
+                } else if (!state.isSearchingGlobal && filteredLibrary.isEmpty()) {
                     item {
+                        val hasParserFailure = state.smartSearchSourceStatuses.any {
+                            it.statusCode == com.example.data.model.SmartSearchSourceStatusCode.PARSER_FAILURE
+                        }
+                        val hasTimeout = state.smartSearchSourceStatuses.any {
+                            it.statusCode == com.example.data.model.SmartSearchSourceStatusCode.TIMEOUT
+                        }
+                        val hasBlocked = state.smartSearchSourceStatuses.any {
+                            it.statusCode == com.example.data.model.SmartSearchSourceStatusCode.CLOUDFLARE_BLOCKED ||
+                                it.statusCode == com.example.data.model.SmartSearchSourceStatusCode.RATE_LIMITED ||
+                                it.statusCode == com.example.data.model.SmartSearchSourceStatusCode.HTTP_ERROR
+                        }
+                        val gStatus = LuciHubTheme.gradients
                         Surface(
                             shape = RoundedCornerShape(20.dp),
-                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            color = Color.Transparent,
+                            contentColor = MaterialTheme.colorScheme.onSurface,
+                            border = BorderStroke(1.dp, gStatus.cardBorder),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 18.dp)
+                                .background(gStatus.cardSurface, RoundedCornerShape(20.dp))
                                 .testTag("smart_search_empty_status_card")
                         ) {
                             Column(
@@ -1088,15 +1178,29 @@ fun ExplorerScreen(
                                 verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
                                 Text(
-                                    text = "Belum ditemukan hasil untuk \"${state.searchQuery.trim()}\"",
+                                    text = when {
+                                        hasParserFailure -> "Sebagian sumber sedang bermasalah untuk \"${state.searchQuery.trim()}\""
+                                        hasTimeout || hasBlocked -> "Belum ada hasil (sebagian sumber sedang sibuk)"
+                                        else -> "Belum ditemukan hasil untuk \"${state.searchQuery.trim()}\""
+                                    },
                                     style = MaterialTheme.typography.titleSmall,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Text(
-                                    text = "Coba kata kunci lain atau masukkan tautan seri langsung.",
+                                    text = when {
+                                        hasParserFailure -> "Beberapa sumber sedang tidak dapat diakses sementara. Kamu bisa coba tambah lewat tautan."
+                                        hasBlocked -> "Beberapa sumber membatasi akses sementara. Kamu bisa coba tambah lewat tautan."
+                                        else -> "Coba kata kunci lain atau masukkan tautan seri langsung."
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
+                                if (state.smartSearchSourceStatuses.isNotEmpty()) {
+                                    SmartSearchPerSiteStatusRow(
+                                        statuses = state.smartSearchSourceStatuses,
+                                        modifier = Modifier.testTag("smart_search_status_row_empty")
+                                    )
+                                }
                                 OutlinedButton(
                                     onClick = {
                                         importInitialUrl = ""
@@ -1114,7 +1218,7 @@ fun ExplorerScreen(
                                         modifier = Modifier.size(16.dp)
                                     )
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Tambah dari Link Seri")
+                                    Text("Tambah dari Tautan")
                                 }
                             }
                         }
@@ -1191,8 +1295,9 @@ fun ExplorerScreen(
                 Text(
                     text = if (state.isSyncingSources) {
                         val p = state.waveFetchProgress
-                        if (p != null && p.currentPageLabel.isNotBlank()) {
-                            "${p.currentPageLabel} (${p.newlyAddedCount}/${p.targetCount})"
+                        if (p != null && p.targetCount > 0) {
+                            if (strings.langCode == "en") "Adding (${p.newlyAddedCount}/${p.targetCount})"
+                            else "Mengambil (${p.newlyAddedCount}/${p.targetCount})"
                         } else {
                             strings.syncingLabel
                         }
@@ -1221,9 +1326,9 @@ fun ExplorerScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
                         text = if (isEn) {
-                            "Choose 1 active site for Batch Fetch (each site tracks its own page) or reload saved readings."
+                            "Choose an active source to get new titles, or refresh your saved library."
                         } else {
-                            "Pilih 1 situs aktif untuk Batch Fetch (tiap situs menyimpan halaman sendiri) atau muat ulang bacaan tersimpan."
+                            "Pilih satu sumber aktif untuk mengambil bacaan baru, atau muat ulang koleksi tersimpan."
                         },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1236,7 +1341,7 @@ fun ExplorerScreen(
                     }
                     val activeFetchSrcName = activeFetchSrc?.name?.removeSuffix(" API").orEmpty()
                     Text(
-                        text = if (isEn) "Active Fetch Site:" else "Situs Fetch Aktif:",
+                        text = if (isEn) "Active Source:" else "Sumber Aktif:",
                         style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                         color = MaterialTheme.colorScheme.onSurface
                     )
@@ -1246,7 +1351,6 @@ fun ExplorerScreen(
                     ) {
                         curatedQuickSources.forEach { src ->
                             val isSelected = src.id == activeFetchSrc?.id
-                            val pageTag = formatSourceResumeShortLabel(src, state.preferences, isEn = isEn)
                             val shortName = src.name.removeSuffix(" API")
                             FilterChip(
                                 selected = isSelected,
@@ -1256,7 +1360,7 @@ fun ExplorerScreen(
                                 shape = RoundedCornerShape(50.dp),
                                 label = {
                                     Text(
-                                        text = "$shortName · $pageTag",
+                                        text = shortName,
                                         style = MaterialTheme.typography.labelSmall,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
@@ -1283,9 +1387,9 @@ fun ExplorerScreen(
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             if (isEn) {
-                                if (activeFetchSrcName.isNotBlank()) "Fetch 30 New · $activeFetchSrcName" else "Fetch New Wave"
+                                if (activeFetchSrcName.isNotBlank()) "Get New Titles · $activeFetchSrcName" else "Get New Titles"
                             } else {
-                                if (activeFetchSrcName.isNotBlank()) "Ambil 30 Baru · $activeFetchSrcName" else "Ambil Gelombang Baru"
+                                if (activeFetchSrcName.isNotBlank()) "Ambil Baru · $activeFetchSrcName" else "Ambil Bacaan Baru"
                             }
                         )
                     }
@@ -1302,7 +1406,22 @@ fun ExplorerScreen(
                     ) {
                         Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text(if (isEn) "Reload Saved Readings" else "Reload Bacaan Tersimpan")
+                        Text(if (isEn) "Refresh Saved Library" else "Perbarui Bacaan Tersimpan")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            showFabActionDialog = false
+                            onOpenBrowseCatalog()
+                        },
+                        shape = RoundedCornerShape(50.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("explorer_fab_action_browse_catalog")
+                    ) {
+                        Icon(Icons.Rounded.Public, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(if (isEn) "Browse Live Catalog" else "Jelajah Katalog Langsung")
                     }
                 }
             },
@@ -1472,12 +1591,16 @@ private fun ExplorerManhwaRow(
     modifier: Modifier = Modifier
 ) {
     val srcName = item.sourceNames.firstOrNull() ?: "Manual"
+    val g = LuciHubTheme.gradients
     Surface(
         shape = RoundedCornerShape(22.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant,
+        color = Color.Transparent,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        border = BorderStroke(1.dp, g.cardBorder),
         modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(22.dp))
+            .background(g.cardSurface, RoundedCornerShape(22.dp))
             .clickable { onOpen() }
             .testTag("explorer_row_${item.id}")
     ) {
@@ -1809,12 +1932,16 @@ private fun SmartSearchGroupCard(
             else -> group.candidates.joinToString(", ") { it.sourceName }
         }
     }
+    val g = LuciHubTheme.gradients
     Surface(
         shape = RoundedCornerShape(22.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant,
+        color = Color.Transparent,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        border = BorderStroke(1.dp, g.cardBorder),
         modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(22.dp))
+            .background(g.heroCardSurface, RoundedCornerShape(22.dp))
             .clickable { onOpenPreview(representative) }
             .testTag("smart_card_${group.normalizedKey}")
     ) {
@@ -2347,48 +2474,45 @@ private fun ManageSourcesSheet(
 ) {
     var selectedGenre by remember { mutableStateOf("") }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val sheetG = LuciHubTheme.gradients
+    val sheetTopColor = if (sheetG.isDark) Color(0xFF253235) else Color(0xFFEDF4F4)
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = MaterialTheme.colorScheme.surface,
+        containerColor = sheetTopColor,
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .background(sheetG.sheetSurface)
                 .windowInsetsPadding(WindowInsets.navigationBars)
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text(
-                text = if (isEn) "Add Readings & Sites" else "Tambah Bacaan & Situs",
+                text = if (isEn) "Add Readings & Sources" else "Tambah Bacaan & Sumber",
                 style = MaterialTheme.typography.headlineSmall
             )
 
             Surface(
                 shape = RoundedCornerShape(20.dp),
-                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
-                modifier = Modifier.fillMaxWidth()
+                color = Color.Transparent,
+                contentColor = MaterialTheme.colorScheme.onSurface,
+                border = BorderStroke(1.dp, sheetG.cardBorder),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(sheetG.heroCardSurface, RoundedCornerShape(20.dp))
             ) {
                 Column(
                     modifier = Modifier.padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text(
-                        text = if (isEn) "Fetch New Readings (Max 30 new titles)" else "Ambil Bacaan Baru (Maks. 30 judul baru)",
+                        text = if (isEn) "Choose genre and tap Get New" else "Pilih genre lalu ketuk Ambil Baru",
                         style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer
-                    )
-                    Text(
-                        text = if (isEn) {
-                            "Switch rule: Batch Fetch runs 1 active site at a time (turning one ON turns the others OFF). Each site keeps its own page progress — switching to a new site starts at Page 1, and returning to a previous site resumes from its next page. Smart Search & URL import stay active across all 6 sites."
-                        } else {
-                            "Aturan switch: Batch Fetch hanya berjalan pada 1 situs aktif dalam satu waktu (nyalakan satu otomatis mematikan yang lain). Setiap situs menyimpan halaman sendiri — pindah ke situs lain mulai dari Hal. 1, dan kembali ke situs lama otomatis lanjut dari halaman berikutnya. Smart Search & impor link tetap aktif di semua 6 situs."
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.88f),
-                        modifier = Modifier.testTag("sources_single_switch_rule_note")
+                        color = MaterialTheme.colorScheme.onSurface
                     )
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -2398,7 +2522,12 @@ private fun ManageSourcesSheet(
                             selected = selectedGenre.isBlank(),
                             onClick = { selectedGenre = "" },
                             shape = RoundedCornerShape(50.dp),
-                            label = { Text("Semua Genre", style = MaterialTheme.typography.labelSmall) }
+                            label = {
+                                Text(
+                                    text = if (isEn) "All Genres" else "Semua Genre",
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
                         )
                         CanonicalGenres.FEATURED_HOME.forEach { g ->
                             FilterChip(
@@ -2413,9 +2542,6 @@ private fun ManageSourcesSheet(
                         resolveSingleActiveFetchSource(sources, activeFetchSourceId)
                     }
                     val activeSrcLabel = activeSrc?.name?.removeSuffix(" API").orEmpty()
-                    val activePageTag = remember(activeSrc, preferences, selectedGenre, isEn) {
-                        activeSrc?.let { formatSourceResumeShortLabel(it, preferences, selectedGenre, isEn) }.orEmpty()
-                    }
                     Button(
                         onClick = { onFetchNewReadings(selectedGenre) },
                         enabled = !isSyncing,
@@ -2429,46 +2555,38 @@ private fun ManageSourcesSheet(
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             when {
-                                selectedGenre.isBlank() && activeSrcLabel.isNotBlank() && activePageTag.isNotBlank() ->
-                                    "Ambil 30 Baru · $activeSrcLabel ($activePageTag)"
                                 selectedGenre.isBlank() && activeSrcLabel.isNotBlank() ->
-                                    "Ambil 30 Baru · $activeSrcLabel"
-                                selectedGenre.isBlank() -> "Ambil Bacaan Baru"
-                                activeSrcLabel.isNotBlank() -> "Ambil $selectedGenre · $activeSrcLabel"
-                                else -> "Ambil $selectedGenre Baru"
+                                    if (isEn) "Get New · $activeSrcLabel" else "Ambil Baru · $activeSrcLabel"
+                                selectedGenre.isBlank() ->
+                                    if (isEn) "Get New" else "Ambil Baru"
+                                activeSrcLabel.isNotBlank() ->
+                                    if (isEn) "Get $selectedGenre · $activeSrcLabel" else "Ambil $selectedGenre · $activeSrcLabel"
+                                else ->
+                                    if (isEn) "Get $selectedGenre" else "Ambil $selectedGenre Baru"
                             }
                         )
                     }
                 }
             }
 
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+            OutlinedButton(
+                onClick = onOpenImportUrl,
+                shape = RoundedCornerShape(50.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("sources_import_url_button")
             ) {
-                OutlinedButton(
-                    onClick = onRestoreDefaults,
-                    shape = RoundedCornerShape(50.dp),
-                    modifier = Modifier
-                        .height(48.dp)
-                        .testTag("restore_default_sources_button")
-                ) {
-                    Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Perbaiki 6 Sumber Default")
-                }
-                OutlinedButton(
-                    onClick = onOpenImportUrl,
-                    shape = RoundedCornerShape(50.dp),
-                    modifier = Modifier
-                        .height(48.dp)
-                        .testTag("sources_import_url_button")
-                ) {
-                    Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Tambah dari Link Seri")
-                }
+                Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(if (isEn) "Add from Link" else "Tambah dari Tautan")
             }
+
+            Text(
+                text = if (isEn) "Reading Sources" else "Sumber Bacaan",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface
+            )
 
             val activeSrcResolvedId = resolveSingleActiveFetchSource(sources, activeFetchSourceId)?.id
                 ?: activeFetchSourceId
@@ -2476,172 +2594,72 @@ private fun ManageSourcesSheet(
                 val isMangaDex = src.adapter() == AdapterType.MANGADEX ||
                     src.name.contains("mangadex", true)
                 val isActiveFetch = src.id == activeSrcResolvedId
-                val pairKey = CursorPairKey.encode(src.id, selectedGenre)
-                val waveStatus = sourceWaveStatuses[pairKey]
-                val resumePageNum = resolveSourceResumePageNumber(src, preferences, selectedGenre)
-                val hasNonDefaultCursor = resumePageNum > 1 || (waveStatus != null && (
-                    waveStatus.cursor != null ||
-                        waveStatus.storageState != SourceCursorStorageState.READY
-                    ))
+                val shortName = src.name.removeSuffix(" API")
                 Surface(
                     shape = RoundedCornerShape(18.dp),
-                    color = if (isActiveFetch) {
-                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.32f)
-                    } else {
-                        MaterialTheme.colorScheme.surfaceVariant
-                    },
-                    border = if (isActiveFetch) {
-                        BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.65f))
-                    } else null,
-                    modifier = Modifier.fillMaxWidth()
+                    color = Color.Transparent,
+                    contentColor = MaterialTheme.colorScheme.onSurface,
+                    border = BorderStroke(
+                        width = if (isActiveFetch) 1.5.dp else 1.dp,
+                        color = if (isActiveFetch) sheetG.accentBorder else sheetG.cardBorder
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(
+                            brush = if (isActiveFetch) sheetG.heroCardSurface else sheetG.cardSurface,
+                            shape = RoundedCornerShape(18.dp)
+                        )
                 ) {
-                    Column(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Text(src.name, style = MaterialTheme.typography.titleSmall)
-                                    Surface(
-                                        shape = RoundedCornerShape(50.dp),
-                                        color = if (isActiveFetch) {
-                                            MaterialTheme.colorScheme.primary
-                                        } else {
-                                            MaterialTheme.colorScheme.surfaceContainerHighest
-                                        }
-                                    ) {
-                                        Text(
-                                            text = if (isActiveFetch) {
-                                                if (isEn) "Active Fetch" else "Aktif Fetch"
-                                            } else {
-                                                if (isEn) "Search Only" else "Search Saja"
-                                            },
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = if (isActiveFetch) {
-                                                MaterialTheme.colorScheme.onPrimary
-                                            } else {
-                                                MaterialTheme.colorScheme.onSurfaceVariant
-                                            },
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
-                                        )
-                                    }
-                                }
-                                Text(
-                                    src.baseUrl,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                val displayStatus = if (isMangaDex && src.lastSyncStatus.contains("Belum", true)) {
-                                    "Perlu VPN/WARP"
-                                } else src.lastSyncStatus
-                                Text(
-                                    displayStatus,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = when {
-                                        displayStatus.contains("Berhasil", true) || displayStatus.contains("Ditemukan", true) ->
-                                            MaterialTheme.colorScheme.tertiary
-                                        displayStatus.contains("Belum", true) ||
-                                            displayStatus.contains("Siap", true) ||
-                                            displayStatus.contains("Nonaktif", true) ||
-                                            displayStatus.contains("VPN", true) ||
-                                            displayStatus.contains("Diperbarui", true) ->
-                                            MaterialTheme.colorScheme.onSurfaceVariant
-                                        else -> MaterialTheme.colorScheme.error
-                                    },
-                                    maxLines = 2
-                                )
-                                val hasCfSession = remember(src.baseUrl) {
-                                    !isMangaDex && WebViewCookieBridge.hasCloudflareCookie(src.baseUrl)
-                                }
-                                if (hasCfSession) {
-                                    Text(
-                                        text = "Sesi WebView/Cloudflare aktif",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.tertiary
-                                    )
-                                }
-                            }
-                            if (!isMangaDex) {
-                                IconButton(
-                                    onClick = { onOpenSourceWebView(src) },
-                                    modifier = Modifier.testTag("source_webview_${src.id}")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Public,
-                                        contentDescription = "Buka WebView ${src.name}",
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                }
-                            }
-                            IosSwitch(
-                                checked = isActiveFetch || src.enabled,
-                                onCheckedChange = { onToggleEnabled(src, it) },
-                                modifier = Modifier.testTag("source_switch_${src.id}")
-                            )
-                        }
-                        val waveLabel = when (waveStatus?.storageState) {
-                            SourceCursorStorageState.EXHAUSTED ->
-                                if (isEn) "Done (all pages fetched)" else "Selesai (semua halaman habis)"
-                            SourceCursorStorageState.PAGINATION_LOOP ->
-                                if (isEn) "Pagination loop detected" else "Loop paginasi terdeteksi"
-                            SourceCursorStorageState.TRANSIENT_FAILURE ->
-                                if (isEn) "Temporary failure · resumes p. $resumePageNum" else "Gagal sementara · lanjut Hal. $resumePageNum"
-                            SourceCursorStorageState.CURSOR_INVALID ->
-                                "Cursor tidak dapat dibaca" + if (!waveStatus.cursorInvalidReason.isNullOrBlank()) ": ${waveStatus.cursorInvalidReason}" else ""
-                            SourceCursorStorageState.UNSUPPORTED ->
-                                if (isEn) "Pagination unsupported" else "Paginasi tidak didukung"
-                            SourceCursorStorageState.READY, null -> when {
-                                resumePageNum > 1 ->
-                                    if (isEn) "Resume position: Page $resumePageNum" else "Posisi gelombang: lanjut Hal. $resumePageNum"
-                                else ->
-                                    if (isEn) "Ready from Page 1" else "Siap mulai dari Hal. 1"
-                            }
-                        }
-                        val waveColor = when (waveStatus?.storageState) {
-                            SourceCursorStorageState.CURSOR_INVALID,
-                            SourceCursorStorageState.PAGINATION_LOOP -> MaterialTheme.colorScheme.error
-                            SourceCursorStorageState.EXHAUSTED -> MaterialTheme.colorScheme.onSurfaceVariant
-                            else -> if (resumePageNum > 1) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
                             Text(
-                                text = waveLabel,
-                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                                color = waveColor,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("source_page_status_${src.id}")
+                                text = shortName,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
-                            if (hasNonDefaultCursor) {
-                                TextButton(
-                                    onClick = { onResetSourcePagination(src.id, selectedGenre) },
-                                    modifier = Modifier
-                                        .heightIn(min = 48.dp)
-                                        .testTag("source_reset_pagination_${src.id}")
-                                ) {
-                                    Text(
-                                        text = "Reset pagination",
-                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold)
-                                    )
+                            Text(
+                                text = if (isActiveFetch) {
+                                    if (isEn) "Active source" else "Sumber aktif"
+                                } else {
+                                    if (isEn) "Available" else "Tersedia"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isActiveFetch) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
                                 }
+                            )
+                        }
+                        if (!isMangaDex) {
+                            IconButton(
+                                onClick = { onOpenSourceWebView(src) },
+                                modifier = Modifier.testTag("source_webview_${src.id}")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Public,
+                                    contentDescription = if (isEn) "Open $shortName site" else "Buka situs $shortName",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp)
+                                )
                             }
                         }
+                        IosSwitch(
+                            checked = isActiveFetch || src.enabled,
+                            onCheckedChange = { onToggleEnabled(src, it) },
+                            modifier = Modifier.testTag("source_switch_${src.id}")
+                        )
                     }
                 }
             }
@@ -2789,3 +2807,76 @@ private fun ManhwaCrudDialog(
         }
     )
 }
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SmartSearchPerSiteStatusRow(
+    statuses: List<com.example.data.model.SmartSearchSourceStatus>,
+    modifier: Modifier = Modifier
+) {
+    FlowRow(
+        modifier = modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        statuses.forEach { st ->
+            val containerColor = when (st.statusCode) {
+                com.example.data.model.SmartSearchSourceStatusCode.SUCCESS_WITH_RESULTS ->
+                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.8f)
+                com.example.data.model.SmartSearchSourceStatusCode.LOADING ->
+                    MaterialTheme.colorScheme.surface
+                com.example.data.model.SmartSearchSourceStatusCode.EMPTY_CONFIRMED ->
+                    MaterialTheme.colorScheme.surface.copy(alpha = 0.75f)
+                com.example.data.model.SmartSearchSourceStatusCode.PARSER_FAILURE,
+                com.example.data.model.SmartSearchSourceStatusCode.CLOUDFLARE_BLOCKED,
+                com.example.data.model.SmartSearchSourceStatusCode.RATE_LIMITED,
+                com.example.data.model.SmartSearchSourceStatusCode.HTTP_ERROR,
+                com.example.data.model.SmartSearchSourceStatusCode.TIMEOUT,
+                com.example.data.model.SmartSearchSourceStatusCode.NETWORK_ERROR ->
+                    MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.85f)
+                else -> MaterialTheme.colorScheme.surface
+            }
+            val contentColor = when (st.statusCode) {
+                com.example.data.model.SmartSearchSourceStatusCode.SUCCESS_WITH_RESULTS ->
+                    MaterialTheme.colorScheme.onPrimaryContainer
+                com.example.data.model.SmartSearchSourceStatusCode.PARSER_FAILURE,
+                com.example.data.model.SmartSearchSourceStatusCode.CLOUDFLARE_BLOCKED,
+                com.example.data.model.SmartSearchSourceStatusCode.RATE_LIMITED,
+                com.example.data.model.SmartSearchSourceStatusCode.HTTP_ERROR,
+                com.example.data.model.SmartSearchSourceStatusCode.TIMEOUT,
+                com.example.data.model.SmartSearchSourceStatusCode.NETWORK_ERROR ->
+                    MaterialTheme.colorScheme.onErrorContainer
+                else -> MaterialTheme.colorScheme.onSurfaceVariant
+            }
+            val labelText = when (st.statusCode) {
+                com.example.data.model.SmartSearchSourceStatusCode.LOADING -> "${st.sourceName} ..."
+                com.example.data.model.SmartSearchSourceStatusCode.SUCCESS_WITH_RESULTS -> "${st.sourceName}: ${st.itemCount}"
+                com.example.data.model.SmartSearchSourceStatusCode.EMPTY_CONFIRMED -> "${st.sourceName}: 0"
+                com.example.data.model.SmartSearchSourceStatusCode.PARSER_FAILURE -> "${st.sourceName}: Gangguan"
+                com.example.data.model.SmartSearchSourceStatusCode.TIMEOUT -> "${st.sourceName}: Lambat"
+                com.example.data.model.SmartSearchSourceStatusCode.RATE_LIMITED -> "${st.sourceName}: Sibuk"
+                com.example.data.model.SmartSearchSourceStatusCode.CLOUDFLARE_BLOCKED -> "${st.sourceName}: Verifikasi"
+                com.example.data.model.SmartSearchSourceStatusCode.HTTP_ERROR -> "${st.sourceName}: Gagal"
+                com.example.data.model.SmartSearchSourceStatusCode.NETWORK_ERROR -> "${st.sourceName}: Offline"
+                com.example.data.model.SmartSearchSourceStatusCode.UNSUPPORTED -> "${st.sourceName}: Tidak tersedia"
+                com.example.data.model.SmartSearchSourceStatusCode.CANCELLED -> "${st.sourceName}: Batal"
+            }
+            val durationSuffix = if (st.durationMs >= 1000L) " ${(st.durationMs / 100) / 10.0}d" else ""
+            Surface(
+                shape = RoundedCornerShape(50.dp),
+                color = containerColor,
+                modifier = Modifier.testTag("smart_search_source_status_${st.sourceId}")
+            ) {
+                Text(
+                    text = "$labelText$durationSuffix",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = contentColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                )
+            }
+        }
+    }
+}
+

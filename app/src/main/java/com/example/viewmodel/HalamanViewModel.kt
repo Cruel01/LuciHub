@@ -42,6 +42,9 @@ import com.example.data.model.ReadingSession
 import com.example.data.model.ReadingShelfStatus
 import com.example.data.model.SmartSearchCandidate
 import com.example.data.model.SmartSearchGroup
+import com.example.data.model.SmartSearchOutcome
+import com.example.data.model.SmartSearchSourceStatus
+import com.example.data.model.SmartSearchSourceStatusCode
 import com.example.data.model.SourceCursorStorageState
 import com.example.data.model.SourceDiagnosticProbeResult
 import com.example.data.model.SourceFetchState
@@ -98,6 +101,7 @@ private const val TAG = "HalamanViewModel"
 sealed interface ScreenRoute {
     data object Home : ScreenRoute
     data object Explorer : ScreenRoute
+    data object BrowseCatalog : ScreenRoute
     data object Library : ScreenRoute
     data object Profile : ScreenRoute
     data class Detail(val manhwaId: String) : ScreenRoute
@@ -166,6 +170,7 @@ data class HalamanUiState(
     val smartSearchHasSearched: Boolean = false,
     val smartSearchResults: List<SmartSearchGroup> = emptyList(),
     val smartSearchVariants: List<String> = emptyList(),
+    val smartSearchSourceStatuses: List<SmartSearchSourceStatus> = emptyList(),
     val savingSmartCandidateId: String? = null,
     val batchDownload: BatchDownloadState = BatchDownloadState(),
     val pendingFetch: PendingFetchRequest? = null,
@@ -223,9 +228,20 @@ class HalamanViewModel(
     private val _smartSearchHasSearched = MutableStateFlow(false)
     private val _smartSearchResults = MutableStateFlow<List<SmartSearchGroup>>(emptyList())
     private val _smartSearchVariants = MutableStateFlow<List<String>>(emptyList())
+    private val _smartSearchSourceStatuses = MutableStateFlow<List<SmartSearchSourceStatus>>(emptyList())
     private val _savingSmartCandidateId = MutableStateFlow<String?>(null)
     private val searchGenerationId = AtomicLong(0L)
+    private var smartSearchJob: Job? = null
     private var metadataEnrichmentJob: Job? = null
+    private val browseCoordinator = com.example.data.browse.CatalogBrowseCoordinator(
+        registry = repository.createBrowseHandlerRegistry()
+    )
+    private val _browseSavingGroupKey = MutableStateFlow<String?>(null)
+    val browseState: StateFlow<com.example.data.browse.CatalogBrowseUiState> =
+        combine(browseCoordinator.state, _browseSavingGroupKey) { st, savingKey ->
+            st.copy(savingGroupKey = savingKey)
+        }.stateIn(viewModelScope, SharingStarted.Eagerly, com.example.data.browse.CatalogBrowseUiState())
+    private var browseJob: Job? = null
     private val _batchDownload = MutableStateFlow(BatchDownloadState())
     private val _pendingFetch = MutableStateFlow<PendingFetchRequest?>(null)
     private val _waveFetchProgress = MutableStateFlow<WaveFetchProgress?>(null)
@@ -335,6 +351,7 @@ class HalamanViewModel(
         val hasSearched: Boolean,
         val results: List<SmartSearchGroup>,
         val variants: List<String>,
+        val sourceStatuses: List<SmartSearchSourceStatus>,
         val savingCandidateId: String?
     )
 
@@ -348,7 +365,7 @@ class HalamanViewModel(
 
     private val smartSearchFlow = combine(
         combine(_isSearchingGlobal, _smartSearchQuery, _smartSearchHasSearched, ::Triple),
-        combine(_smartSearchResults, _smartSearchVariants, ::Pair),
+        combine(_smartSearchResults, _smartSearchVariants, _smartSearchSourceStatuses, ::Triple),
         _savingSmartCandidateId
     ) { left, right, savingId ->
         SmartSearchState(
@@ -357,6 +374,7 @@ class HalamanViewModel(
             hasSearched = left.third,
             results = right.first,
             variants = right.second,
+            sourceStatuses = right.third,
             savingCandidateId = savingId
         )
     }
@@ -422,6 +440,7 @@ class HalamanViewModel(
             smartSearchHasSearched = smart.hasSearched,
             smartSearchResults = smart.results,
             smartSearchVariants = smart.variants,
+            smartSearchSourceStatuses = smart.sourceStatuses,
             savingSmartCandidateId = smart.savingCandidateId,
             batchDownload = batch,
             pendingFetch = fetchMeta.first,
@@ -469,16 +488,28 @@ class HalamanViewModel(
         }
     }
 
+    fun cancelSmartSearch(clearResults: Boolean = false) {
+        searchGenerationId.incrementAndGet()
+        val prevSearch = smartSearchJob
+        smartSearchJob = null
+        prevSearch?.cancel()
+        val prevEnrich = metadataEnrichmentJob
+        metadataEnrichmentJob = null
+        prevEnrich?.cancel()
+        _isSearchingGlobal.value = false
+        if (clearResults) {
+            _smartSearchHasSearched.value = false
+            _smartSearchResults.value = emptyList()
+            _smartSearchVariants.value = emptyList()
+            _smartSearchSourceStatuses.value = emptyList()
+        }
+    }
+
     // --- Filters ---
     fun setSearchQuery(q: String) {
         _searchQuery.value = q
         if (q.trim() != _smartSearchQuery.value.trim()) {
-            searchGenerationId.incrementAndGet()
-            metadataEnrichmentJob?.cancel()
-            metadataEnrichmentJob = null
-            _smartSearchHasSearched.value = false
-            _smartSearchResults.value = emptyList()
-            _smartSearchVariants.value = emptyList()
+            cancelSmartSearch(clearResults = true)
         }
     }
     fun toggleSourceFilter(sourceName: String) {
@@ -495,16 +526,11 @@ class HalamanViewModel(
         _selectedGenres.value = setOf(genre)
     }
     fun clearFilters() {
-        searchGenerationId.incrementAndGet()
-        metadataEnrichmentJob?.cancel()
-        metadataEnrichmentJob = null
+        cancelSmartSearch(clearResults = true)
         _searchQuery.value = ""
         _selectedSources.value = emptySet()
         _selectedGenres.value = emptySet()
-        _smartSearchHasSearched.value = false
         _smartSearchQuery.value = ""
-        _smartSearchResults.value = emptyList()
-        _smartSearchVariants.value = emptyList()
     }
     fun removeRecentSearch(query: String) {
         viewModelScope.launch { prefsRepository.removeRecentSearch(query) }
@@ -613,7 +639,7 @@ class HalamanViewModel(
             }.onFailure { err ->
                 val isEn = uiState.value.preferences.appLanguage == "en"
                 _messages.tryEmit(
-                    err.localizedMessage ?: if (isEn) "Failed to import backup JSON." else "Gagal mengimpor file backup JSON."
+                    err.localizedMessage ?: if (isEn) "Failed to import backup file." else "Gagal mengimpor file cadangan."
                 )
             }
         }
@@ -689,21 +715,21 @@ class HalamanViewModel(
         val targetRepo = (overrideRepo ?: BuildConfig.GITHUB_RELEASES_REPO).trim()
         if (targetRepo.isBlank()) {
             if (!silentIfCurrent) {
-                _updateStatusMessage.value = "Build lokal belum terhubung ke repo rilis GitHub Actions."
+                _updateStatusMessage.value = "Menggunakan versi terpasang di perangkat."
             }
             return
         }
         if (_isCheckingUpdate.value) return
         viewModelScope.launch {
             _isCheckingUpdate.value = true
-            if (!silentIfCurrent) _updateStatusMessage.value = "Memeriksa rilis terbaru di GitHub..."
+            if (!silentIfCurrent) _updateStatusMessage.value = "Memeriksa pembaruan aplikasi..."
             val result = updateChecker.checkLatestRelease(targetRepo, BuildConfig.VERSION_NAME)
             _lastUpdateCheckMillis.value = System.currentTimeMillis()
             result.onSuccess { info ->
                 if (info.isUpdateAvailable) {
                     _availableUpdate.value = info
                     _updateStatusMessage.value = "Pembaruan tersedia: ${info.latestTag} (versi saat ini v${info.currentVersion})."
-                    _messages.tryEmit("Update ${info.latestTag} tersedia di GitHub!")
+                    _messages.tryEmit("Versi baru ${info.latestTag} sudah tersedia!")
                 } else {
                     _availableUpdate.value = null
                     val msg = "Sudah memakai versi terbaru (v${info.currentVersion})."
@@ -711,7 +737,7 @@ class HalamanViewModel(
                     if (!silentIfCurrent) _messages.tryEmit(msg)
                 }
             }.onFailure { err ->
-                val msg = err.localizedMessage ?: "Gagal memeriksa pembaruan GitHub."
+                val msg = err.localizedMessage ?: "Gagal memeriksa pembaruan."
                 if (!silentIfCurrent) {
                     _updateStatusMessage.value = msg
                     _messages.tryEmit(msg)
@@ -723,7 +749,7 @@ class HalamanViewModel(
     fun restoreDefaultSources() {
         viewModelScope.launch {
             repository.ensureDefaultSourcesPresent(uiState.value.sources)
-            _messages.tryEmit("6 sumber bawaan diperbaiki.")
+            _messages.tryEmit("Daftar sumber berhasil diperbarui.")
         }
     }
 
@@ -820,7 +846,7 @@ class HalamanViewModel(
                     _smartSearchVariants.value = emptyList()
                     prefsRepository.clearFetchPageCursors()
                     repository.clearAllPendingCheckpoints()
-                    _messages.tryEmit("Semua bacaan dihapus. Siap re-fetch dari halaman 1.")
+                    _messages.tryEmit("Semua bacaan berhasil dihapus.")
                 }
                 .onFailure {
                     _messages.tryEmit(it.localizedMessage ?: "Gagal menghapus semua bacaan.")
@@ -886,18 +912,13 @@ class HalamanViewModel(
             }
             val freshPrefs = runCatching { prefsRepository.preferencesFlow.first() }
                 .getOrDefault(uiState.value.preferences)
-            val resumePage = resolveSourceResumePageNumber(chosen, freshPrefs, lastFetchTargetGenre)
             val isEn = freshPrefs.appLanguage == "en"
-            val pageNote = if (resumePage <= 1) {
-                if (isEn) "starts at p. 1" else "mulai Hal. 1"
-            } else {
-                if (isEn) "resumes at p. $resumePage" else "lanjut Hal. $resumePage"
-            }
+            val shortName = chosen.name.removeSuffix(" API")
             _messages.tryEmit(
                 if (isEn) {
-                    "Active Fetch site: ${chosen.name} ($pageNote). Other sites turned off for Fetch."
+                    "Active source: $shortName."
                 } else {
-                    "Situs Fetch aktif: ${chosen.name} ($pageNote). Situs lain dimatikan untuk Fetch."
+                    "Sumber aktif: $shortName."
                 }
             )
         }
@@ -1036,8 +1057,8 @@ class HalamanViewModel(
                     )
                 }
             }
-            val sourceName = uiState.value.sources.firstOrNull { it.id == sourceId }?.name ?: sourceId
-            _messages.tryEmit("Pagination $sourceName direset ke Hal. 1.")
+            val sourceName = (uiState.value.sources.firstOrNull { it.id == sourceId }?.name ?: sourceId).removeSuffix(" API")
+            _messages.tryEmit("Daftar $sourceName siap dimulai dari awal.")
         }
     }
 
@@ -1051,7 +1072,7 @@ class HalamanViewModel(
                     targetGenre = req.targetGenre
                 )
             }
-            _messages.tryEmit("Semua pagination sumber direset ke Hal. 1.")
+            _messages.tryEmit("Semua daftar sumber siap dimulai dari awal.")
         }
     }
 
@@ -1089,7 +1110,7 @@ class HalamanViewModel(
         targetGenre: String
     ): Boolean {
         if (selectedSourceIds != null && selectedSourceIds.size > 1) {
-            _messages.tryEmit("Batch fetch hanya mendukung 1 situs aktif per gelombang.")
+            _messages.tryEmit("Pilih 1 sumber aktif terlebih dahulu.")
             return false
         }
         // Reserve synchronously BEFORE launching so rapid double-taps cannot start two waves.
@@ -1177,7 +1198,7 @@ class HalamanViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _messages.tryEmit("Fetch gagal: ${FetchDiagnosticSanitizer.sanitizeText(e.localizedMessage ?: "error jaringan")}")
+                _messages.tryEmit("Gagal mengambil bacaan baru. Periksa koneksi lalu coba lagi.")
             } finally {
                 _waveFetchProgress.value = null
                 _isSyncing.value = false
@@ -1194,34 +1215,31 @@ class HalamanViewModel(
         targetGenre: String
     ): String {
         val primary = summary.sourceStatuses.firstOrNull()
-        val sourceLabel = primary?.sourceName ?: "situs aktif"
+        val sourceLabel = (primary?.sourceName ?: "sumber aktif").removeSuffix(" API")
         if (summary.succeededSources == 0 && summary.newlyAddedCount == 0) {
             return when (summary.completionReason) {
-                WaveCompletionReason.CURSOR_INVALID ->
-                    "Cursor tidak valid pada $sourceLabel. Reset ke Hal. 1 untuk lanjut."
+                WaveCompletionReason.CURSOR_INVALID,
                 WaveCompletionReason.LOOP_DETECTED ->
-                    "Loop paginasi terdeteksi pada $sourceLabel. Reset Hal. 1 untuk mulai ulang."
+                    "Daftar $sourceLabel perlu dimulai ulang dari awal."
                 WaveCompletionReason.SOURCE_EXHAUSTED ->
-                    "Semua halaman $sourceLabel sudah habis diambil."
+                    "Semua judul dari $sourceLabel sudah selesai diambil."
                 WaveCompletionReason.ATTEMPT_BUDGET_REACHED ->
-                    "Batas percobaan HTTP tercapai pada $sourceLabel (${summary.totalHttpAttempts} percobaan). Coba lagi nanti."
+                    "$sourceLabel sedang sibuk. Coba lagi sebentar lagi."
                 WaveCompletionReason.SCAN_LIMIT_REACHED ->
-                    "Batas $scannedPages halaman diperiksa pada $sourceLabel. Tekan Fetch lagi untuk lanjut."
+                    "Belum ada judul baru yang cocok di $sourceLabel. Coba lagi nanti."
                 WaveCompletionReason.UNSUPPORTED ->
-                    "Format respons $sourceLabel belum dikenali. Cek detail di popup."
+                    "$sourceLabel sedang tidak tersedia saat ini."
                 WaveCompletionReason.BLOCKED_OR_FAILED -> when (primary?.failureCategory) {
                     FetchFailureCategory.RATE_LIMITED_429 ->
-                        "$sourceLabel membatasi permintaan (429). Tunggu sebentar sebelum coba lagi."
-                    FetchFailureCategory.CLOUDFLARE_CHALLENGE ->
-                        "$sourceLabel meminta verifikasi browser (Cloudflare)."
+                        "$sourceLabel sedang sibuk. Tunggu sebentar lalu coba lagi."
+                    FetchFailureCategory.CLOUDFLARE_CHALLENGE,
                     FetchFailureCategory.ACCESS_DENIED_403 ->
-                        "Akses ditolak $sourceLabel (403). Coba verifikasi di browser."
+                        "$sourceLabel memerlukan verifikasi di peramban terlebih dahulu."
                     FetchFailureCategory.TIMEOUT ->
-                        "Koneksi ke $sourceLabel terlalu lama (timeout)."
-                    FetchFailureCategory.SERVER_ERROR_5XX ->
-                        "Server $sourceLabel sedang gangguan (${primary.httpCode})."
+                        "Koneksi ke $sourceLabel terlalu lama."
+                    FetchFailureCategory.SERVER_ERROR_5XX,
                     FetchFailureCategory.ENDPOINT_NOT_FOUND_404 ->
-                        "Halaman katalog $sourceLabel tidak ditemukan (404)."
+                        "$sourceLabel sedang tidak dapat diakses sementara."
                     FetchFailureCategory.NETWORK_ERROR ->
                         "Tidak dapat terhubung ke $sourceLabel. Periksa koneksi."
                     else ->
@@ -1231,25 +1249,12 @@ class HalamanViewModel(
                     "Belum ada judul baru yang tersimpan dari $sourceLabel."
             }
         }
-        val parts = mutableListOf<String>()
-        parts += "+${summary.newlyAddedCount} judul baru"
-        if (scannedPages > 0) parts += "$scannedPages hal. diperiksa"
-        if (summary.updatedCount > 0) parts += "${summary.updatedCount} diperbarui"
-        if (summary.skippedExistingCount > 0) parts += "${summary.skippedExistingCount} lama dilewati"
-        if (summary.rejectedJunkCount > 0) parts += "${summary.rejectedJunkCount} disaring"
-        if (summary.skippedEmptyCount > 0) parts += "${summary.skippedEmptyCount} tanpa bab dilewati"
-        if (duplicateCount > 0) parts += "$duplicateCount duplikat siap ditinjau"
-        if (summary.hasPendingCheckpoint) parts += "sisa halaman tersimpan"
-        if (summary.completionReason == WaveCompletionReason.SCAN_LIMIT_REACHED) {
-            parts += "batas scan tercapai"
-        } else if (summary.completionReason == WaveCompletionReason.ATTEMPT_BUDGET_REACHED) {
-            parts += "batas percobaan HTTP"
+        val genrePrefix = targetGenre.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
+        return if (summary.newlyAddedCount > 0) {
+            "Berhasil menambahkan ${summary.newlyAddedCount} judul baru dari $sourceLabel$genrePrefix."
+        } else {
+            "Semua judul terbaru dari $sourceLabel sudah ada di pustakamu."
         }
-        val endSuffix = if (summary.reachedEndSources.isNotEmpty() || primary?.pageStatus == PageStatus.EXHAUSTED) {
-            " · Semua halaman $sourceLabel sudah diambil"
-        } else ""
-        val genrePrefix = targetGenre.takeIf { it.isNotBlank() }?.let { "($it) " }.orEmpty()
-        return "Selesai $genrePrefix: ${parts.joinToString(" · ")}$endSuffix"
     }
 
     /**
@@ -1274,7 +1279,7 @@ class HalamanViewModel(
             }
         }
         if (targets.isEmpty()) {
-            _messages.tryEmit("Belum ada bacaan tersimpan yang cocok untuk di-reload.")
+            _messages.tryEmit("Belum ada bacaan tersimpan yang cocok untuk diperbarui.")
             return
         }
         viewModelScope.launch {
@@ -1284,12 +1289,12 @@ class HalamanViewModel(
                     items = targets,
                     preferredLang = uiState.value.preferences.appLanguage
                 )
-                val suffix = if (failed > 0) " · $failed gagal/kosong" else ""
-                _messages.tryEmit("Reload selesai: $updated diperbarui$suffix")
+                val suffix = if (failed > 0) " · $failed gagal" else ""
+                _messages.tryEmit("Pembaruan selesai: $updated diperbarui$suffix")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _messages.tryEmit("Reload gagal: ${e.localizedMessage ?: "error jaringan"}")
+                _messages.tryEmit("Pembaruan gagal: ${e.localizedMessage ?: "periksa koneksi internet"}")
             } finally {
                 _isSyncing.value = false
             }
@@ -1299,47 +1304,68 @@ class HalamanViewModel(
     // --- Smart Global Search across ALL 6 default sources (even OFF ones) ---
     fun triggerSmartGlobalSearch(query: String = uiState.value.searchQuery) {
         val clean = query.trim()
-        if (clean.isBlank() || _isSearchingGlobal.value) return
-        val generation = searchGenerationId.incrementAndGet()
-        metadataEnrichmentJob?.cancel()
-        metadataEnrichmentJob = null
-        viewModelScope.launch {
-            prefsRepository.addRecentSearch(clean)
-            _isSearchingGlobal.value = true
-            _smartSearchQuery.value = clean
-            _smartSearchHasSearched.value = true
-            _smartSearchResults.value = emptyList()
-            _smartSearchVariants.value = emptyList()
+        if (clean.isBlank()) return
+
+        // Cancel any previous session cleanly so a new search is NEVER rejected or stuck
+        cancelSmartSearch(clearResults = false)
+        // Synchronously reserve new sessionId and loading state BEFORE launching coroutine
+        val sessionId = searchGenerationId.incrementAndGet()
+        _searchQuery.value = clean
+        _smartSearchQuery.value = clean
+        _smartSearchHasSearched.value = true
+        _smartSearchResults.value = emptyList()
+        _smartSearchVariants.value = emptyList()
+        _smartSearchSourceStatuses.value = uiState.value.sources.map { src ->
+            SmartSearchSourceStatus(
+                sourceId = src.id,
+                sourceName = src.name,
+                statusCode = SmartSearchSourceStatusCode.LOADING,
+                message = "Mencari..."
+            )
+        }
+        _isSearchingGlobal.value = true
+
+        val sourcesSnapshot = uiState.value.sources
+        val preferredLang = uiState.value.preferences.appLanguage
+
+        smartSearchJob = viewModelScope.launch {
+            var lastOutcome: SmartSearchOutcome? = null
             try {
-                val sourcesSnapshot = uiState.value.sources
-                val outcome = repository.searchAcrossAllDefaultSources(
+                runCatching { prefsRepository.addRecentSearch(clean) }
+                repository.searchAcrossAllDefaultSourcesProgressive(
                     sources = sourcesSnapshot,
                     query = clean,
-                    preferredLang = uiState.value.preferences.appLanguage
-                )
-                if (searchGenerationId.get() != generation) return@launch
-                // Publish initial search results immediately before background enrichment starts
-                _smartSearchResults.value = outcome.groups
-                _smartSearchVariants.value = outcome.expandedVariants
-                if (outcome.groups.isEmpty()) {
-                    _messages.tryEmit("Tidak ditemukan di 6 situs scanlation untuk \"$clean\".")
+                    preferredLang = preferredLang
+                ).collect { outcome ->
+                    if (searchGenerationId.get() != sessionId) return@collect
+                    lastOutcome = outcome
+                    // Publish results & per-site statuses progressively as each source finishes
+                    _smartSearchResults.value = outcome.groups
+                    _smartSearchVariants.value = outcome.expandedVariants
+                    _smartSearchSourceStatuses.value = outcome.sourceStatuses
+                }
+                if (searchGenerationId.get() != sessionId) return@launch
+                val finalOutcome = lastOutcome
+                if (finalOutcome == null || finalOutcome.groups.isEmpty()) {
+                    _messages.tryEmit("Tidak ditemukan hasil cocok di 6 situs untuk \"$clean\".")
                 } else {
-                    _messages.tryEmit("Ketemu ${outcome.groups.size} judul terdekat di situs scanlation!")
+                    _messages.tryEmit("Ketemu ${finalOutcome.groups.size} judul terdekat di situs scanlation!")
                     launchSmartMetadataEnrichment(
-                        generation = generation,
-                        initialGroups = outcome.groups,
+                        generation = sessionId,
+                        initialGroups = finalOutcome.groups,
                         sources = sourcesSnapshot
                     )
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (searchGenerationId.get() == generation) {
+                if (searchGenerationId.get() == sessionId) {
                     _messages.tryEmit("Pencarian gagal: ${e.localizedMessage ?: "error jaringan"}")
                 }
             } finally {
-                if (searchGenerationId.get() == generation) {
+                if (searchGenerationId.get() == sessionId) {
                     _isSearchingGlobal.value = false
+                    smartSearchJob = null
                 }
             }
         }
@@ -1501,6 +1527,88 @@ class HalamanViewModel(
         }
     }
 
+    fun openBrowseCatalog() {
+        val current = browseCoordinator.state.value
+        if (current.sessionId.isNotBlank() && (current.feed.isNotEmpty() || current.isInitialLoading)) return
+        val sources = curatedBuiltInSources(uiState.value.sources)
+        if (sources.isEmpty()) return
+        startBrowseSession(sources, current.filter, forceRefresh = false)
+    }
+
+    fun updateBrowseFilter(filter: com.example.data.browse.CatalogBrowseFilter) {
+        val sources = curatedBuiltInSources(uiState.value.sources)
+        startBrowseSession(sources, filter, forceRefresh = false)
+    }
+
+    fun refreshBrowseCatalog() {
+        val sources = curatedBuiltInSources(uiState.value.sources)
+        startBrowseSession(sources, browseCoordinator.state.value.filter, forceRefresh = true)
+    }
+
+    fun cancelBrowseSession() {
+        browseCoordinator.cancelActiveSession()
+        browseJob?.cancel()
+        browseJob = null
+    }
+
+    private fun startBrowseSession(
+        sources: List<ManhwaSource>,
+        filter: com.example.data.browse.CatalogBrowseFilter,
+        forceRefresh: Boolean
+    ) {
+        browseCoordinator.cancelActiveSession()
+        browseJob?.cancel()
+        browseJob = viewModelScope.launch {
+            try {
+                browseCoordinator.startSession(sources, filter, forceRefresh = forceRefresh)
+            } catch (e: CancellationException) {
+                throw e
+            }
+        }
+    }
+
+    fun loadMoreBrowse() {
+        val prev = browseJob
+        if (prev?.isActive == true) return
+        browseJob = viewModelScope.launch {
+            try {
+                browseCoordinator.loadMore()
+            } catch (e: CancellationException) {
+                throw e
+            }
+        }
+    }
+
+    fun retryBrowseSource(sourceId: String) {
+        viewModelScope.launch {
+            try {
+                browseCoordinator.retrySource(sourceId)
+            } catch (e: CancellationException) {
+                throw e
+            }
+        }
+    }
+
+    fun saveBrowseVariantToLibrary(
+        groupKey: String,
+        title: String,
+        variant: com.example.data.browse.CatalogSourceVariant,
+        onSaved: (String) -> Unit = {}
+    ) {
+        if (_browseSavingGroupKey.value != null) return
+        viewModelScope.launch {
+            _browseSavingGroupKey.value = groupKey
+            val res = repository.saveBrowseVariant(title, variant)
+            res.onSuccess { savedId ->
+                _messages.tryEmit("$title disimpan dari ${variant.sourceName}!")
+                onSaved(savedId)
+            }.onFailure { err ->
+                _messages.tryEmit(err.localizedMessage ?: "Gagal menyimpan judul dari katalog.")
+            }
+            _browseSavingGroupKey.value = null
+        }
+    }
+
     fun importSeriesFromUrl(
         rawUrl: String,
         onComplete: (Result<String>) -> Unit
@@ -1580,9 +1688,9 @@ class HalamanViewModel(
             _aiError.value = null
             val res = repository.runAiGenreNormalization(uiState.value.library)
             res.onSuccess { count ->
-                _messages.tryEmit("AI Gemini menormalisasi genre untuk $count judul!")
+                _messages.tryEmit("Genre berhasil dirapikan untuk $count judul!")
             }.onFailure { err ->
-                val msg = err.localizedMessage ?: "Normalisasi AI gagal."
+                val msg = err.localizedMessage ?: "Gagal merapikan genre."
                 _aiError.value = msg
                 _messages.tryEmit(msg)
             }
@@ -2518,8 +2626,8 @@ class HalamanViewModel(
                     sourceId = source.id,
                     sourceName = source.name,
                     inProgress = false,
-                    catalogNote = "Gagal menguji sumber: ${e.localizedMessage ?: "error"}",
-                    pagesNote = "Coba lagi atau buka Mode WebView."
+                    catalogNote = "Gagal memeriksa sumber: ${e.localizedMessage ?: "coba lagi"}",
+                    pagesNote = "Coba lagi atau buka halaman situs."
                 )
             }
         }
@@ -2530,6 +2638,9 @@ class HalamanViewModel(
         preloadJob?.cancel()
         batchDownloadJob?.cancel()
         liveProbeJob?.cancel()
+        smartSearchJob?.cancel()
+        browseCoordinator.cancelActiveSession()
+        browseJob?.cancel()
         super.onCleared()
     }
 

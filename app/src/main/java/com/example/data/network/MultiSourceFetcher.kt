@@ -4,7 +4,9 @@ import com.example.core.ContentQualityScorer
 import com.example.core.WebViewCookieBridge
 import com.example.core.WebViewSnapshotProvider
 import com.example.data.model.AdapterType
+import com.example.data.model.CatalogFallbackPolicy
 import com.example.data.model.CatalogPageResult
+import com.example.data.model.CatalogResponseOutcome
 import com.example.data.model.ChapterAccessState
 import com.example.data.model.ChapterAccessStatus
 import com.example.data.model.ChapterPage
@@ -32,6 +34,9 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -113,7 +118,14 @@ data class SourceFetchResult(
     val failureCategory: FetchFailureCategory = FetchFailureCategory.NONE,
     val finalUrl: String = endpointUrl,
     val contentType: String = "",
-    val responseSnippet: String = ""
+    val responseSnippet: String = "",
+    val durationMs: Long = 0L,
+    val responseOutcome: CatalogResponseOutcome = when {
+        success && items.isNotEmpty() -> CatalogResponseOutcome.PARSED_WITH_ITEMS
+        success && items.isEmpty() -> CatalogResponseOutcome.RECOGNIZED_EMPTY
+        failureCategory == FetchFailureCategory.PARSER_FAILURE -> CatalogResponseOutcome.SCHEMA_UNRECOGNIZED
+        else -> CatalogResponseOutcome.HTTP_ERROR
+    }
 )
 
 data class ChapterFetchOutcome(
@@ -733,16 +745,23 @@ class MultiSourceFetcher(
      * Isolates every adapter with supervisorScope + fetchSourceSafely so one crash/timeout never
      * cancels healthy sources, and decouples candidate collection (48) from UI display limit (15).
      */
-    suspend fun searchTitlesAcrossSources(
+    /**
+     * Progressive, network-only parallel title search across all given sources (including OFF sources).
+     * Emits each [SourceFetchResult] immediately upon completion so fast sources never wait for slow ones.
+     * Enforces [CatalogFallbackPolicy.NETWORK_ONLY] across all adapters to avoid global WebView mutex contention.
+     */
+    fun searchTitlesAcrossSourcesFlow(
         sources: List<ManhwaSource>,
         query: String,
         expandedQueries: List<String> = emptyList(),
         preferredLang: String = "id",
         limitPerSource: Int = DEFAULT_SEARCH_DISPLAY_LIMIT,
-        maxCandidatesPerSource: Int = maxOf(limitPerSource, DEFAULT_SEARCH_MAX_CANDIDATES)
-    ): List<SourceFetchResult> = supervisorScope {
+        maxCandidatesPerSource: Int = maxOf(limitPerSource, DEFAULT_SEARCH_MAX_CANDIDATES),
+        perSourceTimeoutMs: Long = 7_500L,
+        maxConcurrency: Int = 3
+    ): Flow<SourceFetchResult> = channelFlow {
         val cleanQuery = query.trim()
-        if (cleanQuery.isBlank() && expandedQueries.isEmpty()) return@supervisorScope emptyList()
+        if (cleanQuery.isBlank() && expandedQueries.isEmpty()) return@channelFlow
 
         val normOriginal = normalizeTitleKey(cleanQuery)
         val distinctExpanded = expandedQueries
@@ -765,92 +784,118 @@ class MultiSourceFetcher(
             }
         }.distinctBy { normalizeTitleKey(it) }.take(2)
 
-        val semaphore = Semaphore(6)
-        sources.map { src ->
-            async(Dispatchers.IO) {
-                semaphore.withPermit {
-                    fetchSourceSafely(source = src, timeoutMs = 14_000L) {
-                        val mergedItems = linkedMapOf<String, FetchedManhwaDraft>()
-                        var bestSuccess: SourceFetchResult? = null
-                        var lastFailure: SourceFetchResult? = null
-                        val fetchBudget = maxCandidatesPerSource.coerceAtLeast(DEFAULT_SEARCH_DISPLAY_LIMIT)
-                        for (q in queryQueue) {
-                            val res = fetchFromSource(
-                                source = src,
-                                query = q,
-                                preferredLang = preferredLang,
-                                targetGenre = "",
-                                maxItemsPerSource = fetchBudget,
-                                lightweightSearch = true
-                            )
-                            if (res.success) {
-                                if (bestSuccess == null || (bestSuccess.items.isEmpty() && res.items.isNotEmpty())) {
-                                    bestSuccess = res
-                                }
-                                res.items.forEach { d ->
-                                    val key = "${d.sourceId}|${d.sourceUrl.ifBlank { d.normalizedKey }}".lowercase()
-                                    val prev = mergedItems[key]
-                                    if (prev == null) {
-                                        mergedItems[key] = d
-                                    } else {
-                                        mergedItems[key] = prev.copy(
-                                            coverUrl = prev.coverUrl.ifBlank { d.coverUrl },
-                                            coverRefererUrl = prev.coverRefererUrl.ifBlank { d.coverRefererUrl },
-                                            synopsis = prev.synopsis.ifBlank { d.synopsis },
-                                            totalChapters = maxOf(prev.totalChapters, d.totalChapters),
-                                            rawTags = (prev.rawTags + d.rawTags).distinct().take(20),
-                                            altTitles = TitleMatchHelper.mergeAltTitles(
-                                                prev.title, prev.altTitles, d.altTitles
+        val semaphore = Semaphore(maxConcurrency.coerceIn(1, 6))
+        supervisorScope {
+            sources.forEach { src ->
+                launch(Dispatchers.IO) {
+                    val startMs = System.currentTimeMillis()
+                    val result = semaphore.withPermit {
+                        fetchSourceSafely(source = src, timeoutMs = perSourceTimeoutMs) {
+                            val mergedItems = linkedMapOf<String, FetchedManhwaDraft>()
+                            var bestSuccess: SourceFetchResult? = null
+                            var lastFailure: SourceFetchResult? = null
+                            val fetchBudget = maxCandidatesPerSource.coerceAtLeast(DEFAULT_SEARCH_DISPLAY_LIMIT)
+                            for (q in queryQueue) {
+                                val res = fetchFromSource(
+                                    source = src,
+                                    query = q,
+                                    preferredLang = preferredLang,
+                                    targetGenre = "",
+                                    maxItemsPerSource = fetchBudget,
+                                    lightweightSearch = true,
+                                    fallbackPolicy = CatalogFallbackPolicy.NETWORK_ONLY
+                                )
+                                if (res.success) {
+                                    if (bestSuccess == null || (bestSuccess.items.isEmpty() && res.items.isNotEmpty())) {
+                                        bestSuccess = res
+                                    }
+                                    res.items.forEach { d ->
+                                        val key = "${d.sourceId}|${d.sourceUrl.ifBlank { d.normalizedKey }}".lowercase()
+                                        val prev = mergedItems[key]
+                                        if (prev == null) {
+                                            mergedItems[key] = d
+                                        } else {
+                                            mergedItems[key] = prev.copy(
+                                                coverUrl = prev.coverUrl.ifBlank { d.coverUrl },
+                                                coverRefererUrl = prev.coverRefererUrl.ifBlank { d.coverRefererUrl },
+                                                synopsis = prev.synopsis.ifBlank { d.synopsis },
+                                                totalChapters = maxOf(prev.totalChapters, d.totalChapters),
+                                                rawTags = (prev.rawTags + d.rawTags).distinct().take(20),
+                                                altTitles = TitleMatchHelper.mergeAltTitles(
+                                                    prev.title, prev.altTitles, d.altTitles
+                                                )
                                             )
-                                        )
+                                        }
+                                    }
+                                    val hasStrongHit = mergedItems.values.any { d ->
+                                        val normTitle = normalizeTitleKey(d.title)
+                                        normOriginal.isNotBlank() && (normTitle == normOriginal || normTitle.contains(normOriginal))
+                                    }
+                                    if (hasStrongHit || mergedItems.size >= fetchBudget) break
+                                } else {
+                                    lastFailure = res
+                                    val shouldStop = res.failureCategory == FetchFailureCategory.CLOUDFLARE_CHALLENGE ||
+                                        res.failureCategory == FetchFailureCategory.RATE_LIMITED_429 ||
+                                        res.failureCategory == FetchFailureCategory.ACCESS_DENIED_403 ||
+                                        res.failureCategory == FetchFailureCategory.PAYWALLED ||
+                                        res.failureCategory == FetchFailureCategory.PARSER_FAILURE ||
+                                        res.fetchState == SourceFetchState.TIMEOUT ||
+                                        res.httpCode == 403 ||
+                                        res.httpCode == 429
+                                    val lowerErr = res.errorDetail.lowercase()
+                                    if (shouldStop || lowerErr.contains("timeout") || lowerErr.contains("dns") || lowerErr.contains("ssl")) {
+                                        break
                                     }
                                 }
-                                val hasStrongHit = mergedItems.values.any { d ->
-                                    val normTitle = normalizeTitleKey(d.title)
-                                    normOriginal.isNotBlank() && (normTitle == normOriginal || normTitle.contains(normOriginal))
-                                }
-                                if (hasStrongHit || mergedItems.size >= fetchBudget) break
+                            }
+                            if (bestSuccess != null) {
+                                val list = mergedItems.values.toList()
+                                bestSuccess.copy(
+                                    items = list,
+                                    fetchState = if (list.isEmpty()) SourceFetchState.EMPTY else SourceFetchState.SUCCESS,
+                                    failureCategory = FetchFailureCategory.NONE,
+                                    statusMessage = if (list.isEmpty()) "0 hasil cocok." else "Ditemukan ${list.size} kandidat.",
+                                    responseOutcome = if (list.isEmpty()) CatalogResponseOutcome.RECOGNIZED_EMPTY else CatalogResponseOutcome.PARSED_WITH_ITEMS
+                                )
                             } else {
-                                lastFailure = res
-                                val shouldStop = res.failureCategory == FetchFailureCategory.CLOUDFLARE_CHALLENGE ||
-                                    res.failureCategory == FetchFailureCategory.RATE_LIMITED_429 ||
-                                    res.failureCategory == FetchFailureCategory.ACCESS_DENIED_403 ||
-                                    res.failureCategory == FetchFailureCategory.PAYWALLED ||
-                                    res.fetchState == SourceFetchState.TIMEOUT ||
-                                    res.httpCode == 403 ||
-                                    res.httpCode == 429
-                                val lowerErr = res.errorDetail.lowercase()
-                                if (shouldStop || lowerErr.contains("timeout") || lowerErr.contains("dns") || lowerErr.contains("ssl")) {
-                                    break
-                                }
+                                lastFailure ?: SourceFetchResult(
+                                    sourceId = src.id,
+                                    sourceName = src.name,
+                                    items = emptyList(),
+                                    statusMessage = "Tidak ada hasil di ${src.name}.",
+                                    success = false,
+                                    endpointUrl = src.baseUrl,
+                                    fetchState = SourceFetchState.FAILED,
+                                    failureCategory = FetchFailureCategory.NETWORK_ERROR,
+                                    responseOutcome = CatalogResponseOutcome.HTTP_ERROR
+                                )
                             }
                         }
-                        if (bestSuccess != null) {
-                            val list = mergedItems.values.toList()
-                            bestSuccess.copy(
-                                items = list,
-                                fetchState = if (list.isEmpty()) SourceFetchState.EMPTY else bestSuccess.fetchState.let {
-                                    if (it == SourceFetchState.EMPTY) SourceFetchState.SUCCESS else it
-                                },
-                                failureCategory = FetchFailureCategory.NONE,
-                                statusMessage = if (list.isEmpty()) "0 hasil cocok." else "Ditemukan ${list.size} kandidat."
-                            )
-                        } else {
-                            lastFailure ?: SourceFetchResult(
-                                sourceId = src.id,
-                                sourceName = src.name,
-                                items = emptyList(),
-                                statusMessage = "Tidak ada hasil di ${src.name}.",
-                                success = false,
-                                endpointUrl = src.baseUrl,
-                                fetchState = SourceFetchState.FAILED,
-                                failureCategory = FetchFailureCategory.NETWORK_ERROR
-                            )
-                        }
-                    }
+                    }.copy(durationMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L))
+                    send(result)
                 }
             }
-        }.awaitAll()
+        }
+    }
+
+    suspend fun searchTitlesAcrossSources(
+        sources: List<ManhwaSource>,
+        query: String,
+        expandedQueries: List<String> = emptyList(),
+        preferredLang: String = "id",
+        limitPerSource: Int = DEFAULT_SEARCH_DISPLAY_LIMIT,
+        maxCandidatesPerSource: Int = maxOf(limitPerSource, DEFAULT_SEARCH_MAX_CANDIDATES)
+    ): List<SourceFetchResult> {
+        val collected = mutableListOf<SourceFetchResult>()
+        searchTitlesAcrossSourcesFlow(
+            sources = sources,
+            query = query,
+            expandedQueries = expandedQueries,
+            preferredLang = preferredLang,
+            limitPerSource = limitPerSource,
+            maxCandidatesPerSource = maxCandidatesPerSource
+        ).collect { collected.add(it) }
+        return collected
     }
 
     private data class JsonPaginationInfo(
@@ -956,7 +1001,8 @@ class MultiSourceFetcher(
         lightweightSearch: Boolean = false,
         logicalPageIndex: Int = cursor?.approxPageNumber()?.coerceAtLeast(1) ?: 1,
         previousFingerprints: List<String> = emptyList(),
-        remainingAttemptBudget: Int = SiteCatalogHandlerRegistry.MAX_ATTEMPTS_PER_LOGICAL_PAGE
+        remainingAttemptBudget: Int = SiteCatalogHandlerRegistry.MAX_ATTEMPTS_PER_LOGICAL_PAGE,
+        fallbackPolicy: CatalogFallbackPolicy = CatalogFallbackPolicy.NETWORK_WITH_WEBVIEW
     ): CatalogPageResult = withContext(Dispatchers.IO) {
         val handler = SiteCatalogHandlerRegistry.handlerFor(source)
         val request = CatalogPageRequest(
@@ -969,7 +1015,8 @@ class MultiSourceFetcher(
             targetGenre = targetGenre,
             maxItemsHint = maxItemsHint,
             lightweightSearch = lightweightSearch,
-            remainingAttemptBudget = remainingAttemptBudget.coerceAtLeast(0)
+            remainingAttemptBudget = remainingAttemptBudget.coerceAtLeast(0),
+            fallbackPolicy = fallbackPolicy
         )
         if (cursor is FetchCursor.NextUrl) {
             val allowFetch = if (handler.allowedFetchHosts.isNotEmpty()) {
@@ -1012,10 +1059,10 @@ class MultiSourceFetcher(
             source.baseUrl.contains("mangadex.org", ignoreCase = true)
         return when {
             isMangaDex -> fetchMangaDexCatalogPage(request, effectiveHostAllowlist(setOf("api.mangadex.org"), source))
-            source.adapter() == AdapterType.HEAN_CMS -> fetchHeanCmsPage(source, request.cursor, request.query, request.targetGenre, request.maxItemsHint, request.lightweightSearch)
-            source.adapter() == AdapterType.IKEN_CMS -> fetchIkenCmsPage(source, request.cursor, request.query, request.targetGenre, request.maxItemsHint, request.lightweightSearch)
-            source.adapter() == AdapterType.ASURA_NEXT -> fetchAsuraNextPage(source, request.cursor, request.query, request.targetGenre, request.maxItemsHint, request.lightweightSearch)
-            source.adapter() == AdapterType.AUTO_GENERAL -> fetchGeneralWebsitePage(source, request.cursor, request.query, request.targetGenre, request.maxItemsHint, request.lightweightSearch)
+            source.adapter() == AdapterType.HEAN_CMS -> fetchHeanCmsPage(source, request.cursor, request.query, request.targetGenre, request.maxItemsHint, request.lightweightSearch, request.fallbackPolicy)
+            source.adapter() == AdapterType.IKEN_CMS -> fetchIkenCmsPage(source, request.cursor, request.query, request.targetGenre, request.maxItemsHint, request.lightweightSearch, request.fallbackPolicy)
+            source.adapter() == AdapterType.ASURA_NEXT -> fetchAsuraNextPage(source, request.cursor, request.query, request.targetGenre, request.maxItemsHint, request.lightweightSearch, request.fallbackPolicy)
+            source.adapter() == AdapterType.AUTO_GENERAL -> fetchGeneralWebsitePage(source, request.cursor, request.query, request.targetGenre, request.maxItemsHint, request.lightweightSearch, request.fallbackPolicy)
             source.adapter() == AdapterType.MADARA -> fetchMadaraPage(source, request.cursor, request.query, request.targetGenre, request.maxItemsHint)
             source.adapter() == AdapterType.CUSTOM_JSON -> CatalogPageResult(
                 sourceId = source.id,
@@ -1164,6 +1211,8 @@ class MultiSourceFetcher(
         var sawStale = false
         var sawUnrecognizedSchema = false
         var sawMalformedJson = false
+        var sawHtmlEmpty = false
+        var sawHtmlParserFailure = false
         var blockedOrRateLimited = false
 
         val notFoundPaths = mutableSetOf<String>()
@@ -1500,8 +1549,9 @@ class MultiSourceFetcher(
                     val (drafts, rejectedNow) = extractDraftsFromHtmlPayload(resp.body, source, strategy.referer.ifBlank { cleanBase })
                     totalRejectedJunk += rejectedNow
                     if (drafts.isEmpty()) {
-                        val hasCatalogMarkers = resp.body.contains("<a", ignoreCase = true) && resp.body.length > 200
-                        if (request.logicalPageIndex > 1 && hasCatalogMarkers) {
+                        val isBodyBlank = resp.body.isBlank()
+                        val recognizedEmpty = !isBodyBlank && hasExplicitEmptyCatalogMarker(resp.body)
+                        if (recognizedEmpty) {
                             return CatalogPageResult(
                                 sourceId = source.id,
                                 sourceName = source.name,
@@ -1515,8 +1565,15 @@ class MultiSourceFetcher(
                                 contentType = resp.contentType,
                                 rejectedJunkCount = totalRejectedJunk,
                                 attempts = attempts,
-                                logicalPageIndex = request.logicalPageIndex
+                                logicalPageIndex = request.logicalPageIndex,
+                                schemaRecognized = true,
+                                responseOutcome = CatalogResponseOutcome.RECOGNIZED_EMPTY
                             )
+                        }
+                        if (isBodyBlank) {
+                            sawHtmlEmpty = true
+                        } else {
+                            sawHtmlParserFailure = true
                         }
                         attempts.add(
                             FetchDiagnosticSanitizer.sanitizeAttempt(
@@ -1527,8 +1584,12 @@ class MultiSourceFetcher(
                                     httpCode = resp.code,
                                     contentType = resp.contentType,
                                     itemCount = 0,
-                                    verifierDecision = "HTML_EMPTY",
-                                    reason = "Halaman HTML tidak memuat daftar seri",
+                                    verifierDecision = if (isBodyBlank) "HTML_EMPTY" else "SCHEMA_UNRECOGNIZED",
+                                    reason = if (isBodyBlank) {
+                                        "Halaman HTML kosong diterima (HTTP ${resp.code})"
+                                    } else {
+                                        "Struktur HTML diterima (HTTP ${resp.code}), tetapi daftar seri tidak dikenali"
+                                    },
                                     responseSnippet = cls.snippet,
                                     durationMs = duration,
                                     logicalPageIndex = request.logicalPageIndex
@@ -1642,8 +1703,9 @@ class MultiSourceFetcher(
             }
         }
 
-        // Bounded WebView fallback ONLY for allowed sites and NEVER on 429 / Cloudflare challenge
+        // Bounded WebView fallback ONLY for allowed sites, ONLY when policy permits, and NEVER on 429 / Cloudflare challenge
         val canTryWebView = allowBoundedWebViewFallback &&
+            request.fallbackPolicy == CatalogFallbackPolicy.NETWORK_WITH_WEBVIEW &&
             !blockedOrRateLimited &&
             !sawStale &&
             (request.query.isNotBlank() || attempts.size < request.remainingAttemptBudget) &&
@@ -1726,11 +1788,34 @@ class MultiSourceFetcher(
             }
         }
 
+        val finalOutcome = when {
+            blockedOrRateLimited || lastFailureCategory in setOf(
+                FetchFailureCategory.RATE_LIMITED_429,
+                FetchFailureCategory.CLOUDFLARE_CHALLENGE,
+                FetchFailureCategory.ACCESS_DENIED_403,
+                FetchFailureCategory.SERVER_ERROR_5XX,
+                FetchFailureCategory.TIMEOUT,
+                FetchFailureCategory.NETWORK_ERROR
+            ) -> CatalogResponseOutcome.HTTP_ERROR
+            sawMalformedJson -> CatalogResponseOutcome.MALFORMED_RESPONSE
+            sawUnrecognizedSchema || sawHtmlParserFailure -> CatalogResponseOutcome.SCHEMA_UNRECOGNIZED
+            sawHtmlEmpty -> CatalogResponseOutcome.HTML_EMPTY
+            else -> CatalogResponseOutcome.HTTP_ERROR
+        }
+        val finalFailureCategory = when {
+            lastFailureCategory == FetchFailureCategory.RATE_LIMITED_429 ||
+                lastFailureCategory == FetchFailureCategory.CLOUDFLARE_CHALLENGE ||
+                lastFailureCategory == FetchFailureCategory.TIMEOUT ||
+                lastFailureCategory == FetchFailureCategory.ACCESS_DENIED_403 ||
+                lastFailureCategory == FetchFailureCategory.SERVER_ERROR_5XX -> lastFailureCategory
+            sawUnrecognizedSchema || sawHtmlParserFailure || sawHtmlEmpty || sawMalformedJson -> FetchFailureCategory.PARSER_FAILURE
+            else -> lastFailureCategory
+        }
         val finalStatus = when {
             blockedOrRateLimited -> PageStatus.TRANSIENT_FAILURE
             sawStale -> PageStatus.PAGINATION_LOOP
             sawUnrecognizedSchema -> PageStatus.UNSUPPORTED
-            sawMalformedJson -> PageStatus.TRANSIENT_FAILURE
+            sawHtmlParserFailure || sawMalformedJson || sawHtmlEmpty -> PageStatus.TRANSIENT_FAILURE
             else -> PageStatus.TRANSIENT_FAILURE
         }
         val finalMsg = when {
@@ -1738,6 +1823,8 @@ class MultiSourceFetcher(
             lastFailureCategory == FetchFailureCategory.CLOUDFLARE_CHALLENGE -> "${source.name} sedang dilindungi verifikasi Cloudflare/anti-bot."
             lastFailureCategory == FetchFailureCategory.TIMEOUT -> "Koneksi ke ${source.name} timeout."
             sawStale -> "Semua strategi (${attempts.size}) mengembalikan halaman yang sama (loop paginasi)."
+            sawHtmlParserFailure -> "Halaman katalog ${source.name} diterima (HTTP $lastCode), tetapi struktur daftar seri tidak dikenali."
+            sawHtmlEmpty -> "Halaman katalog ${source.name} kosong (HTTP $lastCode)."
             sawUnrecognizedSchema -> "Struktur respons JSON dari ${source.name} berubah atau tidak dikenali."
             sawMalformedJson -> "Respons JSON dari ${source.name} rusak atau terpotong."
             else -> "Gagal mengambil data dari ${source.name}."
@@ -1757,14 +1844,35 @@ class MultiSourceFetcher(
             contentType = lastContentType,
             responseSnippet = FetchDiagnosticSanitizer.sanitizeText(lastSnippet),
             rejectedJunkCount = totalRejectedJunk,
-            failureCategory = lastFailureCategory,
+            failureCategory = finalFailureCategory,
             currentCursorLabel = "Hal. ${request.logicalPageIndex}",
             attempts = attempts,
             anomalyNotes = anomalyNotes,
             verifierDecision = if (sawStale) "PAGINATION_LOOP" else attempts.lastOrNull()?.verifierDecision.orEmpty(),
             logicalPageIndex = request.logicalPageIndex,
-            schemaRecognized = !sawUnrecognizedSchema
+            schemaRecognized = !(sawUnrecognizedSchema || sawHtmlParserFailure),
+            responseOutcome = finalOutcome
         )
+    }
+
+    private fun hasExplicitEmptyCatalogMarker(html: String): Boolean {
+        val lower = html.lowercase()
+        val markers = listOf(
+            "no series found",
+            "no comics found",
+            "no manga found",
+            "no manhwa found",
+            "no results found",
+            "no matching series",
+            "no matching results",
+            "nothing found",
+            "0 results",
+            "0 series",
+            "tidak ada hasil",
+            "tidak ditemukan seri",
+            "data-empty=\"true\""
+        )
+        return markers.any { it in lower }
     }
 
     internal suspend fun fetchMangaDexCatalogPage(
@@ -2179,7 +2287,8 @@ class MultiSourceFetcher(
         targetGenre: String = "",
         maxItemsPerSource: Int = DEFAULT_WAVE_CAPACITY,
         lightweightSearch: Boolean = false,
-        startPage: Int = 1
+        startPage: Int = 1,
+        fallbackPolicy: CatalogFallbackPolicy = CatalogFallbackPolicy.NETWORK_WITH_WEBVIEW
     ): SourceFetchResult = withContext(Dispatchers.IO) {
         if (source.adapter() == AdapterType.CUSTOM_JSON) {
             return@withContext fetchCustomJson(source, query, targetGenre, maxItemsPerSource)
@@ -2236,7 +2345,8 @@ class MultiSourceFetcher(
                 preferredLang = preferredLang,
                 targetGenre = targetGenre,
                 maxItemsHint = collectLimit,
-                lightweightSearch = lightweightSearch
+                lightweightSearch = lightweightSearch,
+                fallbackPolicy = fallbackPolicy
             )
             lastPageRes = pageRes
 
@@ -2256,11 +2366,12 @@ class MultiSourceFetcher(
                         nextPageSuggestion = safeStartPage,
                         reachedEnd = false,
                         rejectedJunkCount = totalRejected,
-                        fetchState = if (pageRes.errorDetail.contains("timeout", true)) SourceFetchState.TIMEOUT else SourceFetchState.FAILED,
+                        fetchState = if (pageRes.failureCategory == FetchFailureCategory.TIMEOUT || pageRes.errorDetail.contains("timeout", true)) SourceFetchState.TIMEOUT else SourceFetchState.FAILED,
                         failureCategory = pageRes.failureCategory,
                         finalUrl = pageRes.finalUrl,
                         contentType = pageRes.contentType,
-                        responseSnippet = pageRes.responseSnippet
+                        responseSnippet = pageRes.responseSnippet,
+                        responseOutcome = pageRes.responseOutcome
                     )
                 }
                 break
@@ -2586,7 +2697,8 @@ class MultiSourceFetcher(
         query: String,
         targetGenre: String,
         maxItemsHint: Int,
-        lightweightSearch: Boolean
+        lightweightSearch: Boolean,
+        fallbackPolicy: CatalogFallbackPolicy = CatalogFallbackPolicy.NETWORK_WITH_WEBVIEW
     ): CatalogPageResult {
         val page = cursor?.approxPageNumber()?.coerceAtLeast(1) ?: 1
         val cleanBase = normalizeBaseUrl(source.baseUrl)
@@ -2847,8 +2959,9 @@ class MultiSourceFetcher(
                 }
             }
 
-            // 4. WebView fallback for JS-rendered page
-            if (!sawCloudflare && lastFailureCategory != FetchFailureCategory.CLOUDFLARE_CHALLENGE &&
+            // 4. WebView fallback for JS-rendered page (only when fallbackPolicy allows)
+            if (fallbackPolicy == CatalogFallbackPolicy.NETWORK_WITH_WEBVIEW &&
+                !sawCloudflare && lastFailureCategory != FetchFailureCategory.CLOUDFLARE_CHALLENGE &&
                 lastFailureCategory != FetchFailureCategory.ACCESS_DENIED_403 &&
                 lastFailureCategory != FetchFailureCategory.RATE_LIMITED_429 &&
                 webViewSnapshotProvider != null
@@ -2917,7 +3030,8 @@ class MultiSourceFetcher(
         query: String,
         targetGenre: String,
         maxItemsHint: Int,
-        lightweightSearch: Boolean
+        lightweightSearch: Boolean,
+        fallbackPolicy: CatalogFallbackPolicy = CatalogFallbackPolicy.NETWORK_WITH_WEBVIEW
     ): CatalogPageResult {
         val page = cursor?.approxPageNumber()?.coerceAtLeast(1) ?: 1
         val cleanBase = normalizeBaseUrl(source.baseUrl)
@@ -3166,8 +3280,9 @@ class MultiSourceFetcher(
                 }
             }
 
-            // Fallback B: Background WebView Interceptor for 1 page
-            if (!stopAllEndpoints &&
+            // Fallback B: Background WebView Interceptor for 1 page (only when fallbackPolicy allows)
+            if (fallbackPolicy == CatalogFallbackPolicy.NETWORK_WITH_WEBVIEW &&
+                !stopAllEndpoints &&
                 lastFailureCategory != FetchFailureCategory.CLOUDFLARE_CHALLENGE &&
                 lastFailureCategory != FetchFailureCategory.ACCESS_DENIED_403 &&
                 lastFailureCategory != FetchFailureCategory.RATE_LIMITED_429 &&
@@ -3242,7 +3357,8 @@ class MultiSourceFetcher(
         query: String,
         targetGenre: String,
         maxItemsHint: Int,
-        lightweightSearch: Boolean
+        lightweightSearch: Boolean,
+        fallbackPolicy: CatalogFallbackPolicy = CatalogFallbackPolicy.NETWORK_WITH_WEBVIEW
     ): CatalogPageResult {
         val page = cursor?.approxPageNumber()?.coerceAtLeast(1) ?: 1
         val cleanBase = normalizeBaseUrl(source.baseUrl)
@@ -3455,8 +3571,9 @@ class MultiSourceFetcher(
                 }
             }
 
-            // Fallback B: WebView
-            if (!stopAllEndpoints &&
+            // Fallback B: WebView (only when fallbackPolicy allows)
+            if (fallbackPolicy == CatalogFallbackPolicy.NETWORK_WITH_WEBVIEW &&
+                !stopAllEndpoints &&
                 lastFailureCategory != FetchFailureCategory.CLOUDFLARE_CHALLENGE &&
                 lastFailureCategory != FetchFailureCategory.ACCESS_DENIED_403 &&
                 lastFailureCategory != FetchFailureCategory.RATE_LIMITED_429 &&
@@ -3530,7 +3647,8 @@ class MultiSourceFetcher(
         query: String,
         targetGenre: String,
         maxItemsHint: Int,
-        lightweightSearch: Boolean
+        lightweightSearch: Boolean,
+        fallbackPolicy: CatalogFallbackPolicy = CatalogFallbackPolicy.NETWORK_WITH_WEBVIEW
     ): CatalogPageResult {
         val page = cursor?.approxPageNumber()?.coerceAtLeast(1) ?: 1
         val primaryBase = normalizeBaseUrl(source.baseUrl).ifBlank { "https://asurascans.com" }
@@ -3747,8 +3865,9 @@ class MultiSourceFetcher(
                 }
             }
 
-            // 2. WebView fallback
-            if (!sawRateLimit && !sawCloudflare && lastCode != 403 &&
+            // 2. WebView fallback (only when fallbackPolicy allows)
+            if (fallbackPolicy == CatalogFallbackPolicy.NETWORK_WITH_WEBVIEW &&
+                !sawRateLimit && !sawCloudflare && lastCode != 403 &&
                 lastFailureCategory != FetchFailureCategory.CLOUDFLARE_CHALLENGE &&
                 lastFailureCategory != FetchFailureCategory.ACCESS_DENIED_403 &&
                 webViewSnapshotProvider != null
@@ -3967,7 +4086,11 @@ class MultiSourceFetcher(
         return try {
             val unescaped = html.replace("\\\"", "\"").replace("\\/", "/")
             val rx = Regex(
-                """"(title|postTitle|name)"\s*:\s*"([^"]{2,120})"[^{}]{0,340}?"(series_slug|slug)"\s*:\s*"([a-z0-9\-_]{2,120})"""",
+                """"(title|postTitle|name)"\s*:\s*"([^"]{2,120})"[^{}]{0,340}?"(series_slug|urlSlug|url_slug|slug)"\s*:\s*"([a-z0-9\-_]{2,120})"""",
+                RegexOption.IGNORE_CASE
+            )
+            val rxSlugFirst = Regex(
+                """"(series_slug|urlSlug|url_slug|slug)"\s*:\s*"([a-z0-9\-_]{2,120})"[^{}]{0,340}?"(title|postTitle|name)"\s*:\s*"([^"]{2,120})"""",
                 RegexOption.IGNORE_CASE
             )
             val novelChunkRx = Regex(
@@ -3984,21 +4107,29 @@ class MultiSourceFetcher(
             )
             val seen = mutableSetOf<String>()
             val out = mutableListOf<FetchedManhwaDraft>()
-            rx.findAll(unescaped).forEach { match ->
-                val titleKey = match.groupValues[1].lowercase()
-                val title = cleanSynopsisText(match.groupValues[2])
-                val slugKey = match.groupValues[3].lowercase()
-                val slug = match.groupValues[4]
+            val rawMatches = buildList {
+                rx.findAll(unescaped).forEach { m ->
+                    add(Triple(m.range, m.groupValues[1].lowercase() to m.groupValues[2], m.groupValues[3].lowercase() to m.groupValues[4]))
+                }
+                rxSlugFirst.findAll(unescaped).forEach { m ->
+                    add(Triple(m.range, m.groupValues[3].lowercase() to m.groupValues[4], m.groupValues[1].lowercase() to m.groupValues[2]))
+                }
+            }
+            rawMatches.forEach { (matchRange, titlePair, slugPair) ->
+                val titleKey = titlePair.first
+                val title = cleanSynopsisText(titlePair.second)
+                val slugKey = slugPair.first
+                val slug = slugPair.second
                 val normKey = normalizeTitleKey(title)
                 if (title.length < 3 || normKey in seen) return@forEach
                 if (title.contains("cookie", true) || title.contains("login", true)) return@forEach
 
-                val beforeStart = (match.range.first - 360).coerceAtLeast(0)
-                val beforeCtx = unescaped.substring(beforeStart, match.range.first)
+                val beforeStart = (matchRange.first - 360).coerceAtLeast(0)
+                val beforeCtx = unescaped.substring(beforeStart, matchRange.first)
                 if (taxonomyArrayStartRx.containsMatchIn(beforeCtx)) return@forEach
 
-                val windowStart = (match.range.first - 520).coerceAtLeast(0)
-                val windowEnd = (match.range.last + 720).coerceAtMost(unescaped.length)
+                val windowStart = (matchRange.first - 520).coerceAtLeast(0)
+                val windowEnd = (matchRange.last + 720).coerceAtMost(unescaped.length)
                 val chunk = unescaped.substring(windowStart, windowEnd)
                 // Strictly reject novels inside Next.js __next_f flight chunks & tag arrays
                 if (novelChunkRx.containsMatchIn(chunk)) return@forEach
@@ -4015,7 +4146,8 @@ class MultiSourceFetcher(
 
                 // If matched only via generic "name"+"slug" (e.g. {"id":1,"name":"Magic","slug":"magic"}),
                 // require at least one real series metadata field in the same object chunk.
-                val hasStrongSeriesKey = titleKey == "title" || titleKey == "posttitle" || slugKey == "series_slug"
+                val hasStrongSeriesKey = titleKey == "title" || titleKey == "posttitle" ||
+                    slugKey == "series_slug" || slugKey == "urlslug" || slugKey == "url_slug"
                 if (!hasStrongSeriesKey && coverUrl.isBlank() && !seriesMetaHintRx.containsMatchIn(chunk)) {
                     return@forEach
                 }
@@ -4207,19 +4339,11 @@ class MultiSourceFetcher(
                     ?: imgRx.find(snippet)?.groupValues?.getOrNull(1)
                     ?: bgImageRx.find(snippet)?.groupValues?.getOrNull(1)
                     ?: ""
-                val rawCover = if (rawBeforeProxy.contains("/_next/image", ignoreCase = true) && rawBeforeProxy.contains("url=")) {
-                    val encCover = rawBeforeProxy.substringAfter("url=").substringBefore("&")
-                    runCatching { URLDecoder.decode(encCover, "UTF-8") }.getOrNull()?.trim().orEmpty()
-                        .ifBlank { rawBeforeProxy }
+                val rawCover = MangaRouteParser.unwrapNextImageProxyUrl(rawBeforeProxy, baseUrl)
+                val resolved = if (rawCover.startsWith("data:", ignoreCase = true)) {
+                    ""
                 } else {
-                    rawBeforeProxy
-                }
-                val resolved = when {
-                    rawCover.startsWith("data:", ignoreCase = true) -> ""
-                    rawCover.startsWith("http", ignoreCase = true) -> rawCover
-                    rawCover.startsWith("//") -> "https:$rawCover"
-                    rawCover.startsWith("/") -> "$baseUrl$rawCover"
-                    else -> ""
+                    resolveMediaCoverUrl(rawCover, baseUrl)
                 }
                 return if (resolved.isNotBlank() && junkCoverHintRx.containsMatchIn(resolved)) "" else resolved
             }
@@ -4235,9 +4359,17 @@ class MultiSourceFetcher(
                     rawHref.startsWith("/") -> "$baseUrl$rawHref"
                     else -> "$baseUrl/$rawHref"
                 }
-                if (chapterUrlRx.containsMatchIn(fullHref) || taxonomyUrlRx.containsMatchIn(fullHref)) {
+                val parsedRoute = MangaRouteParser.parse(fullHref)
+                if (parsedRoute.routeType == RouteType.CATALOG ||
+                    parsedRoute.routeType == RouteType.CHAPTER ||
+                    parsedRoute.routeType == RouteType.READER ||
+                    parsedRoute.isNovel ||
+                    chapterUrlRx.containsMatchIn(fullHref) ||
+                    taxonomyUrlRx.containsMatchIn(fullHref)
+                ) {
                     return@forEach
                 }
+                val canonicalHref = parsedRoute.canonicalSeriesUrl.ifBlank { fullHref }
                 var coverUrl = extractCoverCandidate(inner)
                 if (coverUrl.isBlank()) {
                     // Check enclosing card container (parent/sibling img next to <a> in Next.js/Tailwind cards)
@@ -4288,7 +4420,9 @@ class MultiSourceFetcher(
                 }
                 seen.add(normKey)
 
-                val slug = fullHref.trimEnd('/').substringAfterLast('/')
+                val slug = parsedRoute.rawSeriesSlug.ifBlank {
+                    canonicalHref.trimEnd('/').substringAfterLast('/')
+                }
                 out.add(
                     FetchedManhwaDraft(
                         externalId = slug.ifBlank { normKey.replace(' ', '_') },
@@ -4304,7 +4438,7 @@ class MultiSourceFetcher(
                         rawTags = emptyList(),
                         sourceId = source.id,
                         sourceName = source.name,
-                        sourceUrl = fullHref,
+                        sourceUrl = canonicalHref,
                         lastUpdatedMillis = System.currentTimeMillis(),
                         chapterCountKind = com.example.data.model.ChapterCountKind.UNKNOWN
                     )

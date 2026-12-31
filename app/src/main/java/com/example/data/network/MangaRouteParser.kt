@@ -24,7 +24,9 @@ data class ParsedMangaRoute(
     val normalizedSeriesSlug: String = "",
     val rawChapterSlug: String = "",
     val chapterNumberHint: Double? = null,
-    val apiIdentifier: String = ""
+    val apiIdentifier: String = "",
+    val seriesType: String = "",
+    val isNovel: Boolean = false
 )
 
 object MangaRouteParser {
@@ -227,64 +229,77 @@ object MangaRouteParser {
             )
         }
 
-        // 3. ValirScan routes: /series/comic/{slug} and /series/comic/{slug}/chapter/{chapterSlug} (plus legacy /series/{slug} & /comics/{slug})
+        // 3. ValirScan routes: /series/comic/{slug} and /series/novel/{slug} (plus legacy /series/{slug} & /comics/{slug})
         if (isValirHost(normalizedHost)) {
-            if (firstLower == "series" && rawSegments.size >= 2 && lowerDecodedSegments[1] == "comic") {
-                return if (rawSegments.size >= 3) {
-                    val rawSlug = rawSegments[2]
-                    val decodedSlug = decodePathSegmentOnce(rawSlug)
-                    val seriesUrl = "$origin/series/comic/$rawSlug"
-                    when {
-                        rawSegments.size >= 5 && lowerDecodedSegments[3] in chapterKeywords -> {
-                            val rawCh = rawSegments[4]
-                            ParsedMangaRoute(
-                                routeType = RouteType.CHAPTER,
+            if (firstLower == "series" && rawSegments.size >= 2) {
+                val segmentType = lowerDecodedSegments[1]
+                if (segmentType == "comic" || segmentType == "comics" || segmentType == "novel" || segmentType == "novels") {
+                    val normalizedType = if (segmentType.startsWith("novel")) "novel" else "comic"
+                    val isNovelRoute = normalizedType == "novel"
+                    return if (rawSegments.size >= 3) {
+                        val rawSlug = rawSegments[2]
+                        val decodedSlug = decodePathSegmentOnce(rawSlug)
+                        val seriesUrl = "$origin/series/$normalizedType/$rawSlug"
+                        when {
+                            rawSegments.size >= 5 && lowerDecodedSegments[3] in chapterKeywords -> {
+                                val rawCh = rawSegments[4]
+                                ParsedMangaRoute(
+                                    routeType = RouteType.CHAPTER,
+                                    normalizedHost = normalizedHost,
+                                    origin = origin,
+                                    rawUrl = cleanedInput,
+                                    canonicalSeriesUrl = seriesUrl,
+                                    canonicalChapterUrl = "$seriesUrl/chapter/$rawCh",
+                                    rawSeriesSlug = rawSlug,
+                                    normalizedSeriesSlug = decodedSlug.lowercase(),
+                                    rawChapterSlug = rawCh,
+                                    chapterNumberHint = extractChapterNumberHint(rawCh),
+                                    apiIdentifier = decodedSlug,
+                                    seriesType = normalizedType,
+                                    isNovel = isNovelRoute
+                                )
+                            }
+                            rawSegments.size == 4 && lowerDecodedSegments[3].startsWith("chapter") -> {
+                                val rawCh = rawSegments[3]
+                                ParsedMangaRoute(
+                                    routeType = RouteType.CHAPTER,
+                                    normalizedHost = normalizedHost,
+                                    origin = origin,
+                                    rawUrl = cleanedInput,
+                                    canonicalSeriesUrl = seriesUrl,
+                                    canonicalChapterUrl = "$seriesUrl/$rawCh",
+                                    rawSeriesSlug = rawSlug,
+                                    normalizedSeriesSlug = decodedSlug.lowercase(),
+                                    rawChapterSlug = rawCh,
+                                    chapterNumberHint = extractChapterNumberHint(rawCh),
+                                    apiIdentifier = decodedSlug,
+                                    seriesType = normalizedType,
+                                    isNovel = isNovelRoute
+                                )
+                            }
+                            else -> ParsedMangaRoute(
+                                routeType = RouteType.SERIES,
                                 normalizedHost = normalizedHost,
                                 origin = origin,
                                 rawUrl = cleanedInput,
                                 canonicalSeriesUrl = seriesUrl,
-                                canonicalChapterUrl = "$seriesUrl/chapter/$rawCh",
                                 rawSeriesSlug = rawSlug,
                                 normalizedSeriesSlug = decodedSlug.lowercase(),
-                                rawChapterSlug = rawCh,
-                                chapterNumberHint = extractChapterNumberHint(rawCh),
-                                apiIdentifier = decodedSlug
+                                apiIdentifier = decodedSlug,
+                                seriesType = normalizedType,
+                                isNovel = isNovelRoute
                             )
                         }
-                        rawSegments.size == 4 && lowerDecodedSegments[3].startsWith("chapter") -> {
-                            val rawCh = rawSegments[3]
-                            ParsedMangaRoute(
-                                routeType = RouteType.CHAPTER,
-                                normalizedHost = normalizedHost,
-                                origin = origin,
-                                rawUrl = cleanedInput,
-                                canonicalSeriesUrl = seriesUrl,
-                                canonicalChapterUrl = "$seriesUrl/$rawCh",
-                                rawSeriesSlug = rawSlug,
-                                normalizedSeriesSlug = decodedSlug.lowercase(),
-                                rawChapterSlug = rawCh,
-                                chapterNumberHint = extractChapterNumberHint(rawCh),
-                                apiIdentifier = decodedSlug
-                            )
-                        }
-                        else -> ParsedMangaRoute(
-                            routeType = RouteType.SERIES,
+                    } else {
+                        ParsedMangaRoute(
+                            routeType = RouteType.CATALOG,
                             normalizedHost = normalizedHost,
                             origin = origin,
                             rawUrl = cleanedInput,
-                            canonicalSeriesUrl = seriesUrl,
-                            rawSeriesSlug = rawSlug,
-                            normalizedSeriesSlug = decodedSlug.lowercase(),
-                            apiIdentifier = decodedSlug
+                            seriesType = normalizedType,
+                            isNovel = isNovelRoute
                         )
                     }
-                } else {
-                    ParsedMangaRoute(
-                        routeType = RouteType.CATALOG,
-                        normalizedHost = normalizedHost,
-                        origin = origin,
-                        rawUrl = cleanedInput
-                    )
                 }
             }
         }

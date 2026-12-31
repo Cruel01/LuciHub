@@ -3,9 +3,13 @@ package com.example.ui.screens
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.ui.graphics.Color
+import com.example.ui.theme.LuciHubTheme
+import com.example.ui.theme.luciHubScreenBackground
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -79,7 +83,7 @@ fun OpeningTransitionOverlay(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
+            .luciHubScreenBackground()
             .windowInsetsPadding(WindowInsets.safeDrawing)
             .clickable(interactionSource = interactionSource, indication = null) {
                 haptics.tick()
@@ -103,11 +107,21 @@ fun OpeningTransitionOverlay(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
         ) {
+            val g = LuciHubTheme.gradients
             Surface(
                 shape = CircleShape,
-                color = MaterialTheme.colorScheme.surfaceVariant,
-                shadowElevation = 4.dp,
-                modifier = Modifier.size(144.dp)
+                color = Color.Transparent,
+                contentColor = MaterialTheme.colorScheme.onSurface,
+                border = BorderStroke(2.dp, g.accentBorder),
+                modifier = Modifier
+                    .size(144.dp)
+                    .graphicsLayer {
+                        shadowElevation = 8.dp.toPx()
+                        shape = CircleShape
+                        clip = false
+                    }
+                    .clip(CircleShape)
+                    .background(g.heroCardSurface, CircleShape)
             ) {
                 Image(
                     painter = painterResource(id = R.drawable.lucihub_exact_vector_1798045279001),

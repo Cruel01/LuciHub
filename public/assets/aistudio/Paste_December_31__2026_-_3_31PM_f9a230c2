@@ -1,0 +1,1016 @@
+# Rencana Implementasi Revisi: Pemulihan Valirscan, Smart Search, WebView Verification, dan Browse Catalog Multisumber
+
+## 1. Tujuan dan Ruang Lingkup
+
+Rencana ini menyelesaikan empat pekerjaan utama LuciHub:
+
+1. Memperbaiki Batch Fetch dan pencarian Valirscan yang gagal akibat perubahan struktur situs, endpoint, dan URL seri.
+2. Memperbaiki Smart Search agar tidak terkunci pada loading, tidak menunggu situs paling lambat, serta tidak menjalankan fallback WebView yang tidak diperlukan.
+3. Memperbaiki WebView Verifikasi agar tidak lagi menampilkan layar kosong atau hitam tanpa penjelasan ketika navigasi gagal.
+4. Menambahkan Browse Catalog dengan satu feed gabungan dari beberapa situs yang dapat difilter berdasarkan sumber, genre, status, dan kategori yang benar-benar didukung.
+
+Seluruh pekerjaan harus mempertahankan fitur yang sudah ada:
+
+- Switch tunggal Batch Fetch melalui activeFetchSourceId.
+- Cursor dan PendingPageCheckpoint independen per (sourceId, genreKey).
+- Smart Search tetap mencari keenam situs bawaan meskipun lima situs tidak aktif untuk Batch Fetch.
+- Impor URL tetap dapat mengenali keenam situs dan sumber lain yang didukung.
+- Deduplikasi, kualitas cover, normalisasi genre, detail chapter, status akses chapter, serta penyimpanan Library.
+- Tidak menambahkan SDK iklan, sistem pembayaran, atau subscription.
+
+Implementasi saat ini berfokus pada Android. Kontrak domain dan aturan bisnis harus tetap dapat digunakan pada pengembangan iOS berikutnya.
+
+## 2. Keputusan Arsitektur yang Tidak Boleh Dilanggar
+
+### 2.1 Pemisahan empat sistem
+
+| Sistem | Tujuan | Sumber yang digunakan |
+|---|---|---|
+| Batch Fetch | Mengambil judul baru ke Library | Tepat satu activeFetchSourceId |
+| Smart Search | Mencari judul berdasarkan kata kunci | Keenam situs bawaan |
+| Browse Catalog | Menjelajahi katalog dan menemukan judul | Satu atau beberapa sumber yang dipilih |
+| URL Import | Membaca satu seri dari tautan | Deteksi sumber berdasarkan URL |
+
+activeFetchSourceId hanya mengontrol Batch Fetch. Nilai tersebut tidak boleh digunakan untuk menyaring Smart Search ataupun Browse Catalog.
+
+Cursor Batch Fetch tidak boleh digunakan oleh Browse Catalog. State filter, buffer, dan cursor setiap sistem harus terpisah.
+
+### 2.2 Prinsip penanganan data
+
+Respons HTTP 200 bukan bukti bahwa parser berhasil.
+
+Sistem harus membedakan:
+
+- Katalog valid dan memiliki judul.
+- Katalog valid tetapi benar-benar kosong.
+- HTML berhasil diunduh tetapi daftar seri tidak dikenali.
+- JSON valid tetapi skema tidak dikenali.
+- Respons malformed atau terpotong.
+- HTTP error.
+- Network error atau timeout.
+- Proteksi Cloudflare dan rate limit.
+
+Parser failure tidak boleh disimpulkan sebagai SOURCE_EXHAUSTED.
+
+### 2.3 Batas dan isolasi request
+
+- Batch Fetch mempertahankan budget percobaan yang telah ditentukan.
+- Smart Search tidak menggunakan Headless WebView fallback.
+- Browse Catalog tidak boleh menjalankan WebView fallback secara bersamaan untuk semua sumber.
+- Konkurensi request katalog dan pencarian harus dibatasi.
+- HTTP 429 menghentikan percobaan lanjutan pada sumber terkait sampai cooldown berakhir.
+- Error satu situs tidak boleh membatalkan hasil dari situs lain.
+
+---
+
+# 3. P0 — Memperbaiki Lifecycle Smart Search
+
+## 3.1 Akar masalah
+
+Di HalamanViewModel:
+
+- setSearchQuery() menaikkan searchGenerationId tetapi tidak membatalkan Job pencarian aktif.
+- clearFilters() juga dapat mengganti generation ketika pencarian masih berjalan.
+- triggerSmartGlobalSearch() menolak pencarian jika _isSearchingGlobal masih true.
+- finally hanya mengembalikan loading ke false jika generation lama masih sama.
+
+Kombinasi tersebut dapat meninggalkan _isSearchingGlobal dalam kondisi true secara permanen.
+
+## 3.2 Perubahan yang diwajibkan
+
+Tambahkan pengelola Job:
+
+- smartSearchJob
+- metadataEnrichmentJob
+- activeSearchSessionId atau generation token
+- SmartSearchUiState yang menyimpan status keseluruhan serta status setiap sumber.
+
+Buat satu operasi cancelSmartSearch() yang:
+
+1. Membatalkan generation sebelumnya.
+2. Membatalkan smartSearchJob.
+3. Membatalkan metadataEnrichmentJob.
+4. Menghapus referensi Job lama.
+5. Membersihkan loading hanya untuk sesi yang benar-benar dibatalkan.
+6. Mengabaikan hasil yang datang dari sesi lama.
+
+Ketika query berubah atau filter dihapus, operasi pembatalan harus segera dilakukan.
+
+Ketika pengguna memulai pencarian baru, pencarian lama boleh dibatalkan dan diganti. Jangan menolak pencarian baru hanya karena pencarian sebelumnya belum menyelesaikan cleanup.
+
+Reservasi sessionId dan perubahan state loading dilakukan secara sinkron sebelum coroutine baru diluncurkan.
+
+## 3.3 Aturan finally
+
+Jangan menggunakan finally yang secara membabi buta mengatur _isSearchingGlobal = false.
+
+Setiap pencarian memiliki sessionId sendiri. Finalizer hanya boleh mengubah state sesi jika sessionId tersebut masih merupakan sesi aktif.
+
+Pencarian lama tidak boleh menghapus loading milik pencarian baru.
+
+Pindahkan operasi yang berpotensi gagal, termasuk penyimpanan recent search, ke dalam blok try/finally yang tepat.
+
+CancellationException harus selalu dilempar kembali dan tidak disamarkan menjadi network failure.
+
+## 3.4 Pencarian bertahap dan progresif
+
+Ubah pencarian dari pola menunggu seluruh awaitAll menjadi pengiriman hasil per sumber.
+
+Gunakan Flow/channelFlow atau mekanisme event ekuivalen agar setiap hasil sumber dapat segera diterbitkan ke ViewModel.
+
+Alur:
+
+1. Buat sesi pencarian.
+2. Ambil snapshot keenam sumber.
+3. Jalankan pencarian utama dengan konkurensi maksimum 3.
+4. Terbitkan hasil dan status setiap sumber ketika selesai.
+5. Tampilkan hasil yang sudah tersedia tanpa menunggu sumber lain.
+6. Setelah putaran utama, AI expansion boleh dijalankan sebagai pekerjaan tambahan.
+7. Hasil tambahan digabungkan ke sesi aktif tanpa menghapus hasil awal.
+8. Akhiri sesi sesuai deadline global atau selesainya semua sumber.
+
+Rekomendasi batas awal:
+
+- Timeout per sumber: sekitar 6–8 detik.
+- Hard wall-clock deadline pencarian utama: maksimal sekitar 18 detik.
+- Maksimal dua variasi kata kunci per sumber dalam satu pencarian utama.
+- Maksimal satu putaran AI expansion tambahan, dan hanya ketika ada waktu serta alasan yang jelas.
+- Pembatalan pengguna menghentikan semua request anak yang masih aktif.
+
+Angka tersebut adalah batas awal yang harus diuji dan disesuaikan, bukan alasan untuk mengulang request tanpa batas.
+
+AI expansion tidak boleh menahan tampilan hasil pencarian utama. Jangan lagi menunggu AI sebelum menerbitkan hasil awal.
+
+## 3.5 Nonaktifkan Headless WebView selama Smart Search
+
+Gunakan kebijakan fallback eksplisit, misalnya:
+
+enum CatalogFallbackPolicy {
+    NETWORK_ONLY,
+    NETWORK_WITH_WEBVIEW,
+    MANUAL_VERIFICATION_ONLY
+}
+
+Smart Search wajib menggunakan NETWORK_ONLY.
+
+Kebijakan ini harus diterapkan pada seluruh jalur:
+
+- executeStrategyLadder()
+- fetchGeneralWebsitePage()
+- fetchHeanCmsPage()
+- fetchIkenCmsPage()
+- fetchAsuraNextPage()
+- handler lain yang dapat memanggil captureCatalogViaWebView().
+
+Jangan hanya menambahkan pengecekan di ValirscanCatalogHandler.
+
+Jangan menganggap lightweightSearch otomatis mencegah WebView jika kondisi di fungsi fallback tidak secara eksplisit memeriksanya.
+
+WebView manual untuk verifikasi pengguna tetap dipertahankan.
+
+## 3.6 Status per situs
+
+Tambahkan status yang membedakan:
+
+- SUCCESS_WITH_RESULTS
+- EMPTY_CONFIRMED
+- PARSER_FAILURE
+- HTTP_ERROR
+- TIMEOUT
+- RATE_LIMITED
+- CLOUDFLARE_BLOCKED
+- NETWORK_ERROR
+- UNSUPPORTED
+- CANCELLED
+
+Setiap status memiliki itemCount, waktu penyelesaian, kode HTTP terakhir jika ada, dan pesan aman yang sudah disanitasi.
+
+Jika lima sumber menghasilkan data dan satu gagal, lima sumber tetap ditampilkan.
+
+---
+
+# 4. P1 — Perbaikan Adapter dan Parser Valirscan
+
+## 4.1 Investigasi endpoint sebelum implementasi
+
+Jangan menganggap endpoint lama atau endpoint baru yang belum diverifikasi sebagai endpoint resmi yang aktif.
+
+Lakukan pemeriksaan terhadap halaman katalog Valirscan yang sebenarnya.
+
+Catat secara khusus:
+
+- URL katalog awal.
+- URL dan mekanisme halaman berikutnya.
+- Sort Recently Updated.
+- Sort Newest.
+- Sort Most Viewed dan Most Bookmarked bila tersedia.
+- Search.
+- Genre/category filter.
+- Struktur kartu katalog.
+- URL cover dan host media.
+- URL halaman detail seri.
+- Hubungan request katalog dengan respons JSON atau HTML.
+
+Gunakan request yang benar-benar teramati dari halaman situs, melalui fixture atau alat diagnostik yang tersedia.
+
+Kandidat URL seperti api.valirscans.org/query, /api/query, /api/posts, /comics, dan /feed tidak otomatis dianggap valid hanya karena pernah digunakan atau host-nya tersedia pada allowlist.
+
+RSS harus mengikuti tautan aktual situs. Jika tautan yang ditemukan adalah /feed.xml, jangan menggantinya dengan /feed.
+
+RSS hanya boleh menjadi fallback halaman awal jika kontennya terbukti benar. Jangan membuat cursor halaman berikutnya jika feed tidak memberikan continuation yang valid.
+
+## 4.2 Strategy ladder Valirscan
+
+Revisi ValirscanCatalogHandler agar menggunakan endpoint yang sudah diverifikasi.
+
+Urutan harus berdasarkan hasil investigasi, bukan asumsi.
+
+Pertahankan MAX_ATTEMPTS_PER_LOGICAL_PAGE dan batas total attempt saat ini kecuali ada bukti teknis bahwa perubahan diperlukan.
+
+Jangan memperbesar global attempt budget hanya agar semua endpoint spekulatif bisa dicoba.
+
+Untuk setiap strategi:
+
+- Catat requested URL dan final URL yang sudah disanitasi.
+- Catat kode HTTP aktual.
+- Catat content type.
+- Catat jenis respons.
+- Catat jumlah kartu yang dikenali.
+- Catat hasil parsing.
+- Catat cursor berikutnya bila valid.
+
+404 pada endpoint yang sudah dipastikan tidak ada dapat menyebabkan strategi tersebut dilewati pada sesi terkait. Jangan sampai penanda 404 pada satu path menghapus strategi berbeda yang memiliki fungsi request berbeda tanpa pemeriksaan.
+
+HTTP 429 dan Cloudflare menghentikan fallback otomatis.
+
+## 4.3 Struktur URL seri terbaru
+
+Dukung pola URL:
+
+/series/comic/{slug}
+
+Parser detail dan URL import harus mengenali:
+
+- Segment type, terutama comic dan novel.
+- Slug seri.
+- URL canonical.
+- Cover dan metadata yang terkait.
+- Perbedaan seri komik dengan novel.
+
+Jangan menganggap semua path /series/ adalah komik.
+
+Periksa MangaRouteParser dan semua kode pembentuk canonical URL, detail seri, chapter fetch, serta URL import. Dukung struktur bertingkat baru tanpa merusak kompatibilitas URL lama apabila masih diperlukan.
+
+## 4.4 Parser katalog HTML dan RSC
+
+Perkuat parser dengan fixture yang berasal dari struktur Valirscan saat ini.
+
+Dukung kemungkinan data dari:
+
+- Rendered DOM.
+- Next.js data jika memang ditemukan.
+- React Server Components payload jika memang digunakan.
+- Structured JSON yang benar-benar teramati.
+- Lazy-loaded image.
+- Data image source dan image proxy.
+- Link seri dengan path bertingkat.
+
+Jangan menganggap satu regex anchor cukup untuk menjamin metadata berhasil dibaca.
+
+Setiap kandidat harus melewati kualitas dasar:
+
+- Judul valid.
+- URL seri valid.
+- Bukan URL chapter.
+- Bukan kategori atau navigasi.
+- Bukan novel jika kategori katalog hanya komik.
+- Identitas kandidat stabil.
+- Cover opsional, tetapi harus valid jika tersedia.
+
+## 4.5 Klasifikasi respons
+
+Gunakan outcome berbeda:
+
+- PARSED_WITH_ITEMS
+- RECOGNIZED_EMPTY
+- HTML_EMPTY
+- SCHEMA_UNRECOGNIZED
+- MALFORMED_RESPONSE
+- HTTP_ERROR
+
+HTML 200 dengan nol seri tidak boleh menjadi EXHAUSTED secara otomatis.
+
+Jika halaman berisi struktur katalog yang belum dikenali, tandai PARSER_FAILURE.
+
+EXHAUSTED hanya boleh dikeluarkan ketika katalog benar-benar dikenali dan terbukti sudah mencapai akhir.
+
+## 4.6 Kompatibilitas fitur lama
+
+Pertahankan:
+
+- URL import Valirscan.
+- Pembacaan halaman detail seri.
+- Chapter list dan chapter access state.
+- Cover recovery.
+- Referer cover yang benar.
+- Pembedaan chapter berbayar atau tidak jika informasi tersedia.
+
+Jangan mengubah parser detail atau chapter secara tidak sengaja hanya karena struktur listing berubah.
+
+---
+
+# 5. P2 — Perbaikan WebView Verification
+
+## 5.1 Kondisi implementasi sekarang
+
+SourceVerificationWebViewDialog sudah memiliki:
+
+- Progress halaman.
+- onPageStarted dan onPageFinished.
+- Render process recovery.
+- Disposal WebView ketika dialog ditutup.
+
+Namun belum memiliki penanganan komprehensif untuk error navigasi utama dan timeout.
+
+## 5.2 Model status WebView
+
+Gunakan status eksplisit:
+
+enum WebViewVerificationState {
+    LOADING,
+    SUCCESS,
+    NETWORK_ERROR,
+    HTTP_ERROR,
+    SSL_ERROR,
+    TIMEOUT,
+    RENDER_PROCESS_GONE
+}
+
+Tambahkan informasi:
+
+- Main-frame URL.
+- HTTP status.
+- Error code.
+- Pesan ringkas.
+- Load generation.
+- Apakah cookie verifikasi ditemukan.
+
+## 5.3 Callback yang diperlukan
+
+Implementasikan:
+
+- onReceivedError: hanya untuk main frame.
+- onReceivedHttpError: hanya untuk main frame.
+- onReceivedSslError: wajib memanggil cancel().
+- onRenderProcessGone: pertahankan cleanup yang benar.
+- onPageStarted dan onPageFinished: memperbarui state loading.
+
+Jangan menampilkan error dari resource gambar, font, stylesheet, atau subresource sebagai kegagalan seluruh halaman.
+
+Jika onPageFinished dipanggil setelah error main frame, status error tidak boleh tertimpa menjadi SUCCESS.
+
+## 5.4 Timeout 15 detik
+
+Gunakan timeout 15 detik untuk navigasi utama.
+
+Aturan:
+
+- Timer mulai ketika navigasi utama benar-benar dimulai.
+- Timer dibatalkan ketika halaman berhasil selesai atau terjadi error.
+- Reload membuat generation baru dan timer baru.
+- Timeout lama tidak boleh mengubah state hasil reload.
+- Hindari timer yang direset oleh setiap resource atau redirect tanpa batas.
+
+Jika halaman berhasil selesai tetapi aplikasi web masih belum merender katalog, tampilkan status halaman berhasil dimuat tetapi konten belum tersedia, bukan terus mengaku loading.
+
+## 5.5 Tampilan error
+
+Tampilkan progress indicator selama loading.
+
+Ketika gagal, tampilkan kartu error dengan:
+
+- Judul error.
+- Penjelasan singkat.
+- Kode HTTP atau kode error bila tersedia.
+- Tombol Muat Ulang.
+- Tombol Buka di Browser.
+- Tombol Tutup.
+
+Buka di Browser menggunakan LocalUriHandler atau mekanisme Android yang sesuai.
+
+Validasi kembali URL sebelum dibuka ke browser eksternal. Tangani kegagalan membuka aplikasi eksternal.
+
+Warna latar WebView ditetapkan mengikuti theme surface aplikasi sebagai fallback. Jangan menimpa isi website dengan CSS atau warna yang merusak tampilannya.
+
+Jangan menggunakan handler.proceed() untuk error SSL.
+
+---
+
+# 6. P3 — Browse Catalog: Satu Feed Gabungan yang Bisa Difilter
+
+## 6.1 Tujuan fitur
+
+Browse Catalog adalah fitur untuk menemukan judul tanpa harus mengetahui judulnya terlebih dahulu.
+
+Pengguna membuka katalog dan langsung melihat gabungan hasil dari beberapa situs yang mendukung kategori tersebut.
+
+Pengguna dapat memfilter berdasarkan:
+
+- Semua situs.
+- Satu situs.
+- Beberapa situs.
+- Genre.
+- Status seri.
+- Kategori pengurutan yang didukung.
+
+Fitur ini mengikuti keputusan UX C: gabungan, tetapi bisa difilter.
+
+## 6.2 Pisahkan dari Explorer Library
+
+Jangan mengubah daftar Library lokal menjadi katalog remote.
+
+Buat CatalogBrowseScreen atau route Jelajah Katalog tersendiri.
+
+Explorer Library tetap bertugas mengelola dan memfilter judul yang sudah disimpan.
+
+CatalogBrowseScreen bertugas mengambil katalog remote dari sumber-sumber yang tersedia.
+
+Keduanya dapat menggunakan komponen kartu dan detail yang sama jika cocok, tetapi state dan repository-nya harus terpisah.
+
+## 6.3 UX awal
+
+Halaman Jelajah Katalog menampilkan:
+
+1. Judul halaman Jelajah.
+2. Pencarian katalog.
+3. Chip pemilih sumber multi-select.
+4. Pilihan kategori/sort.
+5. Filter genre.
+6. Filter status.
+7. Grid kartu katalog.
+8. Indikator loading dan error per sumber.
+9. Load more saat pengguna mendekati akhir daftar.
+
+Default awal:
+
+- Semua sumber katalog yang memenuhi capability.
+- Kategori Recently Updated atau Terbaru yang paling sesuai.
+- Semua genre.
+- Semua status.
+- Urutan terbaru hanya jika setiap sumber menyediakan data waktu yang dapat dipercaya.
+
+Jangan menyamakan pencarian katalog dengan Smart Search.
+
+Pencarian katalog menggunakan kemampuan browse/search dari handler yang dipilih. Smart Search tetap mempertahankan mekanisme pencarian global yang sudah ada.
+
+## 6.4 Filter sumber
+
+Model filter:
+
+data class CatalogBrowseFilter(
+    val selectedSourceIds: Set<String>? = null,
+    val genres: Set<String> = emptySet(),
+    val status: ManhwaStatus? = null,
+    val category: BrowseCategory = BrowseCategory.RECENTLY_UPDATED,
+    val query: String = ""
+)
+
+selectedSourceIds = null berarti semua sumber yang mendukung kategori.
+
+Set kosong berarti tidak ada sumber terpilih dan harus menghasilkan penjelasan UI, bukan diam-diam kembali ke semua sumber.
+
+Pemilihan sumber tidak mengubah activeFetchSourceId.
+
+Sumber OFF untuk Batch Fetch tetap boleh diikutsertakan dalam Browse Catalog.
+
+## 6.5 Model capability per situs
+
+Tambahkan model:
+
+data class SourceBrowseCapabilities(
+    val categories: Set<BrowseCategory>,
+    val genreMode: GenreFilterMode,
+    val supportsSearch: Boolean,
+    val supportsStatusFilter: Boolean,
+    val supportsPagination: Boolean,
+    val providesReliableUpdatedAt: Boolean,
+    val providesStableSourceOrdering: Boolean
+)
+
+enum class GenreFilterMode {
+    REMOTE,
+    LOCAL,
+    UNSUPPORTED
+}
+
+Kategori awal:
+
+enum class BrowseCategory {
+    RECENTLY_UPDATED,
+    NEWEST,
+    MOST_VIEWED,
+    MOST_BOOKMARKED,
+    TRENDING,
+    TOP_RATED
+}
+
+Tidak semua kategori harus tersedia di semua situs.
+
+UI hanya menampilkan atau mengaktifkan kategori yang mempunyai dukungan terverifikasi.
+
+Recently Updated dan Newest harus dibedakan: yang pertama mencari seri dengan pembaruan terbaru, sedangkan yang kedua mencari seri yang baru ditambahkan ke katalog.
+
+Kategori populer tidak boleh dibandingkan secara global jika metrik situs berbeda.
+
+## 6.6 Kontrak handler Browse terpisah
+
+Tambahkan interface:
+
+interface SiteBrowseHandler {
+    val sourceId: String
+
+    val capabilities: SourceBrowseCapabilities
+
+    suspend fun browse(
+        request: CatalogBrowseRequest
+    ): CatalogBrowsePage
+}
+
+Model request:
+
+data class CatalogBrowseRequest(
+    val source: ManhwaSource,
+    val category: BrowseCategory,
+    val genres: Set<String>,
+    val status: ManhwaStatus?,
+    val query: String,
+    val cursor: FetchCursor?,
+    val pageSize: Int,
+    val sessionId: String
+)
+
+Model page:
+
+data class CatalogBrowsePage(
+    val sourceId: String,
+    val items: List<FetchedManhwaDraft>,
+    val nextCursor: FetchCursor?,
+    val hasReliableOrdering: Boolean,
+    val status: BrowseSourceStatus
+)
+
+Jangan langsung menggunakan SiteCatalogHandler atau WaveFetchCoordinator sebagai mesin Browse.
+
+Kode shared yang boleh digunakan:
+
+- JSON extraction yang sudah teruji.
+- HTML parsing dan normalisasi.
+- URL canonicalization.
+- Cover resolution.
+- Genre normalization.
+- Quality gate.
+- Deduplication utility.
+
+Request model, capability, cursor, dan lifecycle Browse tetap terpisah.
+
+## 6.7 Handler registry
+
+Buat SiteBrowseHandlerRegistry.
+
+Setiap sumber bawaan hanya boleh mendaftarkan capability yang telah berhasil diuji.
+
+Untuk MVP:
+
+- Mulai dengan Recently Updated atau Terbaru.
+- Pastikan katalog halaman pertama dan halaman kedua bisa dibaca.
+- Tambahkan Genre hanya jika filter dapat dipetakan.
+- Tambahkan Popular dan kategori lain setelah mapping urutannya terbukti benar.
+
+Sumber yang hanya menyediakan WebView/manual tidak boleh otomatis ditampilkan sebagai sumber katalog otomatis.
+
+Sumber custom dapat ditambahkan kemudian ketika mempunyai browse capability yang terverifikasi.
+
+## 6.8 CatalogBrowseCoordinator
+
+Buat CatalogBrowseCoordinator dengan tugas:
+
+1. Membaca filter aktif.
+2. Mengambil daftar sumber yang sesuai capability.
+3. Membuat Browse Session baru.
+4. Mengambil halaman awal dari setiap sumber.
+5. Menjaga cursor dan buffer setiap sumber secara terpisah.
+6. Menggabungkan hasil menjadi feed.
+7. Melakukan deduplikasi lintas sumber secara konservatif.
+8. Mengatur refill sumber ketika buffer menipis.
+9. Menyampaikan status setiap sumber ke ViewModel.
+
+Batasi konkurensi awal maksimal tiga request.
+
+Request satu sumber gagal tidak boleh membatalkan request lain.
+
+Filter berubah menghasilkan sessionId baru. Semua hasil dari session lama harus diabaikan.
+
+Gunakan mekanisme cancellation dan generation guard yang sama kuatnya dengan perbaikan Smart Search.
+
+## 6.9 Pagination dan buffer independen
+
+Model:
+
+data class BrowseSourceState(
+    val sourceId: String,
+    val cursor: FetchCursor?,
+    val bufferedItems: List<CatalogBrowseEntry>,
+    val isExhausted: Boolean,
+    val isLoading: Boolean,
+    val error: String? = null
+)
+
+Setiap sumber memiliki cursor masing-masing.
+
+Contoh:
+
+Luacomic: Page 1 -> Page 2 -> Page 3
+
+Valirscan: Page 1 -> Page 2
+
+MangaDex: Offset 0 -> Offset 24 -> Offset 48
+
+Masing-masing tidak saling mengubah posisi.
+
+Jangan menyimpan cursor Browse ke fetchCursorsV1 maupun menggunakan PendingPageCheckpoint Batch Fetch.
+
+Untuk awal, buffer dapat dikelola di dalam Browse Session. Persistensi cursor setelah aplikasi ditutup dapat menjadi tahap berikutnya.
+
+## 6.10 Penggabungan dan pengurutan hasil
+
+Gunakan k-way merge jika:
+
+- Setiap sumber mempunyai urutan internal yang konsisten.
+- Field waktu pembaruan tersedia.
+- Timestamp telah dinormalisasi.
+- Cursor halaman berikutnya valid.
+
+Jika waktu tidak tersedia, jangan mengarang timestamp.
+
+Tempatkan hasil tanpa waktu valid setelah hasil bertimestamp dan tampilkan indikasi bahwa urutan sumber tersebut tidak dapat diverifikasi.
+
+Jika sumber tidak menjamin urutan internal, tampilkan sebagai hasil per sumber atau gunakan interleaving dengan label sumber. Jangan menyatakan urutan global sebagai Terbaru.
+
+Untuk Popular, Most Viewed, Trending dan Top Rated, jangan membandingkan nilai yang berasal dari metrik berbeda.
+
+Gunakan label seperti Popular di Valirscan atau Popular di MangaDex, atau tampilkan bagian per sumber.
+
+## 6.11 Genre dan status
+
+Gunakan genre normalization bersama yang sudah dimiliki LuciHub, tetapi pertahankan rawTags dari situs asal.
+
+Filter beberapa genre menggunakan aturan OR.
+
+Contoh: Action atau Fantasy.
+
+Jika sumber mendukung filter remote, gunakan request filter pada situs tersebut.
+
+Jika hanya mendukung filter lokal, filter setelah data diambil. Tetapkan batas scan tambahan agar tidak mengambil halaman tanpa akhir hanya untuk memenuhi sejumlah hasil yang cocok.
+
+Sumber yang tidak mendukung filter genre tidak boleh mengklaim telah menerapkan filter remote.
+
+## 6.12 Deduplikasi lintas sumber
+
+Buat model kelompok karya:
+
+data class CatalogWorkGroup(
+    val groupKey: String,
+    val title: String,
+    val coverUrl: String,
+    val genres: List<String>,
+    val variants: List<CatalogSourceVariant>
+)
+
+data class CatalogSourceVariant(
+    val sourceId: String,
+    val sourceName: String,
+    val externalId: String,
+    val canonicalUrl: String,
+    val latestChapter: String,
+    val updatedAtMillis: Long
+)
+
+Aturan:
+
+- Dalam satu situs, gunakan externalId kemudian canonical URL.
+- Antarsitus, gunakan judul, alternatif judul, author, dan metadata pendukung.
+- Jangan hanya menggabungkan berdasarkan normalized title.
+- Penggabungan otomatis harus menggunakan confidence threshold.
+- Jika identitas ambigu, tampilkan dua kartu terpisah.
+- Semua varian sumber tetap dipertahankan dalam kelompok yang sama jika memang identik.
+
+Ketika membuka detail, pengguna dapat memilih versi sumber yang ingin dibaca.
+
+## 6.13 Kartu dan detail katalog
+
+Kartu minimal menampilkan:
+
+- Cover.
+- Judul.
+- Sumber atau jumlah sumber.
+- Genre.
+- Status.
+- Chapter terbaru jika tersedia.
+- Waktu pembaruan jika valid.
+
+Jika ada beberapa varian, tampilkan indikator Tersedia di N situs.
+
+Detail katalog menampilkan semua varian sumber dan aksi:
+
+- Baca dari sumber terpilih.
+- Simpan ke Library.
+- Pilih sumber lain.
+
+Hasil Browse tidak otomatis masuk ke Library.
+
+Simpan ke Library hanya setelah pengguna memilih aksi penyimpanan.
+
+Jika seri sudah tersimpan dan identitas sumber tambahan terbukti cocok, tambahkan varian sumber ke item yang sama. Hindari membuat duplikat.
+
+## 6.14 Error dan partial result
+
+Setiap sumber mempunyai status:
+
+- LOADING
+- SUCCESS
+- EMPTY_CONFIRMED
+- EXHAUSTED
+- HTTP_ERROR
+- PARSER_FAILURE
+- TIMEOUT
+- RATE_LIMITED
+- CLOUDFLARE_BLOCKED
+- UNSUPPORTED
+
+Jika Valirscan gagal tetapi Luacomic, Asura, dan MangaDex berhasil, feed tetap menampilkan hasil tiga situs tersebut.
+
+Pengguna dapat mencoba ulang Valirscan secara terpisah.
+
+Jangan menampilkan halaman kosong generik ketika sumber yang gagal sebenarnya mengalami parser failure.
+
+## 6.15 Cache
+
+Cache dapat ditambahkan setelah aliran Browse dasar stabil.
+
+Key cache harus mencakup:
+
+- sourceId
+- kategori
+- genre
+- status
+- query
+- sort
+
+Cache tidak boleh tercampur antara filter berbeda.
+
+Refresh harus membatalkan request lama atau membuat sesi baru.
+
+Cache awal dapat menggunakan memory cache. Persistensi cache Room menjadi tahap lanjutan setelah kebutuhan dan batas retensi jelas.
+
+---
+
+# 7. P4 — Diagnostik dan Status UI
+
+## 7.1 Smart Search
+
+Tampilkan ringkasan per situs:
+
+- Nama situs.
+- Status pencarian.
+- Jumlah hasil.
+- Durasi.
+- Kode HTTP jika ada.
+- Pesan kegagalan singkat.
+
+Jika hasil kosong:
+
+- Bedakan pencarian valid tanpa hasil dengan parser failure.
+- Tampilkan situs yang timeout.
+- Tampilkan situs yang menolak akses.
+- Sediakan aksi Tambah dari Link Seri.
+
+## 7.2 Batch Fetch
+
+Pertahankan popup yang ringkas.
+
+Tidak perlu menampilkan HTML mentah.
+
+Tampilkan diagnostik yang menjelaskan perbedaan HTTP error dan parser error.
+
+Contoh:
+
+Valirscan · Hal. 1
+
+HTTP:
+- API utama: 404
+- HTML katalog: 200
+
+Parser:
+- Struktur HTML berhasil diterima
+- Daftar seri tidak dikenali
+
+Kesimpulan:
+Struktur katalog berubah atau parser belum sesuai.
+
+## 7.3 Sanitizer
+
+Seluruh URL dan diagnostik tetap melewati FetchDiagnosticSanitizer.
+
+Jangan mencatat:
+
+- Cookie.
+- Authorization.
+- Token.
+- API key.
+- Signed URL.
+- Query rahasia.
+
+Snippet dan pesan diagnostik tetap dibatasi panjangnya.
+
+HTML mentah hanya boleh digunakan sebagai fixture lokal yang sengaja disimpan untuk pengujian, bukan ditampilkan pada popup hasil pengguna.
+
+---
+
+# 8. Urutan Implementasi
+
+## Tahap 1 — Smart Search Lifecycle
+
+- Tambahkan Job management.
+- Tambahkan safe cancellation dan session ID.
+- Perbaiki finally.
+- Pastikan pencarian baru dapat langsung dimulai setelah query lama dibatalkan.
+- Pastikan hasil sesi lama tidak masuk ke sesi baru.
+
+## Tahap 2 — Isolasi WebView Search Fallback
+
+- Buat kebijakan NETWORK_ONLY.
+- Terapkan ke semua jalur adapter.
+- Uji bahwa Smart Search tidak memanggil WebViewSnapshotProvider.
+
+## Tahap 3 — Investigasi dan Revisi Valirscan
+
+- Verifikasi endpoint aktif.
+- Verifikasi struktur URL dan pagination.
+- Buat fixture HTML/JSON terbaru.
+- Revisi ValirscanCatalogHandler.
+- Revisi parser RSC/HTML dan URL canonical.
+- Perbaiki klasifikasi parser failure dan HTTP error.
+
+## Tahap 4 — WebView Verification
+
+- Tambahkan error callback.
+- Tambahkan timeout.
+- Tambahkan error state.
+- Tambahkan tombol Muat Ulang dan Buka di Browser.
+- Pertahankan SSL cancellation dan cleanup renderer.
+
+## Tahap 5 — Audit enam handler
+
+Pastikan seluruh handler mempunyai status yang jujur untuk:
+
+- Katalog berhasil.
+- Halaman kosong valid.
+- Parser tidak mengenali respons.
+- Pagination tidak bergerak.
+- Rate limit.
+- Cloudflare.
+- Timeout.
+
+Jangan mengklaim semua situs mendukung kategori Browse yang sama.
+
+## Tahap 6 — Fondasi Browse Catalog
+
+- Tambahkan model Browse.
+- Tambahkan SourceBrowseCapabilities.
+- Tambahkan SiteBrowseHandlerRegistry.
+- Tambahkan CatalogBrowseCoordinator.
+- Buat CatalogBrowseScreen terpisah dari Explorer Library.
+- Mulai dengan satu sumber stabil dan Recently Updated.
+
+## Tahap 7 — Feed Gabungan
+
+- Tambahkan satu sumber kedua.
+- Uji cursor terpisah.
+- Uji k-way merge.
+- Uji deduplikasi.
+- Tambahkan sumber lain satu per satu sampai enam sumber.
+- Tambahkan filter multi-sumber dan genre.
+
+## Tahap 8 — Detail Katalog dan Library
+
+- Tambahkan varian sumber.
+- Tambahkan halaman detail katalog.
+- Tambahkan Baca dan Simpan ke Library.
+- Pastikan tidak ada duplikasi.
+
+## Tahap 9 — Sumber Custom dan Kesiapan iOS
+
+- Daftar sumber tidak lagi terbatas pada enam bawaan.
+- Sumber custom hanya mengikuti capability yang telah diverifikasi.
+- Pertahankan domain model dan kontrak handler yang platform-independent.
+- Jangan mengikat aturan Browse, identitas karya, dan penggabungan ke Compose atau Room secara langsung.
+
+---
+
+# 9. Daftar Tes Penerimaan
+
+## A. Smart Search
+
+1. Pencarian normal menghasilkan hasil.
+2. Mengubah query saat pencarian berlangsung membatalkan sesi sebelumnya.
+3. Clear filter membatalkan pencarian dan membersihkan loading.
+4. Pencarian baru bisa langsung dimulai setelah pembatalan.
+5. finally dari pencarian lama tidak mematikan loading pencarian baru.
+6. Salah satu situs timeout, sumber lain tetap menghasilkan hasil.
+7. HTTP 200 HTML kosong tidak dianggap EMPTY_CONFIRMED.
+8. Smart Search tidak memanggil WebViewSnapshotProvider dari semua jalur adapter.
+9. Batas waktu global menghentikan pencarian utama.
+10. AI expansion tidak menahan hasil utama.
+11. Pembatalan tidak disimpan sebagai network error.
+12. Status setiap situs tampil dengan benar.
+
+## B. Valirscan
+
+13. Endpoint aktif yang sudah diverifikasi berhasil mengambil katalog.
+14. Parser mendukung route /series/comic/{slug}.
+15. Parser membedakan comic dan novel.
+16. Judul dan cover berhasil diekstrak dari fixture terbaru.
+17. Relative image URL dipetakan ke host media yang benar.
+18. Halaman kedua menggunakan cursor yang benar-benar terverifikasi.
+19. RSS fallback memakai path yang benar dan tidak mengarang pagination.
+20. HTTP 404 dan HTML 200 tidak menghasilkan gabungan diagnostik yang salah.
+21. HTML 200 tanpa kartu menghasilkan PARSER_FAILURE.
+22. Respons kosong yang valid menghasilkan EMPTY_CONFIRMED atau EXHAUSTED sesuai bukti.
+23. Rate limit menghentikan fallback.
+24. URL Import dan detail chapter tetap bekerja.
+
+## C. WebView Verification
+
+25. Loading terlihat dengan latar yang jelas.
+26. DNS failure menampilkan error.
+27. HTTP 404 menampilkan error main-frame.
+28. HTTP 5xx menampilkan error.
+29. SSL error dibatalkan dan ditampilkan.
+30. Timeout 15 detik menampilkan panel status.
+31. Reload membuat generation dan timer baru.
+32. Buka di Browser membuka URL aman.
+33. Error subresource tidak mematikan seluruh halaman.
+34. Render process gone melakukan cleanup dan menampilkan error.
+
+## D. Browse Catalog
+
+35. Katalog satu situs menampilkan judul dan cover.
+36. Pagination Browse satu situs maju dengan benar.
+37. Sumber kedua dapat digabung tanpa berbagi cursor.
+38. Filter satu situs hanya menampilkan sumber tersebut.
+39. Filter beberapa situs menghasilkan feed gabungan.
+40. Mematikan situs untuk Batch Fetch tidak menghapusnya dari Browse.
+41. Genre multi-select mengikuti aturan OR.
+42. Sumber tanpa capability tidak menawarkan filter yang tidak didukung.
+43. Satu sumber gagal tidak membatalkan sumber lain.
+44. Hasil tanpa timestamp tidak diberi urutan palsu.
+45. Popular tidak membandingkan metrik berbeda secara langsung.
+46. Identitas judul yang sama digabung dengan varian sumber.
+47. Dua karya berbeda dengan judul serupa tidak digabung sembarangan.
+48. Mengubah filter membatalkan sesi lama.
+49. Batch Fetch tidak mengubah cursor Browse.
+50. Browse tidak mengubah fetchCursorsV1 atau PendingPageCheckpoint.
+51. Item katalog baru masuk Library setelah tindakan Simpan.
+52. Detail menampilkan seluruh varian sumber yang telah diverifikasi.
+
+## E. Regression
+
+53. Luacomic Batch Fetch tetap berfungsi.
+54. Switch tunggal tetap memilih tepat satu sumber.
+55. Cursor dan checkpoint setiap situs tetap independen.
+56. Smart Search tetap mencakup keenam situs.
+57. URL Import tetap lintas situs.
+58. Guest mode tetap berfungsi.
+59. Akun login dan Firestore tetap konsisten.
+60. Cover recovery dan chapter access state tidak rusak.
+61. Build Android berhasil.
+62. Seluruh unit, integration, ViewModel, dan UI test yang relevan lulus.
+
+---
+
+# 10. Kriteria Selesai
+
+Implementasi tidak dianggap selesai hanya karena build berhasil.
+
+Syarat selesai:
+
+1. Smart Search tidak dapat terkunci dalam loading setelah perubahan query atau pembatalan.
+2. Valirscan mampu mengambil katalog versi terbaru melalui strategi yang sudah diverifikasi.
+3. Error parser dan HTTP tidak tertukar.
+4. WebView memiliki status loading, error, timeout, reload, dan external-browser fallback yang benar.
+5. Browse Catalog dapat menampilkan feed gabungan minimal dua sumber dan memfilter hasilnya.
+6. Cursor Browse dan Batch Fetch benar-benar terpisah.
+7. Kegagalan satu sumber tidak menghilangkan hasil sumber lain.
+8. Seluruh fitur lama lulus regression test.
+
+Tidak ada klaim keberhasilan berdasarkan mock test saja. Fixture harus mencerminkan struktur respons yang benar-benar diamati, sementara pengujian jaringan live dilakukan secara terkontrol agar CI tidak bergantung pada ketersediaan situs eksternal.

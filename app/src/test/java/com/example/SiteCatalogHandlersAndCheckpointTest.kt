@@ -652,7 +652,6 @@ class SiteCatalogHandlersAndCheckpointTest {
         )
         assertEquals(15, summary429.sourceStatuses.single().attempts.size)
 
-        FetchDiagnosticsConfig.overrideForTesting = true
         var retried = false
         var resetCalled = false
         var activeSummary by mutableStateOf(summary429)
@@ -669,12 +668,14 @@ class SiteCatalogHandlersAndCheckpointTest {
                 }
             }
         }
-        composeTestRule.onNodeWithTag("bulk_result_diagnostics_card").performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithText("Menampilkan 12 dari 15 percobaan", substring = true).performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithTag("popup_copy_diagnostics_button").performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithText("Ganti Situs").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("bulk_result_summary_text").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("bulk_result_diagnostics_card").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("popup_copy_diagnostics_button").assertDoesNotExist()
+        composeTestRule.onNodeWithText("429", substring = true).assertDoesNotExist()
+        composeTestRule.onNodeWithText("api.luacomic.org", substring = true).assertDoesNotExist()
+        composeTestRule.onNodeWithText("Ganti Sumber").assertIsDisplayed()
         composeTestRule.onNodeWithTag("popup_reset_page1_button").assertDoesNotExist()
-        composeTestRule.onNodeWithTag("popup_retry_fetch_button").performScrollTo().performClick()
+        composeTestRule.onNodeWithTag("popup_retry_fetch_button").performClick()
         assertTrue(retried)
 
         val timeoutMsg = friendlySourceStatusMessage(
@@ -687,9 +688,9 @@ class SiteCatalogHandlersAndCheckpointTest {
                 failureCategory = FetchFailureCategory.TIMEOUT
             )
         )
-        assertTrue(timeoutMsg.contains("timeout", ignoreCase = true))
+        assertTrue(timeoutMsg.contains("lama", ignoreCase = true))
+        assertFalse(timeoutMsg.contains("timeout", ignoreCase = true))
 
-        FetchDiagnosticsConfig.overrideForTesting = false
         activeSummary = summary429.copy(
             completionReason = WaveCompletionReason.LOOP_DETECTED,
             sourceStatuses = listOf(
@@ -702,7 +703,7 @@ class SiteCatalogHandlersAndCheckpointTest {
         )
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("bulk_result_diagnostics_card").assertDoesNotExist()
-        composeTestRule.onNodeWithTag("popup_reset_page1_button").performScrollTo().assertIsDisplayed().performClick()
+        composeTestRule.onNodeWithTag("popup_reset_page1_button").assertIsDisplayed().performClick()
         assertTrue(resetCalled)
     }
 

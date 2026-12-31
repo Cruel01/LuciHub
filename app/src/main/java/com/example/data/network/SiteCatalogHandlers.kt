@@ -16,7 +16,8 @@ data class CatalogPageRequest(
     val targetGenre: String = "",
     val maxItemsHint: Int = DEFAULT_WAVE_CAPACITY,
     val lightweightSearch: Boolean = false,
-    val remainingAttemptBudget: Int = SiteCatalogHandlerRegistry.MAX_ATTEMPTS_PER_LOGICAL_PAGE
+    val remainingAttemptBudget: Int = SiteCatalogHandlerRegistry.MAX_ATTEMPTS_PER_LOGICAL_PAGE,
+    val fallbackPolicy: com.example.data.model.CatalogFallbackPolicy = com.example.data.model.CatalogFallbackPolicy.NETWORK_WITH_WEBVIEW
 )
 
 internal data class CatalogStrategy(
@@ -218,16 +219,16 @@ class ValirscanCatalogHandler : SiteCatalogHandler {
                 )
                 add(
                     CatalogStrategy(
-                        "valir_api_posts_search",
-                        "$cleanBase/api/posts?page=$pageNum&perPage=$perPage&isNovel=false$qParam",
-                        FetchCursor.PageNumber(pageNum), isJson = true, referer = cleanBase
+                        "valir_html_series_search",
+                        "$cleanBase/series?search=$enc&page=$pageNum",
+                        FetchCursor.PageNumber(pageNum), isJson = false, referer = cleanBase
                     )
                 )
                 add(
                     CatalogStrategy(
-                        "valir_html_series_search",
-                        "$cleanBase/series?search=$enc",
-                        FetchCursor.PageNumber(pageNum), isJson = false, referer = cleanBase
+                        "valir_api_posts_search",
+                        "$cleanBase/api/posts?page=$pageNum&perPage=$perPage&isNovel=false$qParam",
+                        FetchCursor.PageNumber(pageNum), isJson = true, referer = cleanBase
                     )
                 )
             } else if (request.cursor is FetchCursor.Offset) {
@@ -247,16 +248,16 @@ class ValirscanCatalogHandler : SiteCatalogHandler {
                 )
                 add(
                     CatalogStrategy(
-                        "valir_api_query_page",
-                        "$cleanBase/api/query?series_type=Comic&isNovel=false&perPage=$perPage&page=$pageNum&order=desc&orderBy=latest$qParam",
-                        FetchCursor.PageNumber(pageNum), isJson = true, referer = cleanBase
+                        "valir_html_series",
+                        "$cleanBase/series?page=$pageNum",
+                        FetchCursor.PageNumber(pageNum), isJson = false, referer = cleanBase
                     )
                 )
                 add(
                     CatalogStrategy(
-                        "valir_html_series",
-                        "$cleanBase/series?page=$pageNum",
-                        FetchCursor.PageNumber(pageNum), isJson = false, referer = cleanBase
+                        "valir_api_query_page",
+                        "$cleanBase/api/query?series_type=Comic&isNovel=false&perPage=$perPage&page=$pageNum&order=desc&orderBy=latest$qParam",
+                        FetchCursor.PageNumber(pageNum), isJson = true, referer = cleanBase
                     )
                 )
             } else {
@@ -276,16 +277,16 @@ class ValirscanCatalogHandler : SiteCatalogHandler {
                 )
                 add(
                     CatalogStrategy(
-                        "valir_api_offset",
-                        "$cleanBase/api/query?series_type=Comic&isNovel=false&offset=$offset&limit=$perPage&order=desc&orderBy=latest$qParam",
-                        FetchCursor.Offset(offset, perPage), isJson = true, referer = cleanBase
+                        "valir_html_series",
+                        "$cleanBase/series?page=$pageNum",
+                        FetchCursor.PageNumber(pageNum), isJson = false, referer = cleanBase
                     )
                 )
                 add(
                     CatalogStrategy(
-                        "valir_html_series",
-                        "$cleanBase/series?page=$pageNum",
-                        FetchCursor.PageNumber(pageNum), isJson = false, referer = cleanBase
+                        "valir_api_offset",
+                        "$cleanBase/api/query?series_type=Comic&isNovel=false&offset=$offset&limit=$perPage&order=desc&orderBy=latest$qParam",
+                        FetchCursor.Offset(offset, perPage), isJson = true, referer = cleanBase
                     )
                 )
             }

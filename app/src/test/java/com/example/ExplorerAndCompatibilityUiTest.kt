@@ -567,7 +567,7 @@ class ExplorerAndCompatibilityUiTest {
             }
         }
         composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithText("Konfirmasi Fetch").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Ambil Bacaan Baru").assertIsDisplayed()
         composeTestRule.onNodeWithTag("fetch_confirm_yes_button")
             .assertHeightIsAtLeast(48.dp)
             .assertIsDisplayed()
@@ -1051,13 +1051,12 @@ class ExplorerAndCompatibilityUiTest {
         }
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("bulk_result_summary_text").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("bulk_result_quality_banner").assertIsDisplayed()
-        composeTestRule.onNodeWithText("5 item tidak sesuai disaring · 3 judul tanpa bab dilewati").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Berhasil menambahkan 12 judul baru dari Luacomic.").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("bulk_result_quality_banner").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("bulk_result_diagnostics_card").assertDoesNotExist()
         composeTestRule.onNodeWithText("HTTP 200", substring = true).assertDoesNotExist()
         composeTestRule.onNodeWithText("HTTP 403", substring = true).assertDoesNotExist()
         composeTestRule.onNodeWithText("URL:", substring = true).assertDoesNotExist()
-        composeTestRule.onNodeWithText("Luacomic", useUnmergedTree = true).performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithText("Asurascan", useUnmergedTree = true).performScrollTo().assertIsDisplayed()
         composeTestRule.onNodeWithTag("popup_review_duplicates_button").performClick()
         assertTrue(reviewClicked)
     }
@@ -1085,9 +1084,8 @@ class ExplorerAndCompatibilityUiTest {
     }
 
     @Test
-    fun `bulk get result dialog shows quick site switcher even on success and launches fetch for newly picked site`() {
-        var switchedTo = ""
-        var fetchedFrom: Pair<String, String>? = null
+    fun `bulk get result dialog shows concise success message without technical diagnostics or quick switch clutter`() {
+        var dismissed = false
         val prefs = ReaderPreferences(
             activeFetchSourceId = "src_luacomic",
             fetchCursorsV1 = mapOf("src_luacomic|__all__" to "p:4")
@@ -1113,23 +1111,21 @@ class ExplorerAndCompatibilityUiTest {
                 HalamanTheme(darkTheme = true) {
                     com.example.ui.components.BulkGetResultDialog(
                         summary = summary,
-                        onDismiss = {},
+                        onDismiss = { dismissed = true },
                         onReviewDuplicates = {},
                         availableSources = curatedBuiltInSources(emptyList()),
                         activeFetchSourceId = "src_luacomic",
-                        preferences = prefs,
-                        onSelectActiveFetchSource = { switchedTo = it },
-                        onFetchFromSource = { srcId, genre -> fetchedFrom = srcId to genre }
+                        preferences = prefs
                     )
                 }
             }
         }
         composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithTag("popup_quick_switch_section").performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithTag("popup_quick_switch_source_src_valirscan").performScrollTo().performClick()
-        composeTestRule.waitForIdle()
-        assertEquals("src_valirscan", switchedTo)
-        composeTestRule.onNodeWithTag("popup_fetch_selected_source_button").performScrollTo().performClick()
-        assertEquals("src_valirscan" to "", fetchedFrom)
+        composeTestRule.onNodeWithText("Berhasil Diambil").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Berhasil menambahkan 30 judul baru dari Luacomic.").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("popup_quick_switch_section").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("bulk_result_diagnostics_card").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("popup_close_button").performClick()
+        assertTrue(dismissed)
     }
 }

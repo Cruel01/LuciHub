@@ -15,6 +15,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import com.example.ui.theme.LuciHubTheme
+import com.example.ui.theme.luciHubScreenBackground
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -258,10 +260,11 @@ fun DetailScreen(
         }
     }
 
+    val detailGradients = LuciHubTheme.gradients
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
+            .luciHubScreenBackground()
     ) {
         LazyColumn(
             state = listState,
@@ -270,13 +273,13 @@ fun DetailScreen(
                 .testTag("detail_lazy_list"),
             contentPadding = PaddingValues(bottom = 120.dp)
         ) {
-            // Item 0: Hero cover framed on soft warm cream backdrop
+            // Item 0: Hero cover framed on soft LuciHub teal-to-charcoal gradient backdrop
             item {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(352.dp)
-                        .background(MaterialTheme.colorScheme.surfaceVariant),
+                        .background(detailGradients.heroCardSurface),
                     contentAlignment = Alignment.Center
                 ) {
                     val heroReveal = remember(manhwa.id) { Animatable(0f) }
@@ -664,8 +667,12 @@ fun DetailScreen(
                         val unsavedOnPage = pagedChapters.filter { canChapterDownloadOffline(it) }.map { it.id }.toSet()
                         Surface(
                             shape = RoundedCornerShape(18.dp),
-                            color = MaterialTheme.colorScheme.surfaceVariant,
-                            modifier = Modifier.fillMaxWidth()
+                            color = Color.Transparent,
+                            contentColor = MaterialTheme.colorScheme.onSurface,
+                            border = BorderStroke(1.dp, detailGradients.cardBorder),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(detailGradients.cardSurface, RoundedCornerShape(18.dp))
                         ) {
                             Row(
                                 modifier = Modifier
@@ -726,8 +733,8 @@ fun DetailScreen(
                                 if (isEn) "Showing saved chapters because refreshing from source failed."
                                 else "Menampilkan bab tersimpan karena pembaruan dari sumber gagal."
                             chapterStatus.isPartialWarning ->
-                                if (isEn) "Chapter list looks incomplete (${chapters.size} loaded). Try reloading or WebView."
-                                else "Daftar bab terlihat belum lengkap (${chapters.size} termuat). Coba muat ulang atau Mode WebView."
+                                if (isEn) "Chapter list looks incomplete (${chapters.size} loaded). Try reloading or opening the site."
+                                else "Daftar bab terlihat belum lengkap (${chapters.size} termuat). Coba muat ulang atau buka halaman situs."
                             chapterStatus.fetchState == SourceFetchState.TIMEOUT ->
                                 if (isEn) "Loading chapters timed out. Cached list is preserved."
                                 else "Memuat daftar bab terlalu lama. Daftar tersimpan tetap dipertahankan."
@@ -777,15 +784,6 @@ fun DetailScreen(
                                         modifier = Modifier.weight(1f)
                                     )
                                 }
-                                if (chapterStatus.errorMessage.isNotBlank()) {
-                                    Text(
-                                        text = chapterStatus.errorMessage,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -813,7 +811,7 @@ fun DetailScreen(
                                         ) {
                                             Icon(Icons.Rounded.Public, contentDescription = null, modifier = Modifier.size(16.dp))
                                             Spacer(modifier = Modifier.width(6.dp))
-                                            Text(if (isEn) "WebView Mode" else "Mode WebView")
+                                            Text(if (isEn) "Open Site" else "Buka Situs")
                                         }
                                     }
                                 }
@@ -860,11 +858,13 @@ fun DetailScreen(
 
                         Surface(
                             shape = RoundedCornerShape(50.dp),
-                            color = MaterialTheme.colorScheme.surfaceVariant,
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)),
+                            color = Color.Transparent,
+                            contentColor = MaterialTheme.colorScheme.onSurface,
+                            border = BorderStroke(1.dp, detailGradients.cardBorder),
                             modifier = Modifier
                                 .height(52.dp)
                                 .clip(RoundedCornerShape(50.dp))
+                                .background(detailGradients.chipSurface, RoundedCornerShape(50.dp))
                                 .clickable { sortNewest = !sortNewest }
                                 .testTag("detail_chapter_sort")
                         ) {
@@ -945,10 +945,13 @@ fun DetailScreen(
                 item {
                     Surface(
                         shape = RoundedCornerShape(22.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        color = Color.Transparent,
+                        contentColor = MaterialTheme.colorScheme.onSurface,
+                        border = BorderStroke(1.dp, detailGradients.cardBorder),
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 20.dp, vertical = 8.dp)
+                            .background(detailGradients.cardSurface, RoundedCornerShape(22.dp))
                     ) {
                         Column(
                             modifier = Modifier.padding(20.dp),
@@ -1654,10 +1657,15 @@ private fun SmartPaginationBar(
         buildPaginationTokens(currentPage, totalPages)
     }
 
+    val g = LuciHubTheme.gradients
     Surface(
         shape = RoundedCornerShape(24.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant,
-        modifier = modifier.fillMaxWidth()
+        color = Color.Transparent,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        border = BorderStroke(1.dp, g.cardBorder),
+        modifier = modifier
+            .fillMaxWidth()
+            .background(g.cardSurface, RoundedCornerShape(24.dp))
     ) {
         Column(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 14.dp),
