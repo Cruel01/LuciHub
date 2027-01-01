@@ -65,6 +65,7 @@ import com.example.data.preferences.ReaderPreferencesRepository
 import com.example.data.repository.HalamanRepository
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -231,6 +232,7 @@ class HalamanViewModel(
     private val _smartSearchSourceStatuses = MutableStateFlow<List<SmartSearchSourceStatus>>(emptyList())
     private val _savingSmartCandidateId = MutableStateFlow<String?>(null)
     private val searchGenerationId = AtomicLong(0L)
+    private val activeSearchGenerationId = AtomicLong(0L)
     private var smartSearchJob: Job? = null
     private var metadataEnrichmentJob: Job? = null
     private val browseCoordinator = com.example.data.browse.CatalogBrowseCoordinator(
@@ -489,6 +491,7 @@ class HalamanViewModel(
     }
 
     fun cancelSmartSearch(clearResults: Boolean = false) {
+        val cancelledGeneration = activeSearchGenerationId.getAndSet(0L)
         searchGenerationId.incrementAndGet()
         val prevSearch = smartSearchJob
         smartSearchJob = null
@@ -496,7 +499,14 @@ class HalamanViewModel(
         val prevEnrich = metadataEnrichmentJob
         metadataEnrichmentJob = null
         prevEnrich?.cancel()
-        repository.cancelSmartSearchCalls()
+        if (cancelledGeneration > 0L) {
+            val detached = repository.detachSmartSearchCalls(cancelledGeneration)
+            if (detached.isNotEmpty()) {
+                viewModelScope.launch(Dispatchers.IO) {
+                    detached.forEach { call -> runCatching { call.cancel() } }
+                }
+            }
+        }
         _isSearchingGlobal.value = false
         if (clearResults) {
             _smartSearchHasSearched.value = false
@@ -1311,6 +1321,7 @@ class HalamanViewModel(
         cancelSmartSearch(clearResults = false)
         // Synchronously reserve new sessionId and loading state BEFORE launching coroutine
         val sessionId = searchGenerationId.incrementAndGet()
+        activeSearchGenerationId.set(sessionId)
         _searchQuery.value = clean
         _smartSearchQuery.value = clean
         _smartSearchHasSearched.value = true
@@ -1336,7 +1347,8 @@ class HalamanViewModel(
                 repository.searchAcrossAllDefaultSourcesProgressive(
                     sources = sourcesSnapshot,
                     query = clean,
-                    preferredLang = preferredLang
+                    preferredLang = preferredLang,
+                    generationId = sessionId
                 ).collect { outcome ->
                     if (searchGenerationId.get() != sessionId) return@collect
                     lastOutcome = outcome
@@ -1364,6 +1376,7 @@ class HalamanViewModel(
                     _messages.tryEmit("Pencarian gagal: ${e.localizedMessage ?: "error jaringan"}")
                 }
             } finally {
+                activeSearchGenerationId.compareAndSet(sessionId, 0L)
                 if (searchGenerationId.get() == sessionId) {
                     _isSearchingGlobal.value = false
                     smartSearchJob = null
@@ -2639,7 +2652,16 @@ class HalamanViewModel(
         preloadJob?.cancel()
         batchDownloadJob?.cancel()
         liveProbeJob?.cancel()
+        val cancelledGeneration = activeSearchGenerationId.getAndSet(0L)
         smartSearchJob?.cancel()
+        if (cancelledGeneration > 0L) {
+            val detached = repository.detachSmartSearchCalls(cancelledGeneration)
+            if (detached.isNotEmpty()) {
+                CoroutineScope(Dispatchers.IO).launch {
+                    detached.forEach { call -> runCatching { call.cancel() } }
+                }
+            }
+        }
         browseCoordinator.cancelActiveSession()
         browseJob?.cancel()
         super.onCleared()

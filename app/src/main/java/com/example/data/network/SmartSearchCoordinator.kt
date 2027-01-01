@@ -301,7 +301,8 @@ object SmartSearchCoordinator {
         expandQuery: suspend (String) -> TitleQueryExpansion?,
         perSourceTimeoutMs: Long = DEFAULT_PER_SOURCE_TIMEOUT_MS,
         mainWallClockMs: Long = DEFAULT_MAIN_WALL_CLOCK_MS,
-        maxConcurrency: Int = 3
+        maxConcurrency: Int = 3,
+        generationId: Long = 0L
     ): Flow<SmartSearchOutcome> = channelFlow {
         val localCorePhrases = TitleMatchHelper.extractCoreSearchPhrases(query)
         val localRelatedThemes = TitleMatchHelper.extractLocalRelatedThemes(query)
@@ -378,7 +379,8 @@ object SmartSearchCoordinator {
             )
         }
 
-        supervisorScope {
+        try {
+            supervisorScope {
             // Launch AI expansion lazily in parallel without blocking primary source results
             val aiDeferred = async(start = CoroutineStart.LAZY) {
                 try {
@@ -403,7 +405,8 @@ object SmartSearchCoordinator {
                     preferredLang = preferredLang,
                     limitPerSource = DEFAULT_SEARCH_DISPLAY_LIMIT,
                     perSourceTimeoutMs = perSourceTimeoutMs,
-                    maxConcurrency = maxConcurrency
+                    maxConcurrency = maxConcurrency,
+                    smartSearchGenerationId = generationId
                 ).collect { res ->
                     resultsById[res.sourceId] = res
                     send(buildSnapshot(null))
@@ -473,7 +476,8 @@ object SmartSearchCoordinator {
                             preferredLang = preferredLang,
                             limitPerSource = DEFAULT_SEARCH_DISPLAY_LIMIT,
                             perSourceTimeoutMs = minOf(perSourceTimeoutMs, budgetAfterAi),
-                            maxConcurrency = maxConcurrency
+                            maxConcurrency = maxConcurrency,
+                            smartSearchGenerationId = generationId
                         ).collect { extra ->
                             if (extra.items.isNotEmpty()) {
                                 resultsById[extra.sourceId] = extra
@@ -484,6 +488,9 @@ object SmartSearchCoordinator {
                 }
                 send(buildSnapshot(aiExpansion))
             }
+            }
+        } finally {
+            fetcher.finishSmartSearchGeneration(generationId)
         }
     }
 }

@@ -642,7 +642,8 @@ class GuestLocalRepository(
     fun searchAcrossAllDefaultSourcesProgressive(
         sources: List<ManhwaSource>,
         query: String,
-        preferredLang: String = "id"
+        preferredLang: String = "id",
+        generationId: Long = 0L
     ): kotlinx.coroutines.flow.Flow<SmartSearchOutcome> {
         val searchTargets = curatedBuiltInSources(sources.map(::normalizeLegacySourceInMemory))
         return com.example.data.network.SmartSearchCoordinator.searchProgressive(
@@ -651,9 +652,13 @@ class GuestLocalRepository(
             query = query,
             preferredLang = preferredLang,
             cacheMap = guestValidSearchCache,
-            expandQuery = { q -> aiService.expandManhwaSearchQuery(q).getOrNull() }
+            expandQuery = { q -> aiService.expandManhwaSearchQuery(q).getOrNull() },
+            generationId = generationId
         )
     }
+
+    fun detachSmartSearchCalls(generationId: Long): List<okhttp3.Call> =
+        fetcher.detachSmartSearchCalls(generationId)
 
     fun cancelSmartSearchCalls() {
         fetcher.cancelSmartSearchCalls()

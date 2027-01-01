@@ -77,6 +77,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -268,8 +269,6 @@ fun ExplorerScreen(
 
     val keyboardController = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
-    val density = LocalDensity.current
-    val isImeVisible = WindowInsets.ime.getBottom(density) > 0
     val hideKeyboardAndFocus: () -> Unit = {
         focusManager.clearFocus()
         keyboardController?.hide()
@@ -1325,55 +1324,19 @@ fun ExplorerScreen(
             }
         }
 
-        // Floating action pill hides when soft keyboard is open so it never overlaps results/controls
-        AnimatedVisibility(
-            visible = !isImeVisible,
-            enter = fadeIn(tween(150)) + scaleIn(tween(150), initialScale = 0.92f),
-            exit = fadeOut(tween(120)) + scaleOut(tween(120), targetScale = 0.92f),
+        // Floating action pill isolates IME inset reads in a small overlay while keeping AnimatedVisibility
+        ExplorerRefreshFabOverlay(
+            isSyncingSources = state.isSyncingSources,
+            waveFetchProgress = state.waveFetchProgress,
+            langCode = strings.langCode,
+            syncingLabel = strings.syncingLabel,
+            reloadButtonLabel = strings.reloadButton,
+            onClick = { if (!state.isSyncingSources) showFabActionDialog = true },
             modifier = Modifier
                 .align(Alignment.BottomEnd)
                 .windowInsetsPadding(WindowInsets.navigationBars)
                 .padding(end = 18.dp, bottom = 92.dp)
-        ) {
-            FloatingActionButton(
-                onClick = { if (!state.isSyncingSources) showFabActionDialog = true },
-                containerColor = MaterialTheme.colorScheme.primary,
-                contentColor = MaterialTheme.colorScheme.onPrimary,
-                shape = RoundedCornerShape(50.dp),
-                modifier = Modifier.testTag("sync_sources_fab")
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    if (state.isSyncingSources) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(18.dp),
-                            color = MaterialTheme.colorScheme.onPrimary,
-                            strokeWidth = 2.dp
-                        )
-                    } else {
-                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(20.dp))
-                    }
-                    Text(
-                        text = if (state.isSyncingSources) {
-                            val p = state.waveFetchProgress
-                            if (p != null && p.targetCount > 0) {
-                                if (strings.langCode == "en") "Adding (${p.newlyAddedCount}/${p.targetCount})"
-                                else "Mengambil (${p.newlyAddedCount}/${p.targetCount})"
-                            } else {
-                                strings.syncingLabel
-                            }
-                        } else {
-                            strings.reloadButton
-                        },
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onPrimary
-                    )
-                }
-            }
-        }
+        )
     }
 
     if (showFabActionDialog) {
@@ -2944,4 +2907,69 @@ private fun SmartSearchPerSiteStatusRow(
         }
     }
 }
+
+@Composable
+private fun ExplorerRefreshFabOverlay(
+    isSyncingSources: Boolean,
+    waveFetchProgress: com.example.data.model.WaveFetchProgress?,
+    langCode: String,
+    syncingLabel: String,
+    reloadButtonLabel: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val density = LocalDensity.current
+    val imeInsets = WindowInsets.ime
+    val isImeVisible by remember(imeInsets, density) {
+        derivedStateOf { imeInsets.getBottom(density) > 0 }
+    }
+
+    // Keep AnimatedVisibility intact; isolate WindowInsets.ime reads to this lightweight overlay
+    AnimatedVisibility(
+        visible = !isImeVisible,
+        enter = fadeIn(tween(150)) + scaleIn(tween(150), initialScale = 0.92f),
+        exit = fadeOut(tween(120)) + scaleOut(tween(120), targetScale = 0.92f),
+        modifier = modifier
+    ) {
+        FloatingActionButton(
+            onClick = onClick,
+            containerColor = MaterialTheme.colorScheme.primary,
+            contentColor = MaterialTheme.colorScheme.onPrimary,
+            shape = RoundedCornerShape(50.dp),
+            modifier = Modifier.testTag("sync_sources_fab")
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (isSyncingSources) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        color = MaterialTheme.colorScheme.onPrimary,
+                        strokeWidth = 2.dp
+                    )
+                } else {
+                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(20.dp))
+                }
+                Text(
+                    text = if (isSyncingSources) {
+                        val p = waveFetchProgress
+                        if (p != null && p.targetCount > 0) {
+                            if (langCode == "en") "Adding (${p.newlyAddedCount}/${p.targetCount})"
+                            else "Mengambil (${p.newlyAddedCount}/${p.targetCount})"
+                        } else {
+                            syncingLabel
+                        }
+                    } else {
+                        reloadButtonLabel
+                    },
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onPrimary
+                )
+            }
+        }
+    }
+}
+
 

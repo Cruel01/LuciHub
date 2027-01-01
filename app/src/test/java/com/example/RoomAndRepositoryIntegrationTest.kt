@@ -18,6 +18,7 @@ import com.example.data.network.MultiSourceFetcher
 import com.example.data.preferences.ReaderPreferencesRepository
 import com.example.data.repository.GuestLocalRepository
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
@@ -197,7 +198,7 @@ class RoomAndRepositoryIntegrationTest {
     }
 
     @Test
-    fun `E2E Guest flow - init 6 sources, smart search alias, save, local match, bookmark, offline, telemetry`() = runTest {
+    fun `E2E Guest flow - init 6 sources, smart search alias, save, local match, bookmark, offline, telemetry`() = runBlocking {
         val mockJson = """
             {
               "data": [
@@ -246,13 +247,8 @@ class RoomAndRepositoryIntegrationTest {
         assertEquals(6, sources.size)
         assertEquals(listOf("src_luacomic"), sources.filter { it.enabled }.map { it.id })
 
-        // 2. Smart search across ALL 6 sources (including OFF Valirscan) with robust retry for test scheduling stability
-        var outcome = com.example.data.model.SmartSearchOutcome(emptyList(), emptyList())
-        for (attempt in 1..3) {
-            outcome = repo.searchAcrossAllDefaultSources(sources, "here come the golden spoon", "id")
-            if (outcome.groups.isNotEmpty()) break
-            kotlinx.coroutines.delay(100L * attempt)
-        }
+        // 2. Smart search across ALL 6 sources (including OFF Valirscan) using real wall-clock timeout
+        val outcome = repo.searchAcrossAllDefaultSources(sources, "here come the golden spoon", "id")
         assertTrue("Expected Valirscan match, got empty groups; statuses=${outcome.statuses}", outcome.groups.isNotEmpty())
         val topGroup = outcome.groups.first()
         assertEquals("Say Ah, The Golden Spoon Is Entering", topGroup.displayTitle)

@@ -88,12 +88,12 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
 
         // Configure App Check & bounded Coil image caches before UI/ViewModels initialize
         configureAppCheck(this, intent)
         NetworkImageLoader.ensureInstalled(applicationContext)
 
-        enableEdgeToEdge()
         setContent {
             HalamanRoot(application = application)
         }

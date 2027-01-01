@@ -1131,9 +1131,10 @@ class HalamanRepository(
     fun searchAcrossAllDefaultSourcesProgressive(
         sources: List<ManhwaSource>,
         query: String,
-        preferredLang: String = "id"
+        preferredLang: String = "id",
+        generationId: Long = 0L
     ): Flow<SmartSearchOutcome> {
-        if (isGuest) return guestLocal.searchAcrossAllDefaultSourcesProgressive(sources, query, preferredLang)
+        if (isGuest) return guestLocal.searchAcrossAllDefaultSourcesProgressive(sources, query, preferredLang, generationId)
         val searchTargets = curatedBuiltInSources(sources.map(::normalizeLegacySourceInMemory))
         return com.example.data.network.SmartSearchCoordinator.searchProgressive(
             fetcher = fetcher,
@@ -1141,9 +1142,14 @@ class HalamanRepository(
             query = query,
             preferredLang = preferredLang,
             cacheMap = validSearchCache,
-            expandQuery = { q -> aiService.expandManhwaSearchQuery(q).getOrNull() }
+            expandQuery = { q -> aiService.expandManhwaSearchQuery(q).getOrNull() },
+            generationId = generationId
         )
     }
+
+    fun detachSmartSearchCalls(generationId: Long): List<okhttp3.Call> =
+        if (isGuest) guestLocal.detachSmartSearchCalls(generationId)
+        else fetcher.detachSmartSearchCalls(generationId)
 
     fun cancelSmartSearchCalls() {
         if (isGuest) guestLocal.cancelSmartSearchCalls()

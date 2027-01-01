@@ -172,7 +172,7 @@ class MultiSourceFetcher(
     private val webViewCooldownMs: Long = 8_000L
 ) {
     private val lastWebViewCallByKey = ConcurrentHashMap<String, Long>()
-    private val smartSearchCalls = ConcurrentHashMap.newKeySet<okhttp3.Call>()
+    private val smartSearchCallRegistry = GenerationCallRegistry()
     private val mangaDexClient: OkHttpClient by lazy {
         client.newBuilder()
             .connectTimeout(10, TimeUnit.SECONDS)
@@ -183,14 +183,24 @@ class MultiSourceFetcher(
     }
 
     /**
-     * Cancels all currently running or queued Smart Search OkHttp calls immediately
-     * so obsolete queries do not keep burning bandwidth, CPU, or radio power.
+     * Atomically detaches in-flight OkHttp calls belonging only to [generationId] so callers
+     * can perform socket/stream teardown cleanup off the UI thread without racing newer queries.
+     */
+    fun detachSmartSearchCalls(generationId: Long): List<okhttp3.Call> =
+        smartSearchCallRegistry.detachGeneration(generationId)
+
+    /**
+     * Releases tracking metadata for a completed Smart Search generation.
+     */
+    fun finishSmartSearchGeneration(generationId: Long) {
+        smartSearchCallRegistry.markGenerationFinished(generationId)
+    }
+
+    /**
+     * Cancels all currently running or queued Smart Search OkHttp calls (legacy fallback).
      */
     fun cancelSmartSearchCalls() {
-        val iterator = smartSearchCalls.iterator()
-        while (iterator.hasNext()) {
-            val call = iterator.next()
-            iterator.remove()
+        smartSearchCallRegistry.detachAll().forEach { call ->
             runCatching { call.cancel() }
         }
     }
@@ -275,7 +285,8 @@ class MultiSourceFetcher(
         allowedFetchHosts: Set<String> = emptySet(),
         trustedCredentialHosts: Set<String> = emptySet(),
         onRedirect: ((String) -> Unit)? = null,
-        trackAsSmartSearch: Boolean = false
+        trackAsSmartSearch: Boolean = false,
+        smartSearchGenerationId: Long = 0L
     ): HttpResponseSnapshot {
         val acceptHeader = if (preferJson) {
             "application/json, text/plain, */*"
@@ -304,7 +315,10 @@ class MultiSourceFetcher(
                 }
             }
             val call = effectiveClient.newCall(builder.build())
-            if (trackAsSmartSearch) smartSearchCalls.add(call)
+            if (trackAsSmartSearch && !smartSearchCallRegistry.register(smartSearchGenerationId, call)) {
+                runCatching { call.cancel() }
+                throw CancellationException("Smart search generation $smartSearchGenerationId dibatalkan")
+            }
             return try {
                 call.execute().use { response ->
                     recordMangaDex429IfNeeded(url, response.code, response)
@@ -326,7 +340,7 @@ class MultiSourceFetcher(
                     )
                 }
             } finally {
-                if (trackAsSmartSearch) smartSearchCalls.remove(call)
+                if (trackAsSmartSearch) smartSearchCallRegistry.unregister(smartSearchGenerationId, call)
             }
         }
 
@@ -365,7 +379,10 @@ class MultiSourceFetcher(
                 }
             }
             val call = noRedirectClient.newCall(builder.build())
-            if (trackAsSmartSearch) smartSearchCalls.add(call)
+            if (trackAsSmartSearch && !smartSearchCallRegistry.register(smartSearchGenerationId, call)) {
+                runCatching { call.cancel() }
+                throw CancellationException("Smart search generation $smartSearchGenerationId dibatalkan")
+            }
             try {
                 call.execute().use { response ->
                     recordMangaDex429IfNeeded(currentUrl, response.code, response)
@@ -402,7 +419,7 @@ class MultiSourceFetcher(
                     }
                 }
             } finally {
-                if (trackAsSmartSearch) smartSearchCalls.remove(call)
+                if (trackAsSmartSearch) smartSearchCallRegistry.unregister(smartSearchGenerationId, call)
             }
         }
         throw SecurityException("Terlalu banyak redirect paginasi")
@@ -824,7 +841,8 @@ class MultiSourceFetcher(
         limitPerSource: Int = DEFAULT_SEARCH_DISPLAY_LIMIT,
         maxCandidatesPerSource: Int = maxOf(limitPerSource, DEFAULT_SEARCH_MAX_CANDIDATES),
         perSourceTimeoutMs: Long = 7_500L,
-        maxConcurrency: Int = 3
+        maxConcurrency: Int = 3,
+        smartSearchGenerationId: Long = 0L
     ): Flow<SourceFetchResult> = channelFlow {
         val cleanQuery = query.trim()
         if (cleanQuery.isBlank() && expandedQueries.isEmpty()) return@channelFlow
@@ -869,7 +887,8 @@ class MultiSourceFetcher(
                                     targetGenre = "",
                                     maxItemsPerSource = fetchBudget,
                                     lightweightSearch = true,
-                                    fallbackPolicy = CatalogFallbackPolicy.NETWORK_ONLY
+                                    fallbackPolicy = CatalogFallbackPolicy.NETWORK_ONLY,
+                                    smartSearchGenerationId = smartSearchGenerationId
                                 )
                                 if (res.success) {
                                     if (bestSuccess == null || (bestSuccess.items.isEmpty() && res.items.isNotEmpty())) {
@@ -1068,7 +1087,8 @@ class MultiSourceFetcher(
         logicalPageIndex: Int = cursor?.approxPageNumber()?.coerceAtLeast(1) ?: 1,
         previousFingerprints: List<String> = emptyList(),
         remainingAttemptBudget: Int = SiteCatalogHandlerRegistry.MAX_ATTEMPTS_PER_LOGICAL_PAGE,
-        fallbackPolicy: CatalogFallbackPolicy = CatalogFallbackPolicy.NETWORK_WITH_WEBVIEW
+        fallbackPolicy: CatalogFallbackPolicy = CatalogFallbackPolicy.NETWORK_WITH_WEBVIEW,
+        smartSearchGenerationId: Long = 0L
     ): CatalogPageResult = withContext(Dispatchers.IO) {
         val handler = SiteCatalogHandlerRegistry.handlerFor(source)
         val request = CatalogPageRequest(
@@ -1082,7 +1102,8 @@ class MultiSourceFetcher(
             maxItemsHint = maxItemsHint,
             lightweightSearch = lightweightSearch,
             remainingAttemptBudget = remainingAttemptBudget.coerceAtLeast(0),
-            fallbackPolicy = fallbackPolicy
+            fallbackPolicy = fallbackPolicy,
+            smartSearchGenerationId = smartSearchGenerationId
         )
         if (cursor is FetchCursor.NextUrl) {
             val allowFetch = if (handler.allowedFetchHosts.isNotEmpty()) {
@@ -1125,10 +1146,10 @@ class MultiSourceFetcher(
             source.baseUrl.contains("mangadex.org", ignoreCase = true)
         return when {
             isMangaDex -> fetchMangaDexCatalogPage(request, effectiveHostAllowlist(setOf("api.mangadex.org"), source))
-            source.adapter() == AdapterType.HEAN_CMS -> fetchHeanCmsPage(source, request.cursor, request.query, request.targetGenre, request.maxItemsHint, request.lightweightSearch, request.fallbackPolicy)
-            source.adapter() == AdapterType.IKEN_CMS -> fetchIkenCmsPage(source, request.cursor, request.query, request.targetGenre, request.maxItemsHint, request.lightweightSearch, request.fallbackPolicy)
-            source.adapter() == AdapterType.ASURA_NEXT -> fetchAsuraNextPage(source, request.cursor, request.query, request.targetGenre, request.maxItemsHint, request.lightweightSearch, request.fallbackPolicy)
-            source.adapter() == AdapterType.AUTO_GENERAL -> fetchGeneralWebsitePage(source, request.cursor, request.query, request.targetGenre, request.maxItemsHint, request.lightweightSearch, request.fallbackPolicy)
+            source.adapter() == AdapterType.HEAN_CMS -> fetchHeanCmsPage(source, request.cursor, request.query, request.targetGenre, request.maxItemsHint, request.lightweightSearch, request.fallbackPolicy, request.smartSearchGenerationId)
+            source.adapter() == AdapterType.IKEN_CMS -> fetchIkenCmsPage(source, request.cursor, request.query, request.targetGenre, request.maxItemsHint, request.lightweightSearch, request.fallbackPolicy, request.smartSearchGenerationId)
+            source.adapter() == AdapterType.ASURA_NEXT -> fetchAsuraNextPage(source, request.cursor, request.query, request.targetGenre, request.maxItemsHint, request.lightweightSearch, request.fallbackPolicy, request.smartSearchGenerationId)
+            source.adapter() == AdapterType.AUTO_GENERAL -> fetchGeneralWebsitePage(source, request.cursor, request.query, request.targetGenre, request.maxItemsHint, request.lightweightSearch, request.fallbackPolicy, request.smartSearchGenerationId)
             source.adapter() == AdapterType.MADARA -> fetchMadaraPage(source, request.cursor, request.query, request.targetGenre, request.maxItemsHint)
             source.adapter() == AdapterType.CUSTOM_JSON -> CatalogPageResult(
                 sourceId = source.id,
@@ -1323,7 +1344,9 @@ class MultiSourceFetcher(
                     strictPaginationSource = source,
                     allowedFetchHosts = allowedFetchHosts,
                     trustedCredentialHosts = trustedCredentialHosts,
-                    onRedirect = { redirectSeen = it }
+                    onRedirect = { redirectSeen = it },
+                    trackAsSmartSearch = request.query.isNotBlank(),
+                    smartSearchGenerationId = request.smartSearchGenerationId
                 )
                 val duration = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
                 val cls = classifyHttpResponse(resp.code, resp.body, resp.contentType, resp.cfMitigated, resp.finalUrl)
@@ -2050,7 +2073,9 @@ class MultiSourceFetcher(
                 strictPaginationSource = source,
                 allowedFetchHosts = allowedFetchHosts,
                 trustedCredentialHosts = allowedFetchHosts,
-                onRedirect = { redirectSeen = it }
+                onRedirect = { redirectSeen = it },
+                trackAsSmartSearch = request.query.isNotBlank(),
+                smartSearchGenerationId = request.smartSearchGenerationId
             )
             val duration = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
             val cls = classifyHttpResponse(resp.code, resp.body, resp.contentType, resp.cfMitigated, resp.finalUrl)
@@ -2357,7 +2382,8 @@ class MultiSourceFetcher(
         maxItemsPerSource: Int = DEFAULT_WAVE_CAPACITY,
         lightweightSearch: Boolean = false,
         startPage: Int = 1,
-        fallbackPolicy: CatalogFallbackPolicy = CatalogFallbackPolicy.NETWORK_WITH_WEBVIEW
+        fallbackPolicy: CatalogFallbackPolicy = CatalogFallbackPolicy.NETWORK_WITH_WEBVIEW,
+        smartSearchGenerationId: Long = 0L
     ): SourceFetchResult = withContext(Dispatchers.IO) {
         if (source.adapter() == AdapterType.CUSTOM_JSON) {
             return@withContext fetchCustomJson(source, query, targetGenre, maxItemsPerSource)
@@ -2415,7 +2441,8 @@ class MultiSourceFetcher(
                 targetGenre = targetGenre,
                 maxItemsHint = collectLimit,
                 lightweightSearch = lightweightSearch,
-                fallbackPolicy = fallbackPolicy
+                fallbackPolicy = fallbackPolicy,
+                smartSearchGenerationId = smartSearchGenerationId
             )
             lastPageRes = pageRes
 
@@ -2512,7 +2539,8 @@ class MultiSourceFetcher(
         preferredLang: String,
         targetGenre: String,
         maxItemsHint: Int,
-        lightweightSearch: Boolean
+        lightweightSearch: Boolean,
+        smartSearchGenerationId: Long = 0L
     ): CatalogPageResult {
         var attemptedUrl = ""
         return try {
@@ -2565,7 +2593,13 @@ class MultiSourceFetcher(
                     }
                 }
             }
-            val resp = executeGet(attemptedUrl, preferJson = true, strictPaginationSource = source, trackAsSmartSearch = query.isNotBlank())
+            val resp = executeGet(
+                attemptedUrl,
+                preferJson = true,
+                strictPaginationSource = source,
+                trackAsSmartSearch = query.isNotBlank(),
+                smartSearchGenerationId = smartSearchGenerationId
+            )
             val cls = classifyHttpResponse(resp.code, resp.body, resp.contentType, resp.cfMitigated, resp.finalUrl)
             val trimmed = resp.body.trimStart()
             val isEdgeChallenge = resp.finalUrl.contains("/edge/challenge", ignoreCase = true) ||
@@ -2767,7 +2801,8 @@ class MultiSourceFetcher(
         targetGenre: String,
         maxItemsHint: Int,
         lightweightSearch: Boolean,
-        fallbackPolicy: CatalogFallbackPolicy = CatalogFallbackPolicy.NETWORK_WITH_WEBVIEW
+        fallbackPolicy: CatalogFallbackPolicy = CatalogFallbackPolicy.NETWORK_WITH_WEBVIEW,
+        smartSearchGenerationId: Long = 0L
     ): CatalogPageResult {
         val page = cursor?.approxPageNumber()?.coerceAtLeast(1) ?: 1
         val cleanBase = normalizeBaseUrl(source.baseUrl)
@@ -2859,7 +2894,14 @@ class MultiSourceFetcher(
 
             for (apiUrl in apiUrls) {
                 try {
-                    val resp = executeGet(apiUrl, preferJson = true, referer = cleanBase, strictPaginationSource = source, trackAsSmartSearch = query.isNotBlank())
+                    val resp = executeGet(
+                        apiUrl,
+                        preferJson = true,
+                        referer = cleanBase,
+                        strictPaginationSource = source,
+                        trackAsSmartSearch = query.isNotBlank(),
+                        smartSearchGenerationId = smartSearchGenerationId
+                    )
                     val cls = classifyHttpResponse(resp.code, resp.body, resp.contentType, resp.cfMitigated, resp.finalUrl)
                     lastCode = resp.code
                     lastUrl = resp.finalUrl
@@ -3100,7 +3142,8 @@ class MultiSourceFetcher(
         targetGenre: String,
         maxItemsHint: Int,
         lightweightSearch: Boolean,
-        fallbackPolicy: CatalogFallbackPolicy = CatalogFallbackPolicy.NETWORK_WITH_WEBVIEW
+        fallbackPolicy: CatalogFallbackPolicy = CatalogFallbackPolicy.NETWORK_WITH_WEBVIEW,
+        smartSearchGenerationId: Long = 0L
     ): CatalogPageResult {
         val page = cursor?.approxPageNumber()?.coerceAtLeast(1) ?: 1
         val cleanBase = normalizeBaseUrl(source.baseUrl)
@@ -3186,7 +3229,14 @@ class MultiSourceFetcher(
                     else -> "$apiBase?series_type=Comic&perPage=$perPage&page=$page&order=desc&orderBy=latest$qSuffix"
                 }
                 try {
-                    val resp = executeGet(url, preferJson = true, referer = cleanBase, strictPaginationSource = source, trackAsSmartSearch = query.isNotBlank())
+                    val resp = executeGet(
+                        url,
+                        preferJson = true,
+                        referer = cleanBase,
+                        strictPaginationSource = source,
+                        trackAsSmartSearch = query.isNotBlank(),
+                        smartSearchGenerationId = smartSearchGenerationId
+                    )
                     val cls = classifyHttpResponse(resp.code, resp.body, resp.contentType, resp.cfMitigated, resp.finalUrl)
                     lastCode = resp.code
                     lastUrl = resp.finalUrl
@@ -3427,7 +3477,8 @@ class MultiSourceFetcher(
         targetGenre: String,
         maxItemsHint: Int,
         lightweightSearch: Boolean,
-        fallbackPolicy: CatalogFallbackPolicy = CatalogFallbackPolicy.NETWORK_WITH_WEBVIEW
+        fallbackPolicy: CatalogFallbackPolicy = CatalogFallbackPolicy.NETWORK_WITH_WEBVIEW,
+        smartSearchGenerationId: Long = 0L
     ): CatalogPageResult {
         val page = cursor?.approxPageNumber()?.coerceAtLeast(1) ?: 1
         val cleanBase = normalizeBaseUrl(source.baseUrl)
@@ -3504,7 +3555,14 @@ class MultiSourceFetcher(
                     }
                 }
                 try {
-                    val resp = executeGet(url, preferJson = true, referer = cleanBase, strictPaginationSource = source, trackAsSmartSearch = query.isNotBlank())
+                    val resp = executeGet(
+                        url,
+                        preferJson = true,
+                        referer = cleanBase,
+                        strictPaginationSource = source,
+                        trackAsSmartSearch = query.isNotBlank(),
+                        smartSearchGenerationId = smartSearchGenerationId
+                    )
                     val cls = classifyHttpResponse(resp.code, resp.body, resp.contentType, resp.cfMitigated, resp.finalUrl)
                     lastCode = resp.code
                     lastUrl = resp.finalUrl
@@ -3717,7 +3775,8 @@ class MultiSourceFetcher(
         targetGenre: String,
         maxItemsHint: Int,
         lightweightSearch: Boolean,
-        fallbackPolicy: CatalogFallbackPolicy = CatalogFallbackPolicy.NETWORK_WITH_WEBVIEW
+        fallbackPolicy: CatalogFallbackPolicy = CatalogFallbackPolicy.NETWORK_WITH_WEBVIEW,
+        smartSearchGenerationId: Long = 0L
     ): CatalogPageResult {
         val page = cursor?.approxPageNumber()?.coerceAtLeast(1) ?: 1
         val primaryBase = normalizeBaseUrl(source.baseUrl).ifBlank { "https://asurascans.com" }
@@ -3756,7 +3815,14 @@ class MultiSourceFetcher(
                 "$apiBase/api/series?page=$page&limit=$apiPerPage"
             }
             val apiResp = runCatching {
-                executeGet(apiUrl, preferJson = true, referer = apiBase, strictPaginationSource = source)
+                executeGet(
+                    apiUrl,
+                    preferJson = true,
+                    referer = apiBase,
+                    strictPaginationSource = source,
+                    trackAsSmartSearch = query.isNotBlank(),
+                    smartSearchGenerationId = smartSearchGenerationId
+                )
             }.getOrNull()
             if (apiResp != null) {
                 val apiCls = classifyHttpResponse(apiResp.code, apiResp.body, apiResp.contentType, apiResp.cfMitigated, apiResp.finalUrl)

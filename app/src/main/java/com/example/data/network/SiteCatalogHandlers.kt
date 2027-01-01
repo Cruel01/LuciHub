@@ -17,7 +17,8 @@ data class CatalogPageRequest(
     val maxItemsHint: Int = DEFAULT_WAVE_CAPACITY,
     val lightweightSearch: Boolean = false,
     val remainingAttemptBudget: Int = SiteCatalogHandlerRegistry.MAX_ATTEMPTS_PER_LOGICAL_PAGE,
-    val fallbackPolicy: com.example.data.model.CatalogFallbackPolicy = com.example.data.model.CatalogFallbackPolicy.NETWORK_WITH_WEBVIEW
+    val fallbackPolicy: com.example.data.model.CatalogFallbackPolicy = com.example.data.model.CatalogFallbackPolicy.NETWORK_WITH_WEBVIEW,
+    val smartSearchGenerationId: Long = 0L
 )
 
 internal data class CatalogStrategy(
