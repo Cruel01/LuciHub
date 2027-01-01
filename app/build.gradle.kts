@@ -14,7 +14,7 @@ android {
 
   defaultConfig {
     applicationId = "com.aistudio.halaman.mnhwqr"
-    minSdk = 24
+    minSdk = 26
     targetSdk = 37
     val ciVersionCode = (project.findProperty("appVersionCode") as String?)?.toIntOrNull()
     val ciVersionName = (project.findProperty("appVersionName") as String?)?.takeIf { it.isNotBlank() }
