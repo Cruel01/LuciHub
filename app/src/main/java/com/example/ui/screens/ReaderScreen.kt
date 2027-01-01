@@ -645,9 +645,68 @@ fun ReaderScreen(
             }
         } else {
             val density = LocalDensity.current
-            var reloadAllNonce by remember(readerState.activeChapter?.id) { mutableIntStateOf(0) }
-            val pageReloadNonces = remember(readerState.activeChapter?.id) { mutableStateMapOf<Int, Int>() }
-            val failedPageReasons = remember(readerState.activeChapter?.id) { mutableStateMapOf<Int, String>() }
+            val activeSourceKey = readerState.activeChapter?.sourceName?.ifBlank {
+                readerState.manhwa?.sourceNames?.firstOrNull().orEmpty()
+            }.orEmpty()
+            val activeMangaKey = readerState.manhwa?.id.orEmpty()
+            val activeChapterKey = readerState.activeChapter?.id.orEmpty()
+            var reloadAllNonce by remember(activeSourceKey, activeMangaKey, activeChapterKey) { mutableIntStateOf(0) }
+            val pageReloadNonces = remember(activeSourceKey, activeMangaKey, activeChapterKey) { mutableStateMapOf<Int, Int>() }
+            val failedPageReasons = remember(activeSourceKey, activeMangaKey, activeChapterKey) { mutableStateMapOf<Int, String>() }
+            val pageTracker = remember(activeSourceKey, activeMangaKey, activeChapterKey) {
+                ReaderPageStateTracker(maxConcurrency = 3)
+            }
+            val prefetchDisposables = remember(activeSourceKey, activeMangaKey, activeChapterKey) {
+                mutableMapOf<ReaderPageKey, coil.request.Disposable>()
+            }
+            DisposableEffect(activeSourceKey, activeMangaKey, activeChapterKey) {
+                onDispose {
+                    prefetchDisposables.values.forEach { runCatching { it.dispose() } }
+                    prefetchDisposables.clear()
+                    pageTracker.clearAll()
+                }
+            }
+            val activePageForPrefetch by remember(isHorizontalMode, pagerState, listState) {
+                derivedStateOf {
+                    if (isHorizontalMode) pagerState.currentPage else listState.firstVisibleItemIndex
+                }
+            }
+            LaunchedEffect(activeSourceKey, activeMangaKey, activeChapterKey, activePageForPrefetch, readerState.pages.size, externalLink) {
+                val pages = readerState.pages
+                if (pages.isEmpty()) return@LaunchedEffect
+                val aheadIndices = ReaderPageStateTracker.selectPrefetchIndices(
+                    activePageIndex = activePageForPrefetch,
+                    totalPages = pages.size,
+                    maxAhead = 2
+                )
+                val loader = coil.Coil.imageLoader(context)
+                for (pIdx in aheadIndices) {
+                    val url = pages.getOrNull(pIdx)?.imageUrl ?: continue
+                    if (url.isBlank()) continue
+                    val pKey = ReaderPageKey(activeSourceKey, activeMangaKey, activeChapterKey, pIdx)
+                    val curState = pageTracker.stateFor(pKey)
+                    if (curState == ReaderPageLoadState.LOADED || curState == ReaderPageLoadState.LOADING) continue
+                    val priority = ReaderPageStateTracker.computePriority(pIdx, activePageForPrefetch)
+                    val (reqId, preempted) = pageTracker.beginRequest(pKey, priority)
+                    preempted.forEach { victim ->
+                        prefetchDisposables.remove(victim)?.dispose()
+                    }
+                    val req = NetworkImageLoader.buildImageRequest(
+                        context = context,
+                        imageUrl = url,
+                        sourceOrChapterUrl = externalLink,
+                        maxWidthPx = 1440,
+                        maxHeightPx = 4096
+                    ).newBuilder()
+                        .listener(
+                            onSuccess = { _, _ -> pageTracker.markLoaded(pKey, reqId) },
+                            onError = { _, _ -> pageTracker.markFailed(pKey, reqId, "Prefetch gagal") }
+                        )
+                        .build()
+                    prefetchDisposables[pKey]?.dispose()
+                    prefetchDisposables[pKey] = loader.enqueue(req)
+                }
+            }
 
             BoxWithConstraints(
                 modifier = Modifier
@@ -662,7 +721,7 @@ fun ReaderScreen(
                         state = pagerState,
                         beyondViewportPageCount = 1,
                         userScrollEnabled = zoomScale <= 1.02f,
-                        key = { idx -> "${readerState.activeChapter?.id}_h_$idx" },
+                        key = { idx -> "${activeSourceKey}|${activeMangaKey}|${activeChapterKey}_h_$idx" },
                         modifier = Modifier
                             .fillMaxSize()
                             .testTag("reader_horizontal_pager")
@@ -718,6 +777,15 @@ fun ReaderScreen(
                             val imageUrl = page.imageUrl
                             if (!imageUrl.isNullOrBlank()) {
                                 val retryToken = reloadAllNonce + (pageReloadNonces[idx] ?: 0)
+                                val pageKey = remember(activeSourceKey, activeMangaKey, activeChapterKey, idx) {
+                                    ReaderPageKey(activeSourceKey, activeMangaKey, activeChapterKey, idx)
+                                }
+                                val pageRequestId = remember(pageKey, imageUrl, retryToken) {
+                                    val priority = ReaderPageStateTracker.computePriority(idx, activePageForPrefetch)
+                                    val (reqId, preempted) = pageTracker.beginRequest(pageKey, priority)
+                                    preempted.forEach { victim -> prefetchDisposables.remove(victim)?.dispose() }
+                                    reqId
+                                }
                                 val request = remember(imageUrl, externalLink, retryToken) {
                                     val baseReq = NetworkImageLoader.buildImageRequest(
                                         context = context,
@@ -762,9 +830,14 @@ fun ReaderScreen(
                                                 (w in 1..20 || h in 1..20) ||
                                                 (w.toFloat() / h.toFloat() > 25f)
                                             if (isSpacer) {
-                                                failedPageReasons[idx] = "Server mengirim gambar kosong/spacer (${w}×${h}px)."
+                                                val msg = "Server mengirim gambar kosong/spacer (${w}×${h}px)."
+                                                if (pageTracker.markFailed(pageKey, pageRequestId, msg)) {
+                                                    failedPageReasons[idx] = msg
+                                                }
                                             } else {
-                                                failedPageReasons.remove(idx)
+                                                if (pageTracker.markLoaded(pageKey, pageRequestId)) {
+                                                    failedPageReasons.remove(idx)
+                                                }
                                                 if (!proofReportedForChapterId) {
                                                     val mId = readerState.manhwa?.id
                                                     val ch = readerState.activeChapter
@@ -776,10 +849,13 @@ fun ReaderScreen(
                                             }
                                         },
                                         onError = { errorState ->
-                                            failedPageReasons[idx] = formatReaderImageError(
+                                            val msg = formatReaderImageError(
                                                 throwable = errorState.result.throwable,
                                                 imageUrl = imageUrl
                                             )
+                                            if (pageTracker.markFailed(pageKey, pageRequestId, msg)) {
+                                                failedPageReasons[idx] = msg
+                                            }
                                         },
                                         loading = {
                                             Surface(
@@ -1081,10 +1157,19 @@ fun ReaderScreen(
                         }
                     }
 
-                    itemsIndexed(readerState.pages, key = { idx, _ -> "${readerState.activeChapter?.id}_$idx" }) { idx, page ->
+                    itemsIndexed(readerState.pages, key = { idx, _ -> "${activeSourceKey}|${activeMangaKey}|${activeChapterKey}_$idx" }) { idx, page ->
                         val imageUrl = page.imageUrl
                         if (!imageUrl.isNullOrBlank()) {
                             val retryToken = reloadAllNonce + (pageReloadNonces[idx] ?: 0)
+                            val pageKey = remember(activeSourceKey, activeMangaKey, activeChapterKey, idx) {
+                                ReaderPageKey(activeSourceKey, activeMangaKey, activeChapterKey, idx)
+                            }
+                            val pageRequestId = remember(pageKey, imageUrl, retryToken) {
+                                val priority = ReaderPageStateTracker.computePriority(idx, activePageForPrefetch)
+                                val (reqId, preempted) = pageTracker.beginRequest(pageKey, priority)
+                                preempted.forEach { victim -> prefetchDisposables.remove(victim)?.dispose() }
+                                reqId
+                            }
                             val request = remember(imageUrl, externalLink, retryToken) {
                                 val baseReq = NetworkImageLoader.buildImageRequest(
                                     context = context,
@@ -1131,9 +1216,14 @@ fun ReaderScreen(
                                             (w in 1..20 || h in 1..20) ||
                                             (w.toFloat() / h.toFloat() > 25f)
                                         if (isSpacer) {
-                                            failedPageReasons[idx] = "Server mengirim gambar kosong/spacer (${w}×${h}px)."
+                                            val msg = "Server mengirim gambar kosong/spacer (${w}×${h}px)."
+                                            if (pageTracker.markFailed(pageKey, pageRequestId, msg)) {
+                                                failedPageReasons[idx] = msg
+                                            }
                                         } else {
-                                            failedPageReasons.remove(idx)
+                                            if (pageTracker.markLoaded(pageKey, pageRequestId)) {
+                                                failedPageReasons.remove(idx)
+                                            }
                                             if (!proofReportedForChapterId) {
                                                 val mId = readerState.manhwa?.id
                                                 val ch = readerState.activeChapter
@@ -1145,10 +1235,13 @@ fun ReaderScreen(
                                         }
                                     },
                                     onError = { errorState ->
-                                        failedPageReasons[idx] = formatReaderImageError(
+                                        val msg = formatReaderImageError(
                                             throwable = errorState.result.throwable,
                                             imageUrl = imageUrl
                                         )
+                                        if (pageTracker.markFailed(pageKey, pageRequestId, msg)) {
+                                            failedPageReasons[idx] = msg
+                                        }
                                     },
                                     loading = {
                                         Surface(

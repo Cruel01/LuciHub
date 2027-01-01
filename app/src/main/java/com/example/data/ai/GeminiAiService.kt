@@ -155,7 +155,21 @@ class GeminiAiService {
         )
     )
 
-    private val fastSearchExpandModel by lazy {
+    private val primarySearchExpandModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = "gemini-4-hydrogen",
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = queryExpansionSchema
+                maxOutputTokens = 1024
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = ThinkingLevel.LOW
+                }
+            }
+        )
+    }
+
+    private val fallbackSearchExpandModel by lazy {
         Firebase.ai.generativeModel(
             modelName = "gemini-3.5-flash-lite",
             generationConfig = generationConfig {
@@ -372,12 +386,7 @@ class GeminiAiService {
             """.trimIndent()
 
             val rawJson = withTimeout(6_500L) {
-                val buffer = StringBuilder()
-                fastSearchExpandModel.generateContentStream(prompt).collect { chunk ->
-                    val text = chunk.text
-                    if (!text.isNullOrEmpty()) buffer.append(text)
-                }
-                buffer.toString()
+                runStreamingJson(primarySearchExpandModel, fallbackSearchExpandModel, prompt)
             }
             if (rawJson.isBlank()) {
                 return Result.failure(IllegalStateException("Respons ekspansi pencarian kosong."))

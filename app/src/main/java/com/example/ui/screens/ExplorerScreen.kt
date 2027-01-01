@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -98,6 +99,9 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
 import com.example.core.LocalAppStrings
@@ -121,6 +125,7 @@ import com.example.data.model.formatSourceResumeShortLabel
 import com.example.data.model.resolveSingleActiveFetchSource
 import com.example.data.model.resolveSourceResumePageNumber
 import com.example.data.model.TitleMatchHelper
+import com.example.data.model.computeSmartSearchDerivedCounts
 import com.example.data.model.curatedBuiltInSources
 import com.example.data.model.formatChapterCountLabel
 import com.example.data.network.MangaRouteParser
@@ -261,6 +266,22 @@ fun ExplorerScreen(
         state.progressList.associateBy { it.manhwaId }
     }
 
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
+    val density = LocalDensity.current
+    val isImeVisible = WindowInsets.ime.getBottom(density) > 0
+    val hideKeyboardAndFocus: () -> Unit = {
+        focusManager.clearFocus()
+        keyboardController?.hide()
+    }
+    val derivedSearchCounts = remember(filteredLibrary.size, state.smartSearchResults, state.smartSearchSourceStatuses) {
+        computeSmartSearchDerivedCounts(
+            localUniqueTitleCount = filteredLibrary.size,
+            onlineGroups = state.smartSearchResults,
+            sourceStatuses = state.smartSearchSourceStatuses
+        )
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -272,7 +293,7 @@ fun ExplorerScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .testTag("explorer_lazy_list"),
-            contentPadding = PaddingValues(top = statusTop + 84.dp, bottom = navBottom + 168.dp),
+            contentPadding = PaddingValues(top = statusTop + 84.dp, bottom = navBottom + 188.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             // Search bar (pill rounded)
@@ -294,6 +315,7 @@ fun ExplorerScreen(
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                     keyboardActions = KeyboardActions(
                         onSearch = {
+                            hideKeyboardAndFocus()
                             if (state.searchQuery.isNotBlank()) {
                                 onTriggerSmartSearch(state.searchQuery)
                             }
@@ -386,6 +408,7 @@ fun ExplorerScreen(
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(50.dp))
                                             .clickable {
+                                                hideKeyboardAndFocus()
                                                 onSearchChange(term)
                                                 onTriggerSmartSearch(term)
                                             }
@@ -452,6 +475,7 @@ fun ExplorerScreen(
                                 FilterChip(
                                     selected = false,
                                     onClick = {
+                                        hideKeyboardAndFocus()
                                         onSearchChange(theme)
                                         onTriggerSmartSearch(theme)
                                     },
@@ -1239,9 +1263,41 @@ fun ExplorerScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
+                val explorerCountLabel = remember(
+                    hasLibraryItems,
+                    state.smartSearchHasSearched,
+                    state.isSearchingGlobal,
+                    derivedSearchCounts,
+                    strings.langCode,
+                    strings.resultsSuffix
+                ) {
+                    val isEn = strings.langCode == "en"
+                    val isSmartActive = state.smartSearchHasSearched ||
+                        state.isSearchingGlobal ||
+                        derivedSearchCounts.onlineUniqueTitleCount > 0
+                    if (isSmartActive) {
+                        val local = derivedSearchCounts.localUniqueTitleCount
+                        val online = derivedSearchCounts.onlineUniqueTitleCount
+                        val sources = derivedSearchCounts.onlineDistinctSourceCount
+                        when {
+                            local > 0 && online > 0 ->
+                                if (isEn) "$local local · $online online" else "$local lokal · $online online"
+                            online > 0 ->
+                                if (isEn) "$online online ($sources src)" else "$online online ($sources situs)"
+                            derivedSearchCounts.isAnySourceActive ->
+                                if (isEn) "Searching (${derivedSearchCounts.activeSourceCount})..." else "Mencari (${derivedSearchCounts.activeSourceCount})..."
+                            local > 0 -> "$local ${strings.resultsSuffix}"
+                            else -> if (isEn) "0 online results" else "0 hasil online"
+                        }
+                    } else if (hasLibraryItems) {
+                        "${derivedSearchCounts.localUniqueTitleCount} ${strings.resultsSuffix}"
+                    } else {
+                        null
+                    }
+                }
                 EditorialTitleText(
                     primary = strings.explorerTitle,
-                    secondary = if (hasLibraryItems) "${filteredLibrary.size} ${strings.resultsSuffix}" else null,
+                    secondary = explorerCountLabel,
                     modifier = Modifier.weight(1f)
                 )
                 Row(
@@ -1269,47 +1325,53 @@ fun ExplorerScreen(
             }
         }
 
-        // Floating action pill offers choice between fetching a new wave or reloading saved readings
-        FloatingActionButton(
-            onClick = { if (!state.isSyncingSources) showFabActionDialog = true },
-            containerColor = MaterialTheme.colorScheme.primary,
-            contentColor = MaterialTheme.colorScheme.onPrimary,
-            shape = RoundedCornerShape(50.dp),
+        // Floating action pill hides when soft keyboard is open so it never overlaps results/controls
+        AnimatedVisibility(
+            visible = !isImeVisible,
+            enter = fadeIn(tween(150)) + scaleIn(tween(150), initialScale = 0.92f),
+            exit = fadeOut(tween(120)) + scaleOut(tween(120), targetScale = 0.92f),
             modifier = Modifier
                 .align(Alignment.BottomEnd)
                 .windowInsetsPadding(WindowInsets.navigationBars)
                 .padding(end = 18.dp, bottom = 92.dp)
-                .testTag("sync_sources_fab")
         ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            FloatingActionButton(
+                onClick = { if (!state.isSyncingSources) showFabActionDialog = true },
+                containerColor = MaterialTheme.colorScheme.primary,
+                contentColor = MaterialTheme.colorScheme.onPrimary,
+                shape = RoundedCornerShape(50.dp),
+                modifier = Modifier.testTag("sync_sources_fab")
             ) {
-                if (state.isSyncingSources) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(18.dp),
-                        color = MaterialTheme.colorScheme.onPrimary,
-                        strokeWidth = 2.dp
-                    )
-                } else {
-                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(20.dp))
-                }
-                Text(
-                    text = if (state.isSyncingSources) {
-                        val p = state.waveFetchProgress
-                        if (p != null && p.targetCount > 0) {
-                            if (strings.langCode == "en") "Adding (${p.newlyAddedCount}/${p.targetCount})"
-                            else "Mengambil (${p.newlyAddedCount}/${p.targetCount})"
-                        } else {
-                            strings.syncingLabel
-                        }
+                Row(
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (state.isSyncingSources) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            color = MaterialTheme.colorScheme.onPrimary,
+                            strokeWidth = 2.dp
+                        )
                     } else {
-                        strings.reloadButton
-                    },
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onPrimary
-                )
+                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(20.dp))
+                    }
+                    Text(
+                        text = if (state.isSyncingSources) {
+                            val p = state.waveFetchProgress
+                            if (p != null && p.targetCount > 0) {
+                                if (strings.langCode == "en") "Adding (${p.newlyAddedCount}/${p.targetCount})"
+                                else "Mengambil (${p.newlyAddedCount}/${p.targetCount})"
+                            } else {
+                                strings.syncingLabel
+                            }
+                        } else {
+                            strings.reloadButton
+                        },
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onPrimary
+                    )
+                }
             }
         }
     }

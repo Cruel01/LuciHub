@@ -516,13 +516,24 @@ fun FloatingBottomNavBar(
     currentRoute: ScreenRoute,
     onNavigate: (ScreenRoute) -> Unit,
     modifier: Modifier = Modifier,
-    selectedTabFraction: Float? = null
+    selectedTabFraction: Float? = null,
+    selectedTabFractionProvider: (() -> Float)? = null
 ) {
     val strings = LocalAppStrings.current
     val reduceMotion = LocalReduceMotion.current
     val haptics = rememberIosHaptic()
-    val selectedIndex = navTabs.indexOfFirst { currentRoute::class == it.route::class }.coerceAtLeast(0)
-    val clampedFraction = selectedTabFraction?.coerceIn(0f, (navTabs.size - 1).toFloat())
+    val maxIndex = (navTabs.size - 1).toFloat()
+    val selectedIndex by remember(currentRoute, selectedTabFraction, selectedTabFractionProvider) {
+        androidx.compose.runtime.derivedStateOf {
+            when {
+                selectedTabFractionProvider != null ->
+                    kotlin.math.round(selectedTabFractionProvider().coerceIn(0f, maxIndex)).toInt()
+                selectedTabFraction != null ->
+                    kotlin.math.round(selectedTabFraction.coerceIn(0f, maxIndex)).toInt()
+                else -> navTabs.indexOfFirst { currentRoute::class == it.route::class }.coerceAtLeast(0)
+            }
+        }
+    }
 
     Box(
         modifier = modifier
@@ -554,11 +565,6 @@ fun FloatingBottomNavBar(
                     animationSpec = MotionTokens.adaptiveSpring(reduceMotion),
                     label = "floatingNavPillX"
                 )
-                val indicatorOffsetPx = if (clampedFraction != null) {
-                    clampedFraction * tabWidthPx
-                } else {
-                    animatedOffsetPx
-                }
 
                 Box(
                     modifier = Modifier
@@ -566,9 +572,21 @@ fun FloatingBottomNavBar(
                         .height(IntrinsicSize.Min)
                 ) {
                     // Sliding capsule pill indicator with LuciHub teal-to-fox-orange soft tint
+                    // Reading pager offset inside graphicsLayer keeps drag frames out of composition
                     Box(
                         modifier = Modifier
-                            .graphicsLayer { translationX = indicatorOffsetPx }
+                            .graphicsLayer {
+                                val rawFraction = when {
+                                    selectedTabFractionProvider != null -> selectedTabFractionProvider()
+                                    selectedTabFraction != null -> selectedTabFraction
+                                    else -> null
+                                }
+                                translationX = if (rawFraction != null) {
+                                    rawFraction.coerceIn(0f, maxIndex) * tabWidthPx
+                                } else {
+                                    animatedOffsetPx
+                                }
+                            }
                             .width(tabWidth)
                             .fillMaxHeight()
                             .padding(horizontal = 2.dp)
@@ -582,11 +600,7 @@ fun FloatingBottomNavBar(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         navTabs.forEachIndexed { tabIndex, tab ->
-                            val selected = if (clampedFraction != null) {
-                                kotlin.math.round(clampedFraction).toInt() == tabIndex
-                            } else {
-                                currentRoute::class == tab.route::class
-                            }
+                            val selected = selectedIndex == tabIndex
                             val interactionSource = remember { MutableInteractionSource() }
                             val contentColor by animateColorAsState(
                                 targetValue = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,

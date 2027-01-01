@@ -72,10 +72,10 @@ fun OpeningTransitionOverlay(
         if (!reduceMotion) {
             entranceProgress.animateTo(
                 targetValue = 1f,
-                animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing)
+                animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing)
             )
         }
-        delay(if (reduceMotion) 250L else 650L)
+        delay(if (reduceMotion) 120L else 280L)
         onComplete()
     }
 

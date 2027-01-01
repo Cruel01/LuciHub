@@ -190,6 +190,43 @@ object NetworkImageLoader {
         chain.proceed(builder.build())
     }
 
+    private val cdnCooldownUntilByHost = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    internal fun clearCdnCooldownsForTest() {
+        cdnCooldownUntilByHost.clear()
+    }
+
+    internal fun buildCdnCooldownInterceptor(): okhttp3.Interceptor = okhttp3.Interceptor { chain ->
+        val req = chain.request()
+        val host = req.url.host.lowercase()
+        val now = System.currentTimeMillis()
+        val cooldownUntil = cdnCooldownUntilByHost[host]
+        if (cooldownUntil != null) {
+            if (cooldownUntil > now) {
+                val waitSec = ((cooldownUntil - now) / 1000L).coerceAtLeast(1L)
+                throw java.io.IOException("CDN sedang dibatasi sementara (HTTP 429). Coba lagi dalam ${waitSec}d.")
+            } else {
+                cdnCooldownUntilByHost.remove(host, cooldownUntil)
+            }
+        }
+        val response = chain.proceed(req)
+        if (response.code == 429) {
+            val waitMs = com.example.data.network.MangaDexRateLimiter.parseRetryAfterMs(
+                retryAfterHeader = response.header("Retry-After"),
+                xRateLimitRetryAfter = response.header("X-RateLimit-Retry-After"),
+                nowMs = System.currentTimeMillis()
+            )
+            cdnCooldownUntilByHost.merge(host, System.currentTimeMillis() + waitMs) { old, new -> maxOf(old, new) }
+            com.example.data.network.MangaDexRateLimiter.recordRateLimit429(
+                scope = com.example.data.network.MangaDexRateLimitScope.CDN_HOST,
+                retryAfterHeader = response.header("Retry-After"),
+                xRateLimitRetryAfter = response.header("X-RateLimit-Retry-After"),
+                cdnHost = host
+            )
+        }
+        response
+    }
+
     fun buildImageLoader(context: Context): ImageLoader {
         val okHttpClient = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
@@ -197,6 +234,7 @@ object NetworkImageLoader {
             .callTimeout(45, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
+            .addInterceptor(buildCdnCooldownInterceptor())
             .addInterceptor(buildHeaderInterceptor())
             .build()
 

@@ -6,6 +6,8 @@
     <color name="lucielle_crimson">#FFA93D38</color>
     <color name="lucielle_cream">#FFF1E1C8</color>
     <color name="lucielle_charcoal">#FF2B2324</color>
+    <color name="lucielle_paper">#FFFFFCF7</color>
+    <color name="lucielle_velvet">#FF19171A</color>
     <color name="black">#FF000000</color>
     <color name="white">#FFFFFFFF</color>
 </resources>

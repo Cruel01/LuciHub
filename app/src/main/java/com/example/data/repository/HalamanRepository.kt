@@ -1145,6 +1145,11 @@ class HalamanRepository(
         )
     }
 
+    fun cancelSmartSearchCalls() {
+        if (isGuest) guestLocal.cancelSmartSearchCalls()
+        else fetcher.cancelSmartSearchCalls()
+    }
+
     suspend fun searchAcrossAllDefaultSources(
         sources: List<ManhwaSource>,
         query: String,

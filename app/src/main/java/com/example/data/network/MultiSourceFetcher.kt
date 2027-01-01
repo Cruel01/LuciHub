@@ -172,6 +172,41 @@ class MultiSourceFetcher(
     private val webViewCooldownMs: Long = 8_000L
 ) {
     private val lastWebViewCallByKey = ConcurrentHashMap<String, Long>()
+    private val smartSearchCalls = ConcurrentHashMap.newKeySet<okhttp3.Call>()
+    private val mangaDexClient: OkHttpClient by lazy {
+        client.newBuilder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(14, TimeUnit.SECONDS)
+            .callTimeout(18, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(false)
+            .build()
+    }
+
+    /**
+     * Cancels all currently running or queued Smart Search OkHttp calls immediately
+     * so obsolete queries do not keep burning bandwidth, CPU, or radio power.
+     */
+    fun cancelSmartSearchCalls() {
+        val iterator = smartSearchCalls.iterator()
+        while (iterator.hasNext()) {
+            val call = iterator.next()
+            iterator.remove()
+            runCatching { call.cancel() }
+        }
+    }
+
+    private fun isMangaDexUrl(url: String): Boolean =
+        url.contains("mangadex.org", ignoreCase = true)
+
+    private fun recordMangaDex429IfNeeded(url: String, code: Int, response: okhttp3.Response) {
+        if (code == 429 && isMangaDexUrl(url)) {
+            MangaDexRateLimiter.recordRateLimit429(
+                scope = MangaDexRateLimiter.inferScopeFromUrl(url),
+                retryAfterHeader = response.header("Retry-After"),
+                xRateLimitRetryAfter = response.header("X-RateLimit-Retry-After")
+            )
+        }
+    }
 
     private fun webViewHostOf(url: String): String =
         runCatching { URI(url).host.orEmpty().lowercase().removePrefix("www.") }.getOrDefault(url.lowercase())
@@ -193,6 +228,7 @@ class MultiSourceFetcher(
 
     private val userAgent =
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+    private val mangaDexUserAgent = "LuciHub/1.0 (Android)"
 
     private fun normalizeBaseUrl(rawUrl: String): String {
         val trimmed = rawUrl.trim().trimEnd('/')
@@ -225,7 +261,10 @@ class MultiSourceFetcher(
         val body: String,
         val finalUrl: String,
         val cfMitigated: String = "",
-        val totalPagesHeader: Int? = null
+        val totalPagesHeader: Int? = null,
+        val requestId: String = "",
+        val retryAfter: String = "",
+        val xRateLimitRetryAfter: String = ""
     )
 
     private fun executeGet(
@@ -235,18 +274,22 @@ class MultiSourceFetcher(
         strictPaginationSource: ManhwaSource? = null,
         allowedFetchHosts: Set<String> = emptySet(),
         trustedCredentialHosts: Set<String> = emptySet(),
-        onRedirect: ((String) -> Unit)? = null
+        onRedirect: ((String) -> Unit)? = null,
+        trackAsSmartSearch: Boolean = false
     ): HttpResponseSnapshot {
         val acceptHeader = if (preferJson) {
             "application/json, text/plain, */*"
         } else {
             "text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8,*/*;q=0.7"
         }
+        val isMd = isMangaDexUrl(url)
+        val effectiveClient = if (isMd) mangaDexClient else client
+        val effectiveUa = if (isMd) mangaDexUserAgent else userAgent
 
         if (strictPaginationSource == null) {
             val builder = Request.Builder()
                 .url(url)
-                .header("User-Agent", userAgent)
+                .header("User-Agent", effectiveUa)
                 .header("Accept", acceptHeader)
                 .header("Accept-Language", "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7")
             if (!referer.isNullOrBlank()) {
@@ -254,25 +297,36 @@ class MultiSourceFetcher(
                 builder.header("Referer", "$cleanRef/")
                 builder.header("Origin", cleanRef)
             }
-            if (!url.contains("mangadex.org", ignoreCase = true)) {
+            if (!isMd) {
                 val cookieHeader = cookieProvider(url).trim()
                 if (cookieHeader.isNotBlank()) {
                     builder.header("Cookie", cookieHeader)
                 }
             }
-            client.newCall(builder.build()).execute().use { response ->
-                val contentType = response.header("Content-Type").orEmpty()
-                val cfMitigated = response.header("cf-mitigated").orEmpty()
-                val totalPages = response.header("X-WP-TotalPages")?.toIntOrNull()
-                val body = response.body?.string().orEmpty()
-                return HttpResponseSnapshot(
-                    code = response.code,
-                    contentType = contentType,
-                    body = body,
-                    finalUrl = response.request.url.toString(),
-                    cfMitigated = cfMitigated,
-                    totalPagesHeader = totalPages
-                )
+            val call = effectiveClient.newCall(builder.build())
+            if (trackAsSmartSearch) smartSearchCalls.add(call)
+            return try {
+                call.execute().use { response ->
+                    recordMangaDex429IfNeeded(url, response.code, response)
+                    val contentType = response.header("Content-Type").orEmpty()
+                    val cfMitigated = response.header("cf-mitigated").orEmpty()
+                    val totalPages = response.header("X-WP-TotalPages")?.toIntOrNull()
+                    val reqId = response.header("X-Request-ID").orEmpty().take(64)
+                    val body = response.body?.string().orEmpty()
+                    HttpResponseSnapshot(
+                        code = response.code,
+                        contentType = contentType,
+                        body = body,
+                        finalUrl = response.request.url.toString(),
+                        cfMitigated = cfMitigated,
+                        totalPagesHeader = totalPages,
+                        requestId = reqId,
+                        retryAfter = response.header("Retry-After").orEmpty(),
+                        xRateLimitRetryAfter = response.header("X-RateLimit-Retry-After").orEmpty()
+                    )
+                }
+            } finally {
+                if (trackAsSmartSearch) smartSearchCalls.remove(call)
             }
         }
 
@@ -285,9 +339,10 @@ class MultiSourceFetcher(
         if (initialCheck is ValidatedPaginationUrl.Rejected) {
             throw SecurityException(initialCheck.reason)
         }
-        val noRedirectClient = client.newBuilder().followRedirects(false).followSslRedirects(false).build()
+        val noRedirectClient = effectiveClient.newBuilder().followRedirects(false).followSslRedirects(false).build()
         var currentUrl = (initialCheck as ValidatedPaginationUrl.Valid).normalizedUrl
         for (hop in 0..5) {
+            val isHopMd = isMangaDexUrl(currentUrl)
             val isTrustedHost = PaginationUrlValidator.isTrustedOriginForCredentials(
                 targetUrl = currentUrl,
                 source = strictPaginationSource,
@@ -295,7 +350,7 @@ class MultiSourceFetcher(
             )
             val builder = Request.Builder()
                 .url(currentUrl)
-                .header("User-Agent", userAgent)
+                .header("User-Agent", if (isHopMd) mangaDexUserAgent else userAgent)
                 .header("Accept", acceptHeader)
                 .header("Accept-Language", "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7")
             if (isTrustedHost && !referer.isNullOrBlank()) {
@@ -303,40 +358,51 @@ class MultiSourceFetcher(
                 builder.header("Referer", "$cleanRef/")
                 builder.header("Origin", cleanRef)
             }
-            if (isTrustedHost && !currentUrl.contains("mangadex.org", ignoreCase = true)) {
+            if (isTrustedHost && !isHopMd) {
                 val cookieHeader = cookieProvider(currentUrl).trim()
                 if (cookieHeader.isNotBlank()) {
                     builder.header("Cookie", cookieHeader)
                 }
             }
-            noRedirectClient.newCall(builder.build()).execute().use { response ->
-                val location = response.header("Location")?.trim().orEmpty()
-                if (response.isRedirect && location.isNotBlank()) {
-                    val resolvedRedirect = runCatching { URI(currentUrl).resolve(location).toASCIIString() }.getOrDefault(location)
-                    onRedirect?.invoke(resolvedRedirect)
-                    val redirectCheck = PaginationUrlValidator.validate(
-                        rawUrl = resolvedRedirect,
-                        source = strictPaginationSource,
-                        allowedFetchHosts = allowedFetchHosts
-                    )
-                    if (redirectCheck is ValidatedPaginationUrl.Rejected) {
-                        throw SecurityException("Redirect ditolak: ${redirectCheck.reason}")
+            val call = noRedirectClient.newCall(builder.build())
+            if (trackAsSmartSearch) smartSearchCalls.add(call)
+            try {
+                call.execute().use { response ->
+                    recordMangaDex429IfNeeded(currentUrl, response.code, response)
+                    val location = response.header("Location")?.trim().orEmpty()
+                    if (response.isRedirect && location.isNotBlank()) {
+                        val resolvedRedirect = runCatching { URI(currentUrl).resolve(location).toASCIIString() }.getOrDefault(location)
+                        onRedirect?.invoke(resolvedRedirect)
+                        val redirectCheck = PaginationUrlValidator.validate(
+                            rawUrl = resolvedRedirect,
+                            source = strictPaginationSource,
+                            allowedFetchHosts = allowedFetchHosts
+                        )
+                        if (redirectCheck is ValidatedPaginationUrl.Rejected) {
+                            throw SecurityException("Redirect ditolak: ${redirectCheck.reason}")
+                        }
+                        currentUrl = (redirectCheck as ValidatedPaginationUrl.Valid).normalizedUrl
+                    } else {
+                        val contentType = response.header("Content-Type").orEmpty()
+                        val cfMitigated = response.header("cf-mitigated").orEmpty()
+                        val totalPages = response.header("X-WP-TotalPages")?.toIntOrNull()
+                        val reqId = response.header("X-Request-ID").orEmpty().take(64)
+                        val body = response.body?.string().orEmpty()
+                        return HttpResponseSnapshot(
+                            code = response.code,
+                            contentType = contentType,
+                            body = body,
+                            finalUrl = response.request.url.toString(),
+                            cfMitigated = cfMitigated,
+                            totalPagesHeader = totalPages,
+                            requestId = reqId,
+                            retryAfter = response.header("Retry-After").orEmpty(),
+                            xRateLimitRetryAfter = response.header("X-RateLimit-Retry-After").orEmpty()
+                        )
                     }
-                    currentUrl = (redirectCheck as ValidatedPaginationUrl.Valid).normalizedUrl
-                } else {
-                    val contentType = response.header("Content-Type").orEmpty()
-                    val cfMitigated = response.header("cf-mitigated").orEmpty()
-                    val totalPages = response.header("X-WP-TotalPages")?.toIntOrNull()
-                    val body = response.body?.string().orEmpty()
-                    return HttpResponseSnapshot(
-                        code = response.code,
-                        contentType = contentType,
-                        body = body,
-                        finalUrl = response.request.url.toString(),
-                        cfMitigated = cfMitigated,
-                        totalPagesHeader = totalPages
-                    )
                 }
+            } finally {
+                if (trackAsSmartSearch) smartSearchCalls.remove(call)
             }
         }
         throw SecurityException("Terlalu banyak redirect paginasi")
@@ -2002,14 +2068,17 @@ class MultiSourceFetcher(
                 val attempt = FetchDiagnosticSanitizer.sanitizeAttempt(
                     FetchAttemptDiagnostic(
                         strategyName = "mangadex_api_offset",
-                        requestedUrl = validUrl,
-                        finalUrl = resp.finalUrl,
-                        redirectUrl = redirectSeen,
+                        requestedUrl = MangaDexRateLimiter.sanitizeDiagnosticUrl(validUrl),
+                        finalUrl = MangaDexRateLimiter.sanitizeDiagnosticUrl(resp.finalUrl),
+                        redirectUrl = MangaDexRateLimiter.sanitizeDiagnosticUrl(redirectSeen),
                         httpCode = resp.code,
                         contentType = resp.contentType,
                         failureCategory = cat,
                         verifierDecision = "STOP_ERROR",
-                        reason = "HTTP ${resp.code}",
+                        reason = buildString {
+                            append("HTTP ${resp.code}")
+                            if (resp.requestId.isNotBlank()) append(" [ReqID:${resp.requestId}]")
+                        },
                         responseSnippet = cls.snippet,
                         durationMs = duration,
                         logicalPageIndex = request.logicalPageIndex
@@ -2022,11 +2091,11 @@ class MultiSourceFetcher(
                     errorMessage = when (cat) {
                         FetchFailureCategory.CLOUDFLARE_CHALLENGE -> "MangaDex sedang dilindungi verifikasi browser."
                         FetchFailureCategory.RATE_LIMITED_429 -> "Rate limit MangaDex (HTTP 429). Berhenti otomatis tanpa retry."
-                        FetchFailureCategory.ACCESS_DENIED_403 -> "MangaDex tidak dapat diakses (HTTP 403)."
+                        FetchFailureCategory.ACCESS_DENIED_403 -> "MangaDex menolak permintaan (HTTP 403)."
                         else -> "HTTP ${resp.code} dari MangaDex API."
                     },
                     httpCode = resp.code,
-                    endpointUrl = FetchDiagnosticSanitizer.sanitizeUrl(resp.finalUrl),
+                    endpointUrl = MangaDexRateLimiter.sanitizeDiagnosticUrl(resp.finalUrl),
                     finalUrl = FetchDiagnosticSanitizer.sanitizeUrl(resp.finalUrl),
                     contentType = resp.contentType,
                     responseSnippet = FetchDiagnosticSanitizer.sanitizeText(cls.snippet),
@@ -2496,7 +2565,7 @@ class MultiSourceFetcher(
                     }
                 }
             }
-            val resp = executeGet(attemptedUrl, preferJson = true, strictPaginationSource = source)
+            val resp = executeGet(attemptedUrl, preferJson = true, strictPaginationSource = source, trackAsSmartSearch = query.isNotBlank())
             val cls = classifyHttpResponse(resp.code, resp.body, resp.contentType, resp.cfMitigated, resp.finalUrl)
             val trimmed = resp.body.trimStart()
             val isEdgeChallenge = resp.finalUrl.contains("/edge/challenge", ignoreCase = true) ||
@@ -2790,7 +2859,7 @@ class MultiSourceFetcher(
 
             for (apiUrl in apiUrls) {
                 try {
-                    val resp = executeGet(apiUrl, preferJson = true, referer = cleanBase, strictPaginationSource = source)
+                    val resp = executeGet(apiUrl, preferJson = true, referer = cleanBase, strictPaginationSource = source, trackAsSmartSearch = query.isNotBlank())
                     val cls = classifyHttpResponse(resp.code, resp.body, resp.contentType, resp.cfMitigated, resp.finalUrl)
                     lastCode = resp.code
                     lastUrl = resp.finalUrl
@@ -3117,7 +3186,7 @@ class MultiSourceFetcher(
                     else -> "$apiBase?series_type=Comic&perPage=$perPage&page=$page&order=desc&orderBy=latest$qSuffix"
                 }
                 try {
-                    val resp = executeGet(url, preferJson = true, referer = cleanBase, strictPaginationSource = source)
+                    val resp = executeGet(url, preferJson = true, referer = cleanBase, strictPaginationSource = source, trackAsSmartSearch = query.isNotBlank())
                     val cls = classifyHttpResponse(resp.code, resp.body, resp.contentType, resp.cfMitigated, resp.finalUrl)
                     lastCode = resp.code
                     lastUrl = resp.finalUrl
@@ -3435,7 +3504,7 @@ class MultiSourceFetcher(
                     }
                 }
                 try {
-                    val resp = executeGet(url, preferJson = true, referer = cleanBase, strictPaginationSource = source)
+                    val resp = executeGet(url, preferJson = true, referer = cleanBase, strictPaginationSource = source, trackAsSmartSearch = query.isNotBlank())
                     val cls = classifyHttpResponse(resp.code, resp.body, resp.contentType, resp.cfMitigated, resp.finalUrl)
                     lastCode = resp.code
                     lastUrl = resp.finalUrl
@@ -4970,7 +5039,7 @@ class MultiSourceFetcher(
     suspend fun fetchMangaDexChapterPages(chapterId: String): List<ChapterPage> = withContext(Dispatchers.IO) {
         if (chapterId.isBlank()) return@withContext emptyList()
         try {
-            MangaDexRateLimiter.awaitPermit()
+            MangaDexRateLimiter.awaitPermit(MangaDexEndpoint.AT_HOME)
             val resp = executeGet("https://api.mangadex.org/at-home/server/$chapterId", preferJson = true)
             val trimmed = resp.body.trimStart()
             if (resp.finalUrl.contains("/edge/challenge", ignoreCase = true) ||

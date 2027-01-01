@@ -1116,7 +1116,7 @@ class SiteCatalogHandlersAndCheckpointTest {
         MangaDexRateLimiter.awaitPermit()
         fakeNow += 50L
         MangaDexRateLimiter.awaitPermit()
-        assertEquals(listOf(160L), recordedDelays)
+        assertEquals(listOf(200L), recordedDelays)
     }
 
     // #29 Regresi AdonisJS next_page_url="/?page=2" & fallback saat NextUrl mengembalikan HTML HTTP 200

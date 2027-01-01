@@ -655,6 +655,10 @@ class GuestLocalRepository(
         )
     }
 
+    fun cancelSmartSearchCalls() {
+        fetcher.cancelSmartSearchCalls()
+    }
+
     suspend fun searchAcrossAllDefaultSources(
         sources: List<ManhwaSource>,
         query: String,

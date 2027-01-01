@@ -446,15 +446,22 @@ fun HomeScreen(
                         .padding(horizontal = 18.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
+                    val genreCountsByName = remember(state.library) {
+                        val counts = HashMap<String, Int>()
+                        for (tile in homeGenreTiles) {
+                            counts[tile.name] = state.library.count { item ->
+                                item.effectiveGenres().any { it.equals(tile.name, ignoreCase = true) }
+                            }
+                        }
+                        counts
+                    }
                     homeGenreTiles.chunked(3).forEach { rowTiles ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             rowTiles.forEach { tile ->
-                                val count = state.library.count { item ->
-                                    item.effectiveGenres().any { it.equals(tile.name, ignoreCase = true) }
-                                }
+                                val count = genreCountsByName[tile.name] ?: 0
                                 val tileInteraction = remember { MutableInteractionSource() }
                                 val haptics = rememberIosHaptic()
                                 val g = com.example.ui.theme.LuciHubTheme.gradients
@@ -692,7 +699,9 @@ private fun LatestUpdateStoreCard(
                 Text(
                     text = "$sourceName · ${formatRelativeTime(updatedMs, langCode)}",
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
                 if (recentChapters.isNotEmpty()) {

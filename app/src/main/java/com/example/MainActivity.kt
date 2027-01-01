@@ -4,6 +4,7 @@ import android.app.Application
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.ReportDrawnWhen
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -278,8 +279,13 @@ private fun HalamanAuthenticatedApp(
     }
 
     val currentTabRoute = tabRoutes[pagerState.currentPage.coerceIn(0, tabRoutes.lastIndex)]
-    val tabFraction = (pagerState.currentPage + pagerState.currentPageOffsetFraction)
-        .coerceIn(0f, tabRoutes.lastIndex.toFloat())
+    val tabFractionProvider = remember(pagerState, tabRoutes) {
+        {
+            (pagerState.currentPage + pagerState.currentPageOffsetFraction)
+                .coerceIn(0f, tabRoutes.lastIndex.toFloat())
+        }
+    }
+    ReportDrawnWhen { !showOpeningOverlay || state.sources.isNotEmpty() }
 
     HalamanTheme(darkTheme = isDarkNow) {
         CompositionLocalProvider(
@@ -564,7 +570,7 @@ private fun HalamanAuthenticatedApp(
                         ) {
                             FloatingBottomNavBar(
                                 currentRoute = currentTabRoute,
-                                selectedTabFraction = tabFraction,
+                                selectedTabFractionProvider = tabFractionProvider,
                                 onNavigate = navigateToTab
                             )
                         }

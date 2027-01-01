@@ -496,6 +496,7 @@ class HalamanViewModel(
         val prevEnrich = metadataEnrichmentJob
         metadataEnrichmentJob = null
         prevEnrich?.cancel()
+        repository.cancelSmartSearchCalls()
         _isSearchingGlobal.value = false
         if (clearResults) {
             _smartSearchHasSearched.value = false

@@ -1230,6 +1230,43 @@ data class SmartSearchUiState(
     val errorMessage: String? = null
 )
 
+data class SmartSearchDerivedCounts(
+    val localUniqueTitleCount: Int = 0,
+    val onlineUniqueTitleCount: Int = 0,
+    val onlineTitleSourcePairCount: Int = 0,
+    val onlineDistinctSourceCount: Int = 0,
+    val activeSourceCount: Int = 0,
+    val isAnySourceActive: Boolean = false
+)
+
+fun computeSmartSearchDerivedCounts(
+    localUniqueTitleCount: Int,
+    onlineGroups: List<SmartSearchGroup>,
+    sourceStatuses: List<SmartSearchSourceStatus>
+): SmartSearchDerivedCounts {
+    val distinctSources = HashSet<String>()
+    var pairCount = 0
+    for (group in onlineGroups) {
+        val seenInGroup = HashSet<String>()
+        for (candidate in group.candidates) {
+            val srcKey = candidate.sourceId.ifBlank { candidate.sourceName }.lowercase()
+            if (srcKey.isNotBlank() && seenInGroup.add(srcKey)) {
+                pairCount++
+                distinctSources.add(srcKey)
+            }
+        }
+    }
+    val activeCount = sourceStatuses.count { it.statusCode == SmartSearchSourceStatusCode.LOADING }
+    return SmartSearchDerivedCounts(
+        localUniqueTitleCount = localUniqueTitleCount.coerceAtLeast(0),
+        onlineUniqueTitleCount = onlineGroups.size,
+        onlineTitleSourcePairCount = pairCount,
+        onlineDistinctSourceCount = distinctSources.size,
+        activeSourceCount = activeCount,
+        isAnySourceActive = activeCount > 0
+    )
+}
+
 data class SourceDiagnosticProbeResult(
     val sourceId: String,
     val sourceName: String,

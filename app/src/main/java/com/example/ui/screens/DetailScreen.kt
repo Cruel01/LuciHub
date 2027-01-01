@@ -1757,6 +1757,13 @@ private fun SmartPaginationBar(
             }
 
             // Direct page jump box
+            val jumpKeyboardController = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
+            val jumpFocusManager = androidx.compose.ui.platform.LocalFocusManager.current
+            val submitJumpAndHideKeyboard: () -> Unit = {
+                jumpFocusManager.clearFocus()
+                jumpKeyboardController?.hide()
+                onJumpSubmit()
+            }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1773,13 +1780,13 @@ private fun SmartPaginationBar(
                         keyboardType = KeyboardType.Number,
                         imeAction = ImeAction.Go
                     ),
-                    keyboardActions = KeyboardActions(onGo = { onJumpSubmit() }),
+                    keyboardActions = KeyboardActions(onGo = { submitJumpAndHideKeyboard() }),
                     modifier = Modifier
                         .width(120.dp)
                         .testTag("pagination_jump_input")
                 )
                 Button(
-                    onClick = onJumpSubmit,
+                    onClick = submitJumpAndHideKeyboard,
                     shape = RoundedCornerShape(50.dp),
                     modifier = Modifier
                         .height(48.dp)

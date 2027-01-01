@@ -173,12 +173,80 @@ object SmartSearchCoordinator {
     }
     }
 
-    fun buildRankedGroups(candidates: List<SmartSearchCandidate>): List<SmartSearchGroup> =
-        candidates
-            .filter { it.normalizedKey.isNotBlank() }
-            .groupBy { it.normalizedKey }
-            .map { (key, list) ->
-                val uniqueBySource = list
+    private fun normalizeAuthorToken(raw: String): String {
+        val cleaned = raw.lowercase().replace(Regex("[^a-z0-9]+"), " ").trim()
+        return if (cleaned in setOf("", "unknown", "n a", "na", "anon", "anonymous")) "" else cleaned
+    }
+
+    private fun authorsCompatible(a: String, b: String): Boolean {
+        val na = normalizeAuthorToken(a)
+        val nb = normalizeAuthorToken(b)
+        if (na.isEmpty() || nb.isEmpty()) return true
+        if (na == nb || na.contains(nb) || nb.contains(na)) return true
+        val ta = na.split(' ').filter { it.length >= 3 }.toSet()
+        val tb = nb.split(' ').filter { it.length >= 3 }.toSet()
+        return ta.isNotEmpty() && tb.isNotEmpty() && ta.intersect(tb).isNotEmpty()
+    }
+
+    private fun candidateAliasKeys(c: SmartSearchCandidate): Set<String> {
+        val keys = LinkedHashSet<String>()
+        if (c.normalizedKey.isNotBlank()) keys.add(c.normalizedKey)
+        val titleNorm = normalizeTitleKey(c.title)
+        if (titleNorm.isNotBlank()) keys.add(titleNorm)
+        for (alt in c.altTitles) {
+            val k = normalizeTitleKey(alt)
+            if (k.length >= 3) keys.add(k)
+        }
+        return keys
+    }
+
+    fun buildRankedGroups(candidates: List<SmartSearchCandidate>): List<SmartSearchGroup> {
+        val valid = candidates.filter { it.normalizedKey.isNotBlank() }
+        if (valid.isEmpty()) return emptyList()
+
+        data class CompositeCluster(
+            val primaryKey: String,
+            val allKeys: MutableSet<String>,
+            val members: MutableList<SmartSearchCandidate>,
+            val sourceIds: MutableSet<String>
+        )
+
+        val clusters = mutableListOf<CompositeCluster>()
+        val ordered = valid.sortedByDescending { it.matchScore }
+
+        for (candidate in ordered) {
+            val cKeys = candidateAliasKeys(candidate)
+            val srcKey = candidate.sourceId.ifBlank { candidate.sourceName }.lowercase()
+
+            val targetCluster = clusters.firstOrNull { cluster ->
+                val sharesExactTitle = candidate.normalizedKey == cluster.primaryKey
+                val sharesAliasAcrossSources = srcKey !in cluster.sourceIds && cKeys.any { it in cluster.allKeys }
+                if (!sharesExactTitle && !sharesAliasAcrossSources) return@firstOrNull false
+                val authorOk = cluster.members.all { existing ->
+                    authorsCompatible(existing.author, candidate.author)
+                }
+                authorOk
+            }
+
+            if (targetCluster != null) {
+                targetCluster.members.add(candidate)
+                targetCluster.allKeys.addAll(cKeys)
+                if (srcKey.isNotBlank()) targetCluster.sourceIds.add(srcKey)
+            } else {
+                clusters.add(
+                    CompositeCluster(
+                        primaryKey = candidate.normalizedKey,
+                        allKeys = cKeys.toMutableSet(),
+                        members = mutableListOf(candidate),
+                        sourceIds = if (srcKey.isNotBlank()) mutableSetOf(srcKey) else mutableSetOf()
+                    )
+                )
+            }
+        }
+
+        return clusters
+            .map { cluster ->
+                val uniqueBySource = cluster.members
                     .sortedByDescending { it.matchScore }
                     .distinctBy { it.sourceName.lowercase() }
                     .sortedWith(
@@ -199,10 +267,10 @@ object SmartSearchCoordinator {
                 val genres = representative.rawTags.distinct().take(4)
                 val mergedAlts = TitleMatchHelper.mergeAltTitles(
                     representative.title,
-                    representative.altTitles
+                    cluster.members.flatMap { listOf(it.title) + it.altTitles }
                 )
                 SmartSearchGroup(
-                    normalizedKey = key,
+                    normalizedKey = cluster.primaryKey,
                     displayTitle = representative.title,
                     coverUrl = representative.coverUrl,
                     genres = genres,
@@ -222,6 +290,7 @@ object SmartSearchCoordinator {
                     .thenByDescending { it.candidates.size }
             )
             .take(24)
+    }
 
     fun searchProgressive(
         fetcher: MultiSourceFetcher,

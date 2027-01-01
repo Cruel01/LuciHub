@@ -75,6 +75,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -114,6 +116,8 @@ fun CatalogBrowseScreen(
     val strings = LocalAppStrings.current
     val isEn = strings.langCode == "en"
     val filter = browseState.filter
+    val browseKeyboardController = LocalSoftwareKeyboardController.current
+    val browseFocusManager = LocalFocusManager.current
 
     var queryDraft by remember(filter.query) { mutableStateOf(filter.query) }
     var showFilterSheet by remember { mutableStateOf(false) }
@@ -220,14 +224,22 @@ fun CatalogBrowseScreen(
                                 shape = RoundedCornerShape(50.dp),
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                                 keyboardActions = KeyboardActions(
-                                    onSearch = { onUpdateFilter(filter.copy(query = queryDraft.trim())) }
+                                    onSearch = {
+                                        browseFocusManager.clearFocus()
+                                        browseKeyboardController?.hide()
+                                        onUpdateFilter(filter.copy(query = queryDraft.trim()))
+                                    }
                                 ),
                                 modifier = Modifier
                                     .weight(1f)
                                     .testTag("browse_search_input")
                             )
                             Button(
-                                onClick = { onUpdateFilter(filter.copy(query = queryDraft.trim())) },
+                                onClick = {
+                                    browseFocusManager.clearFocus()
+                                    browseKeyboardController?.hide()
+                                    onUpdateFilter(filter.copy(query = queryDraft.trim()))
+                                },
                                 shape = RoundedCornerShape(50.dp),
                                 modifier = Modifier
                                     .heightIn(min = 48.dp)
