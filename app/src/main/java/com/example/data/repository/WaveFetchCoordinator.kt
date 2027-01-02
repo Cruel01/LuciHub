@@ -10,6 +10,7 @@ import com.example.data.model.FetchAttemptDiagnostic
 import com.example.data.model.FetchCursor
 import com.example.data.model.FetchDiagnosticSanitizer
 import com.example.data.model.FetchFailureCategory
+import com.example.data.model.FetchWaveTimingBreakdown
 import com.example.data.model.ManhwaItem
 import com.example.data.model.ManhwaSource
 import com.example.data.model.PageStatus
@@ -52,6 +53,37 @@ interface WavePaginationStore {
     suspend fun resetFingerprintHistory(sourceId: String? = null, targetGenre: String? = null)
     suspend fun upsertCandidateStates(records: List<SourceCandidateRecord>)
     suspend fun readCandidateStates(): Map<String, SourceCandidateRecord>
+
+    /**
+     * Commits candidate processing states and checkpoint `nextCandidateIndex` atomically
+     * when backed by a shared local transactional store (e.g., Room `@Transaction`).
+     */
+    suspend fun commitCandidateStatesAndCheckpoint(
+        records: List<SourceCandidateRecord>,
+        sourceId: String,
+        targetGenre: String,
+        nextCandidateIndex: Int,
+        checkpointStore: PendingPageCheckpointStore?
+    ) {
+        if (checkpointStore != null) {
+            checkpointStore.commitCandidateStatesAndIndex(
+                records = records,
+                sourceId = sourceId,
+                targetGenre = targetGenre,
+                nextCandidateIndex = nextCandidateIndex
+            )
+        } else {
+            this.checkpointStore?.commitCandidateStatesAndIndex(
+                records = records,
+                sourceId = sourceId,
+                targetGenre = targetGenre,
+                nextCandidateIndex = nextCandidateIndex
+            )
+        }
+        if (records.isNotEmpty()) {
+            upsertCandidateStates(records)
+        }
+    }
 }
 
 class InMemoryWavePaginationStore : WavePaginationStore {
@@ -141,6 +173,9 @@ class InMemoryWavePaginationStore : WavePaginationStore {
                 }
             }
         }
+        if (resetRejectedCandidates) {
+            checkpointStore.deleteRejectedCandidateStates(sourceId, targetGenre)
+        }
     }
 
     override suspend fun resetFingerprintHistory(sourceId: String?, targetGenre: String?) = mutex.withLock {
@@ -169,6 +204,25 @@ class InMemoryWavePaginationStore : WavePaginationStore {
     override suspend fun readCandidateStates(): Map<String, SourceCandidateRecord> = mutex.withLock {
         candidates.toMap()
     }
+
+    override suspend fun commitCandidateStatesAndCheckpoint(
+        records: List<SourceCandidateRecord>,
+        sourceId: String,
+        targetGenre: String,
+        nextCandidateIndex: Int,
+        checkpointStore: PendingPageCheckpointStore?
+    ) {
+        val targetCpStore = checkpointStore ?: this.checkpointStore
+        if (targetCpStore !== this.checkpointStore) {
+            targetCpStore.commitCandidateStatesAndIndex(records, sourceId, targetGenre, nextCandidateIndex)
+        }
+        mutex.withLock {
+            records.forEach { candidates[it.candidateKey] = it }
+            if (targetCpStore === this.checkpointStore) {
+                this.checkpointStore.commitCandidateStatesAndIndex(records, sourceId, targetGenre, nextCandidateIndex)
+            }
+        }
+    }
 }
 
 interface WaveLibraryPort {
@@ -178,6 +232,12 @@ interface WaveLibraryPort {
         draft: FetchedManhwaDraft,
         existing: ManhwaItem?
     ): ManhwaItem
+
+    suspend fun persistBatchDrafts(
+        items: List<Triple<String, FetchedManhwaDraft, ManhwaItem?>>
+    ): List<ManhwaItem> = items.map { (key, draft, existing) ->
+        persistSingleDraft(key, draft, existing)
+    }
 }
 
 /**
@@ -195,6 +255,7 @@ object WaveFetchCoordinator {
     const val MAX_ATTEMPTS_PER_LOGICAL_PAGE = SiteCatalogHandlerRegistry.MAX_ATTEMPTS_PER_LOGICAL_PAGE
     const val MAX_TOTAL_ATTEMPTS_PER_WAVE = SiteCatalogHandlerRegistry.MAX_TOTAL_ATTEMPTS_PER_WAVE
     const val DEFAULT_MAX_NEW_GROUPS = DEFAULT_WAVE_CAPACITY
+    const val DEFAULT_PERSISTENCE_BATCH_SIZE = 8
 
     private val commitMutex = Mutex()
 
@@ -247,7 +308,7 @@ object WaveFetchCoordinator {
         sources: List<ManhwaSource>,
         existingLibrary: List<ManhwaItem>,
         query: String = "",
-        preferredLang: String = "id",
+        preferredLang: String = "en",
         selectedSourceIds: Set<String>? = null,
         targetGenre: String = "",
         maxNewGroups: Int = DEFAULT_MAX_NEW_GROUPS,
@@ -296,6 +357,10 @@ object WaveFetchCoordinator {
         )
     }
 
+    /**
+     * Runs one single-source wave fetch.
+     * Note: [onProgress] fires at page and checkpoint boundaries rather than per-title persistence steps.
+     */
     suspend fun runWave(
         fetcher: MultiSourceFetcher,
         store: WavePaginationStore,
@@ -303,14 +368,23 @@ object WaveFetchCoordinator {
         activeSource: ManhwaSource,
         existingLibrary: List<ManhwaItem>,
         query: String = "",
-        preferredLang: String = "id",
+        preferredLang: String = "en",
         targetGenre: String = "",
         maxNewGroups: Int = DEFAULT_MAX_NEW_GROUPS,
         initialPageHint: Int? = null,
         validateReadableChapters: Boolean = false,
         onProgress: (WaveFetchProgress) -> Unit = {},
-        checkpointStore: PendingPageCheckpointStore? = null
+        checkpointStore: PendingPageCheckpointStore? = null,
+        persistenceBatchSize: Int = DEFAULT_PERSISTENCE_BATCH_SIZE
     ): Pair<BulkGetSummary, List<DuplicateGroup>> = commitMutex.withLock {
+        val isEn = !preferredLang.equals("id", ignoreCase = true)
+        val waveStartNs = System.nanoTime()
+        var totalHttpDurationNs = 0L
+        var totalParsingDurationNs = 0L
+        var totalQualityGateDurationNs = 0L
+        var totalPersistenceDurationNs = 0L
+        var totalCheckpointDurationNs = 0L
+        val effectiveBatchSize = persistenceBatchSize.coerceIn(1, 10)
         val safeQuota = maxNewGroups.coerceIn(1, DEFAULT_WAVE_CAPACITY)
         val genreNorm = CursorPairKey.normalizeGenre(targetGenre)
         val pairKey = CursorPairKey.encode(activeSource.id, targetGenre)
@@ -355,7 +429,9 @@ object WaveFetchCoordinator {
             return null
         }
 
-        val candidateStateMap = store.readCandidateStates().toMutableMap()
+        val candidateStateMap = (
+            store.readCandidateStates() + effectiveCheckpointStore?.readCandidateStates().orEmpty()
+        ).toMutableMap()
         val pairState = store.readPairCursorState(activeSource, targetGenre)
 
         var activeCursor: FetchCursor? = pairState.cursor ?: initialPageHint?.takeIf { it > 1 }?.let {
@@ -396,16 +472,88 @@ object WaveFetchCoordinator {
         var finalErrorDetail = ""
         var finalMessage = ""
 
-        // Shared Idempotent Candidate Processor over a checkpointed snapshot
+        data class StagedNewDraft(
+            val normKey: String,
+            val draft: FetchedManhwaDraft,
+            val candidateKey: String
+        )
+
+        // Shared Idempotent Candidate Processor over a checkpointed snapshot with atomic batch commits
         suspend fun drainCheckpoint(checkpoint: PendingPageCheckpoint): Pair<Boolean, String?> {
             var idx = checkpoint.nextCandidateIndex.coerceAtLeast(0)
+            var committedIdx = idx
             val pendingCandidateStates = mutableListOf<SourceCandidateRecord>()
-            suspend fun flushPendingCandidateStates() {
-                if (pendingCandidateStates.isNotEmpty()) {
-                    store.upsertCandidateStates(pendingCandidateStates.toList())
+            val stagedNewDrafts = mutableListOf<StagedNewDraft>()
+            val stagedNewKeys = linkedSetOf<String>()
+
+            suspend fun commitProgressAtomically(targetIndex: Int) {
+                val ckStartNs = System.nanoTime()
+                try {
+                    store.commitCandidateStatesAndCheckpoint(
+                        records = pendingCandidateStates.toList(),
+                        sourceId = activeSource.id,
+                        targetGenre = genreNorm,
+                        nextCandidateIndex = targetIndex,
+                        checkpointStore = effectiveCheckpointStore
+                    )
                     pendingCandidateStates.clear()
+                    committedIdx = targetIndex
+                } finally {
+                    totalCheckpointDurationNs += (System.nanoTime() - ckStartNs).coerceAtLeast(0L)
                 }
             }
+
+            suspend fun flushStagedBatch(targetIndex: Int): String? {
+                if (stagedNewDrafts.isEmpty()) {
+                    if (pendingCandidateStates.isNotEmpty() || targetIndex != committedIdx) {
+                        commitProgressAtomically(targetIndex)
+                    }
+                    return null
+                }
+                val batchPayload = stagedNewDrafts.map { Triple(it.normKey, it.draft, null as ManhwaItem?) }
+                val savedItems = try {
+                    val pStartNs = System.nanoTime()
+                    try {
+                        libraryPort.persistBatchDrafts(batchPayload)
+                    } finally {
+                        totalPersistenceDurationNs += (System.nanoTime() - pStartNs).coerceAtLeast(0L)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // Flush only prior completed state records; keep checkpoint index at committedIdx for safe replay
+                    if (pendingCandidateStates.isNotEmpty()) {
+                        runCatching { commitProgressAtomically(committedIdx) }
+                    }
+                    return e.localizedMessage ?: if (isEn) {
+                        "Failed to save titles to storage."
+                    } else {
+                        "Gagal menyimpan judul ke penyimpanan."
+                    }
+                }
+                stagedNewDrafts.forEachIndexed { batchIdx, staged ->
+                    val savedItem = savedItems.getOrNull(batchIdx) ?: return@forEachIndexed
+                    admittedNewGroupKeys.add(staged.normKey)
+                    indexExistingItem(savedItem)
+                    singlePersistedByKey[staged.normKey] = staged.draft to savedItem
+                    newlyAddedCount++
+                    itemsProcessedCount++
+                    val rec = SourceCandidateRecord(
+                        staged.candidateKey,
+                        activeSource.id,
+                        genreNorm,
+                        staged.normKey,
+                        CandidateProcessingState.ACCEPTED
+                    )
+                    pendingCandidateStates.add(rec)
+                    candidateStateMap[staged.candidateKey] = rec
+                }
+                stagedNewDrafts.clear()
+                stagedNewKeys.clear()
+                commitProgressAtomically(targetIndex)
+                return null
+            }
+
             while (idx < checkpoint.candidates.size) {
                 val draft = checkpoint.candidates[idx]
                 val normKey = draft.normalizedKey.ifBlank { normalizeTitleKey(draft.title) }
@@ -416,8 +564,16 @@ object WaveFetchCoordinator {
                 if (prevState == CandidateProcessingState.REJECTED) {
                     skippedExistingCount++
                     idx++
-                    effectiveCheckpointStore?.updateNextCandidateIndex(activeSource.id, genreNorm, idx)
+                    if (stagedNewDrafts.isEmpty() && idx - committedIdx >= effectiveBatchSize) {
+                        commitProgressAtomically(idx)
+                    }
                     continue
+                }
+
+                // If same title key is already queued in current uncommitted batch, commit batch first so duplicate merges cleanly
+                if (normKey in stagedNewKeys) {
+                    val err = flushStagedBatch(idx)
+                    if (err != null) return false to err
                 }
 
                 val existing = findExistingMatch(draft, normKey)
@@ -444,7 +600,9 @@ object WaveFetchCoordinator {
                     }
                     itemsProcessedCount++
                     idx++
-                    effectiveCheckpointStore?.updateNextCandidateIndex(activeSource.id, genreNorm, idx)
+                    if (stagedNewDrafts.isEmpty() && (pendingCandidateStates.size >= effectiveBatchSize || idx - committedIdx >= effectiveBatchSize)) {
+                        commitProgressAtomically(idx)
+                    }
                     continue
                 }
 
@@ -463,39 +621,32 @@ object WaveFetchCoordinator {
                     candidateStateMap[candidateKey] = rec
                     itemsProcessedCount++
                     idx++
-                    effectiveCheckpointStore?.updateNextCandidateIndex(activeSource.id, genreNorm, idx)
+                    if (stagedNewDrafts.isEmpty() && (pendingCandidateStates.size >= effectiveBatchSize || idx - committedIdx >= effectiveBatchSize)) {
+                        commitProgressAtomically(idx)
+                    }
                     continue
                 }
 
-                // Quota reached mid-page -> KEEP checkpoint at exact index `idx` so zero candidates are lost!
-                if (admittedNewGroupKeys.size >= safeQuota) {
-                    flushPendingCandidateStates()
+                // Quota reached mid-page -> commit completed batch & keep checkpoint at exact index `idx`!
+                if (admittedNewGroupKeys.size + stagedNewDrafts.size >= safeQuota) {
+                    val err = flushStagedBatch(idx)
+                    if (err != null) return false to err
                     hasPendingCheckpoint = true
-                    effectiveCheckpointStore?.updateNextCandidateIndex(activeSource.id, genreNorm, idx)
                     return true to null
                 }
 
-                try {
-                    val savedItem = libraryPort.persistSingleDraft(normKey, draft, existing = null)
-                    admittedNewGroupKeys.add(normKey)
-                    indexExistingItem(savedItem)
-                    singlePersistedByKey[normKey] = draft to savedItem
-                    newlyAddedCount++
-                    itemsProcessedCount++
-                    val rec = SourceCandidateRecord(candidateKey, activeSource.id, genreNorm, normKey, CandidateProcessingState.ACCEPTED)
-                    pendingCandidateStates.add(rec)
-                    candidateStateMap[candidateKey] = rec
-                    idx++
-                    effectiveCheckpointStore?.updateNextCandidateIndex(activeSource.id, genreNorm, idx)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    flushPendingCandidateStates()
-                    effectiveCheckpointStore?.updateNextCandidateIndex(activeSource.id, genreNorm, idx)
-                    return false to (e.localizedMessage ?: "Gagal menyimpan judul ke penyimpanan.")
+                stagedNewDrafts.add(StagedNewDraft(normKey, draft, candidateKey))
+                stagedNewKeys.add(normKey)
+                idx++
+                if (stagedNewDrafts.size >= effectiveBatchSize ||
+                    admittedNewGroupKeys.size + stagedNewDrafts.size >= safeQuota
+                ) {
+                    val err = flushStagedBatch(idx)
+                    if (err != null) return false to err
                 }
             }
-            flushPendingCandidateStates()
+            val tailErr = flushStagedBatch(idx)
+            if (tailErr != null) return false to tailErr
             return false to null
         }
 
@@ -506,7 +657,7 @@ object WaveFetchCoordinator {
                 WaveFetchProgress(
                     sourceId = activeSource.id,
                     sourceName = activeSource.name,
-                    currentPageLabel = "Hal. ${pendingCheckpoint.logicalPageIndex}",
+                    currentPageLabel = if (isEn) "Pg. ${pendingCheckpoint.logicalPageIndex}" else "Hal. ${pendingCheckpoint.logicalPageIndex}",
                     newlyAddedCount = admittedNewGroupKeys.size,
                     targetCount = safeQuota,
                     skippedExistingCount = skippedExistingCount,
@@ -540,7 +691,11 @@ object WaveFetchCoordinator {
                 finalStorageState = SourceCursorStorageState.READY
                 finalPageStatus = PageStatus.HAS_NEXT
                 finalCompletionReason = WaveCompletionReason.QUOTA_REACHED
-                finalMessage = "Kuota $safeQuota judul tercapai; sisa kandidat disimpan di checkpoint untuk wave berikutnya."
+                finalMessage = if (isEn) {
+                    "Quota of $safeQuota titles reached; remaining candidates saved in checkpoint for the next wave."
+                } else {
+                    "Kuota $safeQuota judul tercapai; sisa kandidat disimpan di checkpoint untuk wave berikutnya."
+                }
                 store.commitPairCursorAtomically(
                     PairCursorCommit(
                         pairKey = pairKey,
@@ -563,26 +718,33 @@ object WaveFetchCoordinator {
                 val committedLogical = if (isEx) pendingCheckpoint.logicalPageIndex else pendingCheckpoint.logicalPageIndex + 1
                 val committedState = if (isEx) SourceCursorStorageState.EXHAUSTED else SourceCursorStorageState.READY
                 val msg = if (isEx) {
-                    "Semua halaman sudah diambil ($itemsProcessedCount diproses)."
+                    if (isEn) "All pages fetched ($itemsProcessedCount processed)."
+                    else "Semua halaman sudah diambil ($itemsProcessedCount diproses)."
                 } else {
-                    "Berhasil ($itemsProcessedCount diproses · lanjut Hal. $committedLogical)"
+                    if (isEn) "Succeeded ($itemsProcessedCount processed · next Pg. $committedLogical)"
+                    else "Berhasil ($itemsProcessedCount diproses · lanjut Hal. $committedLogical)"
                 }
-                store.commitPairCursorAtomically(
-                    PairCursorCommit(
-                        pairKey = pairKey,
-                        nextCursor = committedCursor,
-                        storageState = committedState,
-                        sourceId = activeSource.id,
-                        sourceName = activeSource.name,
-                        genre = genreNorm,
-                        newFingerprint = pendingCheckpoint.pageFingerprint.ifBlank { null },
-                        lastPageItemsCount = pendingCheckpoint.candidates.size,
-                        errorMessage = msg,
-                        sourceConfigFingerprint = configFp,
-                        logicalPageIndex = committedLogical
+                val ckCommitStartNs = System.nanoTime()
+                try {
+                    store.commitPairCursorAtomically(
+                        PairCursorCommit(
+                            pairKey = pairKey,
+                            nextCursor = committedCursor,
+                            storageState = committedState,
+                            sourceId = activeSource.id,
+                            sourceName = activeSource.name,
+                            genre = genreNorm,
+                            newFingerprint = pendingCheckpoint.pageFingerprint.ifBlank { null },
+                            lastPageItemsCount = pendingCheckpoint.candidates.size,
+                            errorMessage = msg,
+                            sourceConfigFingerprint = configFp,
+                            logicalPageIndex = committedLogical
+                        )
                     )
-                )
-                effectiveCheckpointStore?.deleteCheckpoint(activeSource.id, targetGenre)
+                    effectiveCheckpointStore?.deleteCheckpoint(activeSource.id, targetGenre)
+                } finally {
+                    totalCheckpointDurationNs += (System.nanoTime() - ckCommitStartNs).coerceAtLeast(0L)
+                }
                 activeCursor = committedCursor
                 currentLogicalPage = committedLogical
                 if (pendingCheckpoint.pageFingerprint.isNotBlank()) {
@@ -607,25 +769,38 @@ object WaveFetchCoordinator {
                 SourceCursorStorageState.CURSOR_INVALID -> {
                     finalPageStatus = PageStatus.CURSOR_INVALID
                     finalCompletionReason = WaveCompletionReason.CURSOR_INVALID
-                    finalMessage = pairState.invalidReason.ifBlank { "Cursor tidak dapat dibaca — reset ke Hal. 1 diperlukan." }
+                    finalMessage = pairState.invalidReason.ifBlank {
+                        if (isEn) "Cursor could not be read — reset to Pg. 1 required."
+                        else "Cursor tidak dapat dibaca — reset ke Hal. 1 diperlukan."
+                    }
                     false
                 }
                 SourceCursorStorageState.EXHAUSTED -> {
                     finalPageStatus = PageStatus.EXHAUSTED
                     finalCompletionReason = WaveCompletionReason.SOURCE_EXHAUSTED
-                    finalMessage = "Semua halaman sudah diambil. Reset Hal. 1 untuk mulai ulang."
+                    finalMessage = if (isEn) {
+                        "All pages have been fetched. Reset Pg. 1 to restart."
+                    } else {
+                        "Semua halaman sudah diambil. Reset Hal. 1 untuk mulai ulang."
+                    }
                     false
                 }
                 SourceCursorStorageState.PAGINATION_LOOP -> {
                     finalPageStatus = PageStatus.PAGINATION_LOOP
                     finalCompletionReason = WaveCompletionReason.LOOP_DETECTED
-                    finalMessage = pairState.lastStatusMessage.ifBlank { "Loop paginasi terdeteksi. Reset Hal. 1 untuk mengambil ulang." }
+                    finalMessage = pairState.lastStatusMessage.ifBlank {
+                        if (isEn) "Pagination loop detected. Reset Pg. 1 to fetch again."
+                        else "Loop paginasi terdeteksi. Reset Hal. 1 untuk mengambil ulang."
+                    }
                     false
                 }
                 SourceCursorStorageState.UNSUPPORTED -> {
                     finalPageStatus = PageStatus.UNSUPPORTED
                     finalCompletionReason = WaveCompletionReason.UNSUPPORTED
-                    finalMessage = pairState.lastStatusMessage.ifBlank { "Sumber ini belum mendukung paginasi otomatis." }
+                    finalMessage = pairState.lastStatusMessage.ifBlank {
+                        if (isEn) "This source does not support automatic pagination yet."
+                        else "Sumber ini belum mendukung paginasi otomatis."
+                    }
                     false
                 }
                 SourceCursorStorageState.READY, SourceCursorStorageState.TRANSIENT_FAILURE -> true
@@ -638,7 +813,11 @@ object WaveFetchCoordinator {
                     finalStorageState = SourceCursorStorageState.READY
                     finalPageStatus = PageStatus.HAS_NEXT
                     finalCompletionReason = WaveCompletionReason.SCAN_LIMIT_REACHED
-                    finalMessage = "Batas $MAX_LOGICAL_PAGES_PER_WAVE halaman tercapai — $newlyAddedCount judul baru tersimpan."
+                    finalMessage = if (isEn) {
+                        "Limit of $MAX_LOGICAL_PAGES_PER_WAVE pages reached — $newlyAddedCount new titles saved."
+                    } else {
+                        "Batas $MAX_LOGICAL_PAGES_PER_WAVE halaman tercapai — $newlyAddedCount judul baru tersimpan."
+                    }
                     break
                 }
                 val remainingAttemptBudget = MAX_TOTAL_ATTEMPTS_PER_WAVE - totalHttpAttempts
@@ -646,7 +825,11 @@ object WaveFetchCoordinator {
                     finalStorageState = SourceCursorStorageState.READY
                     finalPageStatus = PageStatus.TRANSIENT_FAILURE
                     finalCompletionReason = WaveCompletionReason.ATTEMPT_BUDGET_REACHED
-                    finalMessage = "Batas $MAX_TOTAL_ATTEMPTS_PER_WAVE percobaan HTTP tercapai — posisi Hal. $currentLogicalPage ditahan."
+                    finalMessage = if (isEn) {
+                        "Limit of $MAX_TOTAL_ATTEMPTS_PER_WAVE HTTP attempts reached — Pg. $currentLogicalPage position held."
+                    } else {
+                        "Batas $MAX_TOTAL_ATTEMPTS_PER_WAVE percobaan HTTP tercapai — posisi Hal. $currentLogicalPage ditahan."
+                    }
                     store.commitPairCursorAtomically(
                         PairCursorCommit(
                             pairKey = pairKey,
@@ -666,7 +849,7 @@ object WaveFetchCoordinator {
 
                 // Increment logicalPagesVisited ONCE per logical page (NOT per fallback attempt!)
                 logicalPagesVisited++
-                val pageLabel = "Hal. $currentLogicalPage"
+                val pageLabel = if (isEn) "Pg. $currentLogicalPage" else "Hal. $currentLogicalPage"
                 onProgress(
                     WaveFetchProgress(
                         sourceId = activeSource.id,
@@ -680,6 +863,7 @@ object WaveFetchCoordinator {
                 )
 
                 val pageAttemptLimit = minOf(MAX_ATTEMPTS_PER_LOGICAL_PAGE, remainingAttemptBudget)
+                val pageFetchStartNs = System.nanoTime()
                 val pageRes = try {
                     fetcher.fetchCatalogPage(
                         source = activeSource,
@@ -700,12 +884,24 @@ object WaveFetchCoordinator {
                         sourceId = activeSource.id,
                         sourceName = activeSource.name,
                         status = PageStatus.TRANSIENT_FAILURE,
-                        errorMessage = e.localizedMessage ?: "Gagal terhubung ke ${activeSource.name}",
+                        errorMessage = e.localizedMessage ?: if (isEn) {
+                            "Failed to connect to ${activeSource.name}"
+                        } else {
+                            "Gagal terhubung ke ${activeSource.name}"
+                        },
                         errorDetail = e.message.orEmpty(),
                         currentCursorLabel = pageLabel,
                         failureCategory = FetchFailureCategory.NETWORK_ERROR,
                         logicalPageIndex = currentLogicalPage
                     )
+                }
+                val pageFetchElapsedNs = (System.nanoTime() - pageFetchStartNs).coerceAtLeast(0L)
+                if (pageRes.httpDurationMs > 0L || pageRes.parsingDurationMs > 0L || pageRes.qualityGateDurationMs > 0L) {
+                    totalHttpDurationNs += pageRes.httpDurationMs * 1_000_000L
+                    totalParsingDurationNs += pageRes.parsingDurationMs * 1_000_000L
+                    totalQualityGateDurationNs += pageRes.qualityGateDurationMs * 1_000_000L
+                } else {
+                    totalHttpDurationNs += pageFetchElapsedNs
                 }
 
                 val attemptsThisPage = pageRes.attempts.map(FetchDiagnosticSanitizer::sanitizeAttempt)
@@ -724,7 +920,10 @@ object WaveFetchCoordinator {
 
                 when (pageRes.status) {
                     PageStatus.CURSOR_INVALID -> {
-                        val msg = pageRes.errorMessage.ifBlank { "Cursor tidak valid untuk ${activeSource.name}." }
+                        val msg = pageRes.errorMessage.ifBlank {
+                            if (isEn) "Invalid cursor for ${activeSource.name}."
+                            else "Cursor tidak valid untuk ${activeSource.name}."
+                        }
                         store.commitPairCursorAtomically(
                             PairCursorCommit(
                                 pairKey = pairKey,
@@ -745,7 +944,10 @@ object WaveFetchCoordinator {
                         break
                     }
                     PageStatus.UNSUPPORTED -> {
-                        val msg = pageRes.errorMessage.ifBlank { "Skema atau paginasi ${activeSource.name} tidak didukung." }
+                        val msg = pageRes.errorMessage.ifBlank {
+                            if (isEn) "Schema or pagination for ${activeSource.name} is unsupported."
+                            else "Skema atau paginasi ${activeSource.name} tidak didukung."
+                        }
                         store.commitPairCursorAtomically(
                             PairCursorCommit(
                                 pairKey = pairKey,
@@ -765,7 +967,10 @@ object WaveFetchCoordinator {
                         break
                     }
                     PageStatus.TRANSIENT_FAILURE -> {
-                        val msg = pageRes.errorMessage.ifBlank { "Gagal sementara memuat ${activeSource.name}." }
+                        val msg = pageRes.errorMessage.ifBlank {
+                            if (isEn) "Temporarily failed to load ${activeSource.name}."
+                            else "Gagal sementara memuat ${activeSource.name}."
+                        }
                         store.commitPairCursorAtomically(
                             PairCursorCommit(
                                 pairKey = pairKey,
@@ -785,7 +990,10 @@ object WaveFetchCoordinator {
                         break
                     }
                     PageStatus.PAGINATION_LOOP -> {
-                        val msg = pageRes.errorMessage.ifBlank { "Semua strategi mengembalikan halaman yang sama (loop paginasi)." }
+                        val msg = pageRes.errorMessage.ifBlank {
+                            if (isEn) "All strategies returned the same page (pagination loop)."
+                            else "Semua strategi mengembalikan halaman yang sama (loop paginasi)."
+                        }
                         store.commitPairCursorAtomically(
                             PairCursorCommit(
                                 pairKey = pairKey,
@@ -808,7 +1016,11 @@ object WaveFetchCoordinator {
                     PageStatus.HAS_NEXT, PageStatus.EXHAUSTED -> {
                         val fp = pageRes.pageFingerprint?.trim().orEmpty()
                         if (fp.isNotBlank() && fp in recentFingerprints) {
-                            val msg = "Halaman duplikat terdeteksi (loop paginasi). Reset Hal. 1 untuk mulai ulang."
+                            val msg = if (isEn) {
+                                "Duplicate page detected (pagination loop). Reset Pg. 1 to restart."
+                            } else {
+                                "Halaman duplikat terdeteksi (loop paginasi). Reset Hal. 1 untuk mulai ulang."
+                            }
                             store.commitPairCursorAtomically(
                                 PairCursorCommit(
                                     pairKey = pairKey,
@@ -858,7 +1070,12 @@ object WaveFetchCoordinator {
                             nextIsExhausted = isExhausted
                         )
                         if (readableDrafts.isNotEmpty()) {
-                            effectiveCheckpointStore?.saveCheckpoint(checkpoint)
+                            val ckSaveStartNs = System.nanoTime()
+                            try {
+                                effectiveCheckpointStore?.saveCheckpoint(checkpoint)
+                            } finally {
+                                totalCheckpointDurationNs += (System.nanoTime() - ckSaveStartNs).coerceAtLeast(0L)
+                            }
                         }
 
                         val (pausedByQuota, persistErr) = drainCheckpoint(checkpoint)
@@ -891,7 +1108,11 @@ object WaveFetchCoordinator {
                             finalStorageState = SourceCursorStorageState.READY
                             finalPageStatus = PageStatus.HAS_NEXT
                             finalCompletionReason = WaveCompletionReason.QUOTA_REACHED
-                            finalMessage = "Kuota $safeQuota judul tercapai; sisa kandidat disimpan di checkpoint untuk wave berikutnya."
+                            finalMessage = if (isEn) {
+                                "Quota of $safeQuota titles reached; remaining candidates saved in checkpoint for the next wave."
+                            } else {
+                                "Kuota $safeQuota judul tercapai; sisa kandidat disimpan di checkpoint untuk wave berikutnya."
+                            }
                             store.commitPairCursorAtomically(
                                 PairCursorCommit(
                                     pairKey = pairKey,
@@ -915,26 +1136,33 @@ object WaveFetchCoordinator {
                         val nextLogicalToCommit = if (isExhausted) currentLogicalPage else currentLogicalPage + 1
                         val nextStorageState = if (isExhausted) SourceCursorStorageState.EXHAUSTED else SourceCursorStorageState.READY
                         val commitMsg = if (isExhausted) {
-                            "Semua halaman sudah diambil ($itemsProcessedCount diproses)."
+                            if (isEn) "All pages fetched ($itemsProcessedCount processed)."
+                            else "Semua halaman sudah diambil ($itemsProcessedCount diproses)."
                         } else {
-                            "Berhasil ($itemsProcessedCount diproses · lanjut Hal. $nextLogicalToCommit)"
+                            if (isEn) "Succeeded ($itemsProcessedCount processed · next Pg. $nextLogicalToCommit)"
+                            else "Berhasil ($itemsProcessedCount diproses · lanjut Hal. $nextLogicalToCommit)"
                         }
-                        store.commitPairCursorAtomically(
-                            PairCursorCommit(
-                                pairKey = pairKey,
-                                nextCursor = nextCursorToCommit,
-                                storageState = nextStorageState,
-                                sourceId = activeSource.id,
-                                sourceName = activeSource.name,
-                                genre = genreNorm,
-                                newFingerprint = fp.ifBlank { null },
-                                lastPageItemsCount = readableDrafts.size,
-                                errorMessage = commitMsg,
-                                sourceConfigFingerprint = configFp,
-                                logicalPageIndex = nextLogicalToCommit
+                        val ckCommitStartNs = System.nanoTime()
+                        try {
+                            store.commitPairCursorAtomically(
+                                PairCursorCommit(
+                                    pairKey = pairKey,
+                                    nextCursor = nextCursorToCommit,
+                                    storageState = nextStorageState,
+                                    sourceId = activeSource.id,
+                                    sourceName = activeSource.name,
+                                    genre = genreNorm,
+                                    newFingerprint = fp.ifBlank { null },
+                                    lastPageItemsCount = readableDrafts.size,
+                                    errorMessage = commitMsg,
+                                    sourceConfigFingerprint = configFp,
+                                    logicalPageIndex = nextLogicalToCommit
+                                )
                             )
-                        )
-                        effectiveCheckpointStore?.deleteCheckpoint(activeSource.id, targetGenre)
+                            effectiveCheckpointStore?.deleteCheckpoint(activeSource.id, targetGenre)
+                        } finally {
+                            totalCheckpointDurationNs += (System.nanoTime() - ckCommitStartNs).coerceAtLeast(0L)
+                        }
 
                         activeCursor = nextCursorToCommit
                         currentLogicalPage = nextLogicalToCommit
@@ -950,7 +1178,7 @@ object WaveFetchCoordinator {
                             WaveFetchProgress(
                                 sourceId = activeSource.id,
                                 sourceName = activeSource.name,
-                                currentPageLabel = "Hal. $currentLogicalPage",
+                                currentPageLabel = if (isEn) "Pg. $currentLogicalPage" else "Hal. $currentLogicalPage",
                                 newlyAddedCount = admittedNewGroupKeys.size,
                                 targetCount = safeQuota,
                                 skippedExistingCount = skippedExistingCount,
@@ -972,9 +1200,9 @@ object WaveFetchCoordinator {
         }
 
         // Build duplicate review groups if any alternate scanlations collided
-        val duplicateGroups = buildDuplicateGroups(duplicateDraftsByKey, existingByKey)
+        val duplicateGroups = buildDuplicateGroups(duplicateDraftsByKey, existingByKey, isEn)
 
-        val statusMsg = finalMessage.ifBlank { "Siap digunakan" }
+        val statusMsg = finalMessage.ifBlank { if (isEn) "Ready" else "Siap digunakan" }
         runCatching { libraryPort.updateSourceSyncStatus(activeSource, statusMsg) }
 
         val ok = anyPageSucceeded || finalStorageState == SourceCursorStorageState.EXHAUSTED
@@ -988,6 +1216,16 @@ object WaveFetchCoordinator {
             itemsProcessedCount > 0 -> SourceFetchState.SUCCESS
             else -> SourceFetchState.EMPTY
         }
+
+        val totalWaveDurationMs = ((System.nanoTime() - waveStartNs) / 1_000_000L).coerceAtLeast(0L)
+        val timingBreakdown = FetchWaveTimingBreakdown(
+            totalWaveDurationMs = totalWaveDurationMs,
+            httpDurationMs = (totalHttpDurationNs / 1_000_000L).coerceAtLeast(0L),
+            parsingDurationMs = (totalParsingDurationNs / 1_000_000L).coerceAtLeast(0L),
+            qualityGateDurationMs = (totalQualityGateDurationNs / 1_000_000L).coerceAtLeast(0L),
+            persistenceDurationMs = (totalPersistenceDurationNs / 1_000_000L).coerceAtLeast(0L),
+            checkpointDurationMs = (totalCheckpointDurationNs / 1_000_000L).coerceAtLeast(0L)
+        )
 
         val statusSummary = SourceStatusSummary(
             sourceId = activeSource.id,
@@ -1007,7 +1245,9 @@ object WaveFetchCoordinator {
             pageStatus = finalPageStatus,
             logicalPageIndex = currentLogicalPage,
             attempts = allAttempts, // Retain ALL sanitized attempts; dialog caps display at 12
-            anomalyNotes = allAnomalies
+            anomalyNotes = allAnomalies,
+            durationMs = totalWaveDurationMs,
+            timingBreakdown = timingBreakdown
         )
 
         val summary = BulkGetSummary(
@@ -1035,14 +1275,17 @@ object WaveFetchCoordinator {
             logicalPagesVisited = logicalPagesVisited,
             totalHttpAttempts = totalHttpAttempts,
             activeSourceId = activeSource.id,
-            hasPendingCheckpoint = hasPendingCheckpoint
+            hasPendingCheckpoint = hasPendingCheckpoint,
+            totalDurationMs = totalWaveDurationMs,
+            timingBreakdown = timingBreakdown
         )
         summary to duplicateGroups
     }
 
     private fun buildDuplicateGroups(
         duplicateDraftsByKey: Map<String, MutableList<FetchedManhwaDraft>>,
-        existingByKey: Map<String, ManhwaItem>
+        existingByKey: Map<String, ManhwaItem>,
+        isEn: Boolean = true
     ): List<DuplicateGroup> {
         val duplicateGroups = mutableListOf<DuplicateGroup>()
         for ((key, drafts) in duplicateDraftsByKey) {
@@ -1066,7 +1309,7 @@ object WaveFetchCoordinator {
                         totalChapters = existing.totalChapters,
                         rawTags = existing.rawTags,
                         sourceId = existing.primarySourceId,
-                        sourceName = existing.sourceNames.firstOrNull() ?: "Tersimpan",
+                        sourceName = existing.sourceNames.firstOrNull() ?: if (isEn) "Saved" else "Tersimpan",
                         sourceUrl = existing.sourceUrls.firstOrNull().orEmpty(),
                         externalId = existing.externalId,
                         lastUpdatedMillis = existing.effectiveUpdatedMillis(),

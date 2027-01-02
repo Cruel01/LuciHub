@@ -245,7 +245,7 @@ class SixSitesAndSearchUxAuditTest {
     fun settingsBottomSheet_compactPhone_languageButtonFitsOneLineAndNoGoogleAuthUi() {
         composeRule.setContent {
             CompositionLocalProvider(
-                LocalAppStrings provides AppStrings.ID,
+                LocalAppStrings provides AppStrings.EN,
                 LocalReduceMotion provides true
             ) {
                 HalamanTheme(darkTheme = false) {
@@ -266,10 +266,10 @@ class SixSitesAndSearchUxAuditTest {
         composeRule.waitForIdle()
         val langBtn = composeRule.onNodeWithTag("settings_language_toggle_button")
         langBtn.assertIsDisplayed()
-        composeRule.onNodeWithText("ID → EN").assertIsDisplayed()
+        composeRule.onNodeWithText("EN → ID").assertIsDisplayed()
         val bounds = langBtn.getBoundsInRoot()
         assertTrue(
-            "Language button width (${bounds.right - bounds.left}) must fit 'ID → EN' cleanly without wrapping",
+            "Language button width (${bounds.right - bounds.left}) must fit 'EN → ID' cleanly without wrapping",
             (bounds.right - bounds.left) >= 88.dp
         )
         assertTrue(

@@ -235,7 +235,7 @@ class CatalogBrowseCoordinator(
                                 nextCursor = cursor,
                                 hasReliableOrdering = false,
                                 status = BrowseSourceStatus.HTTP_ERROR,
-                                errorMessage = e.localizedMessage ?: "Gagal memuat ${src.name}"
+                                errorMessage = e.localizedMessage ?: "Failed to load ${src.name}"
                             )
                         }
 

@@ -188,7 +188,7 @@ fun ExplorerScreen(
     onReloadSavedReadings: (ReloadScopeMode, String, String) -> Unit = { _, _, _ -> onRequestFetchConfirmation() },
     onDeleteAllReadings: () -> Unit = {},
     onImportSeriesUrl: (url: String, onComplete: (Result<String>) -> Unit) -> Unit = { _, cb ->
-        cb(Result.failure(UnsupportedOperationException("Impor URL belum dihubungkan.")))
+        cb(Result.failure(UnsupportedOperationException("URL import is not connected.")))
     },
     onCoverLoadFailed: (ManhwaItem, com.example.core.ImageFailureKind) -> Unit = { _, _ -> },
     onRequestMissingCovers: (List<ManhwaItem>) -> Unit = {},
@@ -197,6 +197,7 @@ fun ExplorerScreen(
     onOpenBrowseCatalog: () -> Unit = {}
 ) {
     val strings = LocalAppStrings.current
+    val isEn = strings.langCode == "en"
     val missingCoverIdsKey = remember(state.library) {
         state.library.asSequence()
             .filter { it.coverUrl.isBlank() || com.example.data.network.isValirScanOgCardUrl(it.coverUrl) }
@@ -305,7 +306,10 @@ fun ExplorerScreen(
                     trailingIcon = {
                         if (state.searchQuery.isNotBlank()) {
                             IconButton(onClick = { onSearchChange("") }) {
-                                Icon(Icons.Rounded.Clear, contentDescription = "Hapus pencarian")
+                                Icon(
+                                    Icons.Rounded.Clear,
+                                    contentDescription = if (isEn) "Clear search" else "Hapus pencarian"
+                                )
                             }
                         }
                     },
@@ -330,7 +334,6 @@ fun ExplorerScreen(
             // Dedicated entry point to live multi-source Browse Catalog (decoupled from Batch Fetch)
             if (state.searchQuery.isBlank()) {
                 item {
-                    val isEn = strings.langCode == "en"
                     FilledTonalButton(
                         onClick = onOpenBrowseCatalog,
                         shape = RoundedCornerShape(50.dp),
@@ -431,7 +434,7 @@ fun ExplorerScreen(
                                             ) {
                                                 Icon(
                                                     Icons.Rounded.Close,
-                                                    contentDescription = "Hapus $term",
+                                                    contentDescription = if (isEn) "Remove $term" else "Hapus $term",
                                                     modifier = Modifier.size(14.dp),
                                                     tint = MaterialTheme.colorScheme.onSurfaceVariant
                                                 )
@@ -512,7 +515,11 @@ fun ExplorerScreen(
                         ) {
                             Icon(Icons.AutoMirrored.Rounded.CompareArrows, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer)
                             Text(
-                                text = "${state.pendingDuplicates.size} judul duplikat siap dipilih sumbernya",
+                                text = if (isEn) {
+                                    "${state.pendingDuplicates.size} duplicate titles ready to choose source"
+                                } else {
+                                    "${state.pendingDuplicates.size} judul duplikat siap dipilih sumbernya"
+                                },
                                 style = MaterialTheme.typography.labelLarge,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer,
                                 modifier = Modifier.weight(1f)
@@ -568,7 +575,7 @@ fun ExplorerScreen(
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.GridView,
-                                    contentDescription = "Buka semua filter",
+                                    contentDescription = if (isEn) "Open all filters" else "Buka semua filter",
                                     tint = if (activeFilterCount > 0) MaterialTheme.colorScheme.primary
                                     else MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.size(18.dp)
@@ -881,18 +888,30 @@ fun ExplorerScreen(
                             )
                             Text(
                                 text = when {
-                                    hasActiveSearchQuery -> "Tidak ketemu nihhh :("
-                                    hasLibraryItems -> "Tidak ada bacaan yang cocok"
-                                    else -> "Katalog masih kosong"
+                                    hasActiveSearchQuery -> if (isEn) "No results found" else "Tidak ketemu nihhh :("
+                                    hasLibraryItems -> if (isEn) "No matching titles" else "Tidak ada bacaan yang cocok"
+                                    else -> if (isEn) "Catalog is empty" else "Katalog masih kosong"
                                 },
                                 style = MaterialTheme.typography.titleMedium,
                                 textAlign = TextAlign.Center
                             )
                             Text(
                                 text = when {
-                                    hasActiveSearchQuery -> "Judul \"${state.searchQuery.trim()}\" belum ada di pustaka. Cari melalui situs scanlation?"
-                                    hasLibraryItems -> "Coba ubah filter sumber atau genre."
-                                    else -> "Ketuk tombol di kanan bawah untuk mengambil bacaan terbaru."
+                                    hasActiveSearchQuery -> if (isEn) {
+                                        "\"${state.searchQuery.trim()}\" isn't in your library yet. Search across scanlation sites?"
+                                    } else {
+                                        "Judul \"${state.searchQuery.trim()}\" belum ada di pustaka. Cari melalui situs scanlation?"
+                                    }
+                                    hasLibraryItems -> if (isEn) {
+                                        "Try changing source or genre filters."
+                                    } else {
+                                        "Coba ubah filter sumber atau genre."
+                                    }
+                                    else -> if (isEn) {
+                                        "Tap the button at the bottom right to fetch the latest titles."
+                                    } else {
+                                        "Ketuk tombol di kanan bawah untuk mengambil bacaan terbaru."
+                                    }
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -914,7 +933,7 @@ fun ExplorerScreen(
                                             strokeWidth = 2.dp
                                         )
                                         Spacer(modifier = Modifier.width(8.dp))
-                                        Text("Mencari alias & 6 situs...")
+                                        Text(if (isEn) "Searching aliases & 6 sites..." else "Mencari alias & 6 situs...")
                                     } else {
                                         Icon(
                                             Icons.Rounded.Public,
@@ -922,7 +941,13 @@ fun ExplorerScreen(
                                             modifier = Modifier.size(18.dp)
                                         )
                                         Spacer(modifier = Modifier.width(8.dp))
-                                        Text(if (state.smartSearchHasSearched) "Cari Ulang di Scanlation" else "Cari di Situs Scanlation")
+                                        Text(
+                                            if (state.smartSearchHasSearched) {
+                                                if (isEn) "Retry Site Search" else "Cari Ulang di Scanlation"
+                                            } else {
+                                                if (isEn) "Search Scanlation Sites" else "Cari di Situs Scanlation"
+                                            }
+                                        )
                                     }
                                 }
                                 if (hasLibraryItems) {
@@ -984,7 +1009,10 @@ fun ExplorerScreen(
                                     ) {
                                         Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                                         Spacer(modifier = Modifier.width(4.dp))
-                                        Text("Tambah Manual", style = MaterialTheme.typography.labelMedium)
+                                        Text(
+                                            if (isEn) "Add Manually" else "Tambah Manual",
+                                            style = MaterialTheme.typography.labelMedium
+                                        )
                                     }
                                 }
                             }
@@ -1066,6 +1094,7 @@ fun ExplorerScreen(
                                 if (state.smartSearchSourceStatuses.isNotEmpty()) {
                                     SmartSearchPerSiteStatusRow(
                                         statuses = state.smartSearchSourceStatuses,
+                                        isEn = isEn,
                                         modifier = Modifier.testTag("smart_search_status_row_loading")
                                     )
                                 }
@@ -1082,6 +1111,7 @@ fun ExplorerScreen(
                     item {
                         SmartSearchPerSiteStatusRow(
                             statuses = state.smartSearchSourceStatuses,
+                            isEn = isEn,
                             modifier = Modifier
                                 .padding(horizontal = 18.dp)
                                 .testTag("smart_search_status_row_partial")
@@ -1113,7 +1143,11 @@ fun ExplorerScreen(
                                         modifier = Modifier.size(14.dp)
                                     )
                                     Text(
-                                        text = "Mencari juga dengan alias / kata kunci inti:",
+                                        text = if (isEn) {
+                                            "Also searching aliases & core keywords:"
+                                        } else {
+                                            "Mencari juga dengan alias / kata kunci inti:"
+                                        },
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -1205,18 +1239,42 @@ fun ExplorerScreen(
                             ) {
                                 Text(
                                     text = when {
-                                        hasParserFailure -> "Sebagian sumber sedang bermasalah untuk \"${state.searchQuery.trim()}\""
-                                        hasTimeout || hasBlocked -> "Belum ada hasil (sebagian sumber sedang sibuk)"
-                                        else -> "Belum ditemukan hasil untuk \"${state.searchQuery.trim()}\""
+                                        hasParserFailure -> if (isEn) {
+                                            "Some sources are currently unavailable for \"${state.searchQuery.trim()}\""
+                                        } else {
+                                            "Sebagian sumber sedang bermasalah untuk \"${state.searchQuery.trim()}\""
+                                        }
+                                        hasTimeout || hasBlocked -> if (isEn) {
+                                            "No results yet (some sources are busy)"
+                                        } else {
+                                            "Belum ada hasil (sebagian sumber sedang sibuk)"
+                                        }
+                                        else -> if (isEn) {
+                                            "No results found for \"${state.searchQuery.trim()}\""
+                                        } else {
+                                            "Belum ditemukan hasil untuk \"${state.searchQuery.trim()}\""
+                                        }
                                     },
                                     style = MaterialTheme.typography.titleSmall,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Text(
                                     text = when {
-                                        hasParserFailure -> "Beberapa sumber sedang tidak dapat diakses sementara. Kamu bisa coba tambah lewat tautan."
-                                        hasBlocked -> "Beberapa sumber membatasi akses sementara. Kamu bisa coba tambah lewat tautan."
-                                        else -> "Coba kata kunci lain atau masukkan tautan seri langsung."
+                                        hasParserFailure -> if (isEn) {
+                                            "Some sources are temporarily unreachable. You can try adding via series link."
+                                        } else {
+                                            "Beberapa sumber sedang tidak dapat diakses sementara. Kamu bisa coba tambah lewat tautan."
+                                        }
+                                        hasBlocked -> if (isEn) {
+                                            "Some sources are temporarily limiting access. You can try adding via series link."
+                                        } else {
+                                            "Beberapa sumber membatasi akses sementara. Kamu bisa coba tambah lewat tautan."
+                                        }
+                                        else -> if (isEn) {
+                                            "Try another keyword or paste a direct series link."
+                                        } else {
+                                            "Coba kata kunci lain atau masukkan tautan seri langsung."
+                                        }
                                     },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1224,6 +1282,7 @@ fun ExplorerScreen(
                                 if (state.smartSearchSourceStatuses.isNotEmpty()) {
                                     SmartSearchPerSiteStatusRow(
                                         statuses = state.smartSearchSourceStatuses,
+                                        isEn = isEn,
                                         modifier = Modifier.testTag("smart_search_status_row_empty")
                                     )
                                 }
@@ -1244,7 +1303,7 @@ fun ExplorerScreen(
                                         modifier = Modifier.size(16.dp)
                                     )
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Tambah dari Tautan")
+                                    Text(if (isEn) "Add from Link" else "Tambah dari Tautan")
                                 }
                             }
                         }
@@ -1484,6 +1543,7 @@ fun ExplorerScreen(
             selectedSources = state.selectedSourceFilters,
             selectedGenres = state.selectedGenreFilters,
             matchedCount = filteredLibrary.size,
+            isEn = isEn,
             onToggleSource = onToggleSourceFilter,
             onToggleGenre = onToggleGenreFilter,
             onClearAll = onClearFilters,
@@ -1556,6 +1616,7 @@ fun ExplorerScreen(
     if (showAddManhwaDialog || editingManhwa != null) {
         ManhwaCrudDialog(
             existing = editingManhwa,
+            isEn = isEn,
             onDismiss = {
                 showAddManhwaDialog = false
                 editingManhwa = null
@@ -1581,7 +1642,7 @@ fun ExplorerScreen(
             onOpenWebView = { url ->
                 importInitialUrl = url
                 showImportUrlDialog = false
-                webViewVerifyTarget = Triple("Verifikasi Situs", url, false)
+                webViewVerifyTarget = Triple(if (isEn) "Verify Site" else "Verifikasi Situs", url, false)
             }
         )
     }
@@ -1675,7 +1736,7 @@ private fun ExplorerManhwaRow(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "$srcName · ${item.statusEnum().label} · ${formatRelativeTime(item.effectiveUpdatedMillis(), langCode)}",
+                    text = "$srcName · ${item.statusEnum().displayLabel(langCode == "en")} · ${formatRelativeTime(item.effectiveUpdatedMillis(), langCode)}",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary
                 )
@@ -1704,7 +1765,7 @@ private fun ExplorerManhwaRow(
                     IconButton(onClick = onDelete) {
                         Icon(
                             Icons.Rounded.DeleteOutline,
-                            contentDescription = "Hapus ${item.title}",
+                            contentDescription = if (langCode == "en") "Delete ${item.title}" else "Hapus ${item.title}",
                             tint = MaterialTheme.colorScheme.error,
                             modifier = Modifier.size(18.dp)
                         )
@@ -1713,7 +1774,7 @@ private fun ExplorerManhwaRow(
             }
             QuickPlusButton(
                 isActive = item.favorite,
-                contentDescription = "Favorit ${item.title}",
+                contentDescription = if (langCode == "en") "Favorite ${item.title}" else "Favorit ${item.title}",
                 onClick = onToggleFavorite
             )
         }
@@ -1727,6 +1788,7 @@ private fun FilterCatalogSheet(
     selectedSources: Set<String>,
     selectedGenres: Set<String>,
     matchedCount: Int,
+    isEn: Boolean = false,
     onToggleSource: (String) -> Unit,
     onToggleGenre: (String) -> Unit,
     onClearAll: () -> Unit,
@@ -1751,7 +1813,7 @@ private fun FilterCatalogSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Filter Katalog",
+                    text = if (isEn) "Catalog Filters" else "Filter Katalog",
                     style = MaterialTheme.typography.headlineSmall,
                     color = MaterialTheme.colorScheme.onSurface
                 )
@@ -1761,13 +1823,13 @@ private fun FilterCatalogSheet(
                     shape = RoundedCornerShape(50.dp),
                     modifier = Modifier.height(48.dp)
                 ) {
-                    Text("Reset Semua")
+                    Text(if (isEn) "Reset All" else "Reset Semua")
                 }
             }
 
             if (sources.isNotEmpty()) {
                 Text(
-                    text = "Sumber Scanlation",
+                    text = if (isEn) "Scanlation Sources" else "Sumber Scanlation",
                     style = MaterialTheme.typography.titleSmall,
                     color = MaterialTheme.colorScheme.onSurface
                 )
@@ -1792,7 +1854,7 @@ private fun FilterCatalogSheet(
             }
 
             Text(
-                text = "Genre",
+                text = if (isEn) "Genres" else "Genre",
                 style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.onSurface
             )
@@ -1823,7 +1885,7 @@ private fun FilterCatalogSheet(
                     .height(52.dp)
                     .testTag("filter_sheet_apply_button")
             ) {
-                Text("Terapkan ($matchedCount judul)")
+                Text(if (isEn) "Apply ($matchedCount titles)" else "Terapkan ($matchedCount judul)")
             }
             Spacer(modifier = Modifier.height(8.dp))
         }
@@ -2700,6 +2762,7 @@ private fun ManageSourcesSheet(
 @Composable
 private fun ManhwaCrudDialog(
     existing: ManhwaItem?,
+    isEn: Boolean = false,
     onDismiss: () -> Unit,
     onSave: (
         title: String, author: String, synopsis: String, coverUrl: String,
@@ -2721,7 +2784,11 @@ private fun ManhwaCrudDialog(
         shape = RoundedCornerShape(28.dp),
         title = {
             Text(
-                text = if (existing == null) "Tambah Manhwa Manual" else "Edit Manhwa",
+                text = if (existing == null) {
+                    if (isEn) "Add Manhwa Manually" else "Tambah Manhwa Manual"
+                } else {
+                    if (isEn) "Edit Manhwa" else "Edit Manhwa"
+                },
                 style = MaterialTheme.typography.titleLarge
             )
         },
@@ -2735,7 +2802,7 @@ private fun ManhwaCrudDialog(
                 OutlinedTextField(
                     value = title,
                     onValueChange = { title = it },
-                    label = { Text("Judul *") },
+                    label = { Text(if (isEn) "Title *" else "Judul *") },
                     singleLine = true,
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.fillMaxWidth().testTag("crud_title_input")
@@ -2743,7 +2810,7 @@ private fun ManhwaCrudDialog(
                 OutlinedTextField(
                     value = author,
                     onValueChange = { author = it },
-                    label = { Text("Penulis / Studio") },
+                    label = { Text(if (isEn) "Author / Studio" else "Penulis / Studio") },
                     singleLine = true,
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.fillMaxWidth()
@@ -2751,7 +2818,7 @@ private fun ManhwaCrudDialog(
                 OutlinedTextField(
                     value = chaptersText,
                     onValueChange = { chaptersText = it.filter(Char::isDigit) },
-                    label = { Text("Jumlah Bab") },
+                    label = { Text(if (isEn) "Chapters" else "Jumlah Bab") },
                     singleLine = true,
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.fillMaxWidth()
@@ -2759,7 +2826,7 @@ private fun ManhwaCrudDialog(
                 OutlinedTextField(
                     value = coverUrl,
                     onValueChange = { coverUrl = it },
-                    label = { Text("URL Sampul (opsional)") },
+                    label = { Text(if (isEn) "Cover URL (optional)" else "URL Sampul (opsional)") },
                     singleLine = true,
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.fillMaxWidth()
@@ -2767,7 +2834,7 @@ private fun ManhwaCrudDialog(
                 OutlinedTextField(
                     value = rawTagsCsv,
                     onValueChange = { rawTagsCsv = it },
-                    label = { Text("Tag Mentah (pisah koma)") },
+                    label = { Text(if (isEn) "Raw Tags (comma-separated)" else "Tag Mentah (pisah koma)") },
                     singleLine = true,
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.fillMaxWidth()
@@ -2775,7 +2842,7 @@ private fun ManhwaCrudDialog(
                 OutlinedTextField(
                     value = synopsis,
                     onValueChange = { synopsis = it },
-                    label = { Text("Sinopsis") },
+                    label = { Text(if (isEn) "Synopsis" else "Sinopsis") },
                     minLines = 3,
                     maxLines = 5,
                     shape = RoundedCornerShape(16.dp),
@@ -2788,11 +2855,11 @@ private fun ManhwaCrudDialog(
                             selected = status == st,
                             onClick = { status = st },
                             shape = RoundedCornerShape(50.dp),
-                            label = { Text(st.label, style = MaterialTheme.typography.labelSmall) }
+                            label = { Text(st.displayLabel(isEn), style = MaterialTheme.typography.labelSmall) }
                         )
                     }
                 }
-                Text("Genre Kanonikal", style = MaterialTheme.typography.labelLarge)
+                Text(if (isEn) "Canonical Genres" else "Genre Kanonikal", style = MaterialTheme.typography.labelLarge)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     CanonicalGenres.ALL.take(10).forEach { g ->
                         val picked = g in selectedGenres
@@ -2827,11 +2894,13 @@ private fun ManhwaCrudDialog(
                 shape = RoundedCornerShape(50.dp),
                 modifier = Modifier.testTag("crud_save_button")
             ) {
-                Text("Simpan")
+                Text(if (isEn) "Save" else "Simpan")
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss, shape = RoundedCornerShape(50.dp)) { Text("Batal") }
+            TextButton(onClick = onDismiss, shape = RoundedCornerShape(50.dp)) {
+                Text(if (isEn) "Cancel" else "Batal")
+            }
         }
     )
 }
@@ -2840,6 +2909,7 @@ private fun ManhwaCrudDialog(
 @Composable
 private fun SmartSearchPerSiteStatusRow(
     statuses: List<com.example.data.model.SmartSearchSourceStatus>,
+    isEn: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     FlowRow(
@@ -2880,16 +2950,24 @@ private fun SmartSearchPerSiteStatusRow(
                 com.example.data.model.SmartSearchSourceStatusCode.LOADING -> "${st.sourceName} ..."
                 com.example.data.model.SmartSearchSourceStatusCode.SUCCESS_WITH_RESULTS -> "${st.sourceName}: ${st.itemCount}"
                 com.example.data.model.SmartSearchSourceStatusCode.EMPTY_CONFIRMED -> "${st.sourceName}: 0"
-                com.example.data.model.SmartSearchSourceStatusCode.PARSER_FAILURE -> "${st.sourceName}: Gangguan"
-                com.example.data.model.SmartSearchSourceStatusCode.TIMEOUT -> "${st.sourceName}: Lambat"
-                com.example.data.model.SmartSearchSourceStatusCode.RATE_LIMITED -> "${st.sourceName}: Sibuk"
-                com.example.data.model.SmartSearchSourceStatusCode.CLOUDFLARE_BLOCKED -> "${st.sourceName}: Verifikasi"
-                com.example.data.model.SmartSearchSourceStatusCode.HTTP_ERROR -> "${st.sourceName}: Gagal"
+                com.example.data.model.SmartSearchSourceStatusCode.PARSER_FAILURE ->
+                    "${st.sourceName}: ${if (isEn) "Unavailable" else "Gangguan"}"
+                com.example.data.model.SmartSearchSourceStatusCode.TIMEOUT ->
+                    "${st.sourceName}: ${if (isEn) "Slow" else "Lambat"}"
+                com.example.data.model.SmartSearchSourceStatusCode.RATE_LIMITED ->
+                    "${st.sourceName}: ${if (isEn) "Busy" else "Sibuk"}"
+                com.example.data.model.SmartSearchSourceStatusCode.CLOUDFLARE_BLOCKED ->
+                    "${st.sourceName}: ${if (isEn) "Verify" else "Verifikasi"}"
+                com.example.data.model.SmartSearchSourceStatusCode.HTTP_ERROR ->
+                    "${st.sourceName}: ${if (isEn) "Failed" else "Gagal"}"
                 com.example.data.model.SmartSearchSourceStatusCode.NETWORK_ERROR -> "${st.sourceName}: Offline"
-                com.example.data.model.SmartSearchSourceStatusCode.UNSUPPORTED -> "${st.sourceName}: Tidak tersedia"
-                com.example.data.model.SmartSearchSourceStatusCode.CANCELLED -> "${st.sourceName}: Batal"
+                com.example.data.model.SmartSearchSourceStatusCode.UNSUPPORTED ->
+                    "${st.sourceName}: ${if (isEn) "Unavailable" else "Tidak tersedia"}"
+                com.example.data.model.SmartSearchSourceStatusCode.CANCELLED ->
+                    "${st.sourceName}: ${if (isEn) "Cancelled" else "Batal"}"
             }
-            val durationSuffix = if (st.durationMs >= 1000L) " ${(st.durationMs / 100) / 10.0}d" else ""
+            val unitSuffix = if (isEn) "s" else "d"
+            val durationSuffix = if (st.durationMs >= 1000L) " ${(st.durationMs / 100) / 10.0}$unitSuffix" else ""
             Surface(
                 shape = RoundedCornerShape(50.dp),
                 color = containerColor,

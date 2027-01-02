@@ -34,6 +34,15 @@ enum class WaveCompletionReason {
     UNSUPPORTED
 }
 
+data class FetchWaveTimingBreakdown(
+    val totalWaveDurationMs: Long = 0L,
+    val httpDurationMs: Long = 0L,
+    val parsingDurationMs: Long = 0L,
+    val qualityGateDurationMs: Long = 0L,
+    val persistenceDurationMs: Long = 0L,
+    val checkpointDurationMs: Long = 0L
+)
+
 /**
  * Sanitized diagnostic record for one HTTP / fallback / WebView attempt during catalog pagination.
  */
@@ -45,6 +54,9 @@ data class FetchAttemptDiagnostic(
     val httpCode: Int = 0,
     val contentType: String = "",
     val itemCount: Int = 0,
+    val rawItemCount: Int = itemCount,
+    val validItemCount: Int = itemCount,
+    val rejectedJunkCount: Int = 0,
     val reportedCurrentPage: Int? = null,
     val reportedTotalPages: Int? = null,
     val pageFingerprint: String = "",
@@ -170,7 +182,8 @@ object FetchDiagnosticSanitizer {
             val a = sanitizeAttempt(raw)
             append("#${idx + 1} [${a.strategyName}]")
             if (a.httpCode > 0) append(" HTTP ${a.httpCode}")
-            append(" items=${a.itemCount}")
+            append(" raw=${a.rawItemCount} valid=${a.validItemCount} junk=${a.rejectedJunkCount}")
+            if (a.durationMs > 0L) append(" ${a.durationMs}ms")
             if (a.reportedCurrentPage != null) append(" cur=${a.reportedCurrentPage}")
             if (a.reportedTotalPages != null) append(" total=${a.reportedTotalPages}")
             if (a.verifierDecision.isNotBlank()) append(" verdict=${a.verifierDecision}")

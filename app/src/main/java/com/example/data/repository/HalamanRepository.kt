@@ -167,8 +167,15 @@ class HalamanRepository(
         checkpointStore
     )
 
-    suspend fun deletePendingCheckpoint(sourceId: String, targetGenre: String) {
+    suspend fun deletePendingCheckpoint(
+        sourceId: String,
+        targetGenre: String,
+        resetRejectedCandidates: Boolean = false
+    ) {
         checkpointStore.deleteCheckpoint(sourceId, targetGenre)
+        if (resetRejectedCandidates) {
+            checkpointStore.deleteRejectedCandidateStates(sourceId, targetGenre)
+        }
     }
 
     suspend fun clearAllPendingCheckpoints() {
@@ -393,7 +400,7 @@ class HalamanRepository(
         val cleanName = name.trim().take(80)
         val cleanUrl = baseUrl.trim().take(300)
         if (cleanName.isBlank() || cleanUrl.isBlank()) {
-            return Result.failure(IllegalArgumentException("Nama dan URL sumber tidak boleh kosong."))
+            return Result.failure(IllegalArgumentException("Source name and URL cannot be empty."))
         }
         if (isGuest) return guestLocal.upsertSource(sourceId, cleanName, cleanUrl, adapterType, enabled)
         val uid = try { requireUserId() } catch (e: Exception) { return Result.failure(e) }
@@ -924,7 +931,7 @@ class HalamanRepository(
         sources: List<ManhwaSource>,
         existingLibrary: List<ManhwaItem>,
         query: String = "",
-        preferredLang: String = "id",
+        preferredLang: String = "en",
         selectedSourceIds: Set<String>? = null,
         targetGenre: String = "",
         maxItemsPerSource: Int = DEFAULT_WAVE_CAPACITY,
@@ -1045,6 +1052,109 @@ class HalamanRepository(
                     recentChaptersSummary = effRecent
                 )
             }
+
+            override suspend fun persistBatchDrafts(
+                items: List<Triple<String, com.example.data.network.FetchedManhwaDraft, ManhwaItem?>>
+            ): List<ManhwaItem> {
+                if (items.isEmpty()) return emptyList()
+                val batch = db.batch()
+                val resultingItems = ArrayList<ManhwaItem>(items.size)
+                items.forEach { (key, draft, existing) ->
+                    val docId = sanitizeDocId(existing?.id ?: "mh_${draft.sourceName}_${draft.externalId.ifBlank { key }}")
+                    val ref = db.collection("users").document(uid).collection("library").document(docId)
+                    val resolvedReferer = draft.coverRefererUrl.ifBlank {
+                        existing?.coverRefererUrl.orEmpty().ifBlank {
+                            MangaRouteParser.pickBestCoverReferer(draft.coverUrl, "", listOf(draft.sourceUrl))
+                        }
+                    }
+                    val cleanSyn = cleanSynopsisText(draft.synopsis).ifBlank { existing?.synopsis.orEmpty() }.take(4000)
+                    val cleanCover = draft.coverUrl.ifBlank { existing?.coverUrl.orEmpty() }.take(600)
+                    val cleanTags = (existing?.rawTags.orEmpty() + draft.rawTags).distinct().take(40)
+                    val cleanAlts = TitleMatchHelper.mergeAltTitles(draft.title, existing?.altTitles.orEmpty(), draft.altTitles)
+                    val effUpdated = draft.lastUpdatedMillis.takeIf { it > 0L } ?: System.currentTimeMillis()
+                    val effTotalCh = maxOf(existing?.totalChapters ?: 0L, draft.totalChapters.coerceIn(0L, 50000L))
+                    val effLatest = draft.latestChapterLabel.ifBlank { existing?.latestChapterLabel.orEmpty() }.take(80)
+                    val effRecent = draft.recentChaptersSummary.ifBlank { existing?.recentChaptersSummary.orEmpty() }.take(400)
+
+                    if (existing != null) {
+                        batch.update(
+                            ref,
+                            mapOf(
+                                "synopsis" to cleanSyn,
+                                "coverUrl" to cleanCover,
+                                "coverRefererUrl" to resolvedReferer.take(600),
+                                "totalChapters" to effTotalCh,
+                                "rawTags" to cleanTags,
+                                "altTitles" to cleanAlts,
+                                "lastUpdatedMillis" to effUpdated,
+                                "latestChapterLabel" to effLatest,
+                                "recentChaptersSummary" to effRecent,
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            )
+                        )
+                    } else {
+                        val payload = mapOf(
+                            "title" to draft.title.take(200),
+                            "normalizedKey" to key.take(200),
+                            "synopsis" to cleanSyn,
+                            "coverUrl" to cleanCover,
+                            "coverRefererUrl" to resolvedReferer.take(600),
+                            "author" to draft.author.take(120),
+                            "status" to draft.status.name,
+                            "rating" to draft.rating.coerceIn(0.0, 10.0),
+                            "totalChapters" to effTotalCh,
+                            "rawTags" to cleanTags,
+                            "normalizedGenres" to emptyList<String>(),
+                            "altTitles" to cleanAlts,
+                            "sourceNames" to listOf(draft.sourceName).take(15),
+                            "sourceUrls" to listOf(draft.sourceUrl).filter { it.isNotBlank() }.take(15),
+                            "primarySourceId" to draft.sourceId.take(128),
+                            "externalId" to draft.externalId.take(200),
+                            "favorite" to false,
+                            "manualEntry" to false,
+                            "lastUpdatedMillis" to effUpdated,
+                            "latestChapterLabel" to effLatest,
+                            "recentChaptersSummary" to effRecent,
+                            "createdAt" to FieldValue.serverTimestamp(),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                        batch.set(ref, payload)
+                    }
+                    resultingItems.add(
+                        (existing ?: ManhwaItem(id = docId)).copy(
+                            id = docId,
+                            title = draft.title.take(200),
+                            normalizedKey = key.take(200),
+                            synopsis = cleanSyn,
+                            coverUrl = cleanCover,
+                            coverRefererUrl = resolvedReferer.take(600),
+                            author = draft.author.ifBlank { existing?.author.orEmpty() }.take(120),
+                            status = draft.status.name,
+                            rating = maxOf(existing?.rating ?: 0.0, draft.rating.coerceIn(0.0, 10.0)),
+                            totalChapters = effTotalCh,
+                            rawTags = cleanTags,
+                            altTitles = cleanAlts,
+                            sourceNames = existing?.sourceNames?.ifEmpty { listOf(draft.sourceName) } ?: listOf(draft.sourceName),
+                            sourceUrls = existing?.sourceUrls?.ifEmpty { listOf(draft.sourceUrl).filter { it.isNotBlank() } }
+                                ?: listOf(draft.sourceUrl).filter { it.isNotBlank() },
+                            primarySourceId = draft.sourceId.take(128),
+                            externalId = draft.externalId.ifBlank { existing?.externalId.orEmpty() },
+                            lastUpdatedMillis = effUpdated,
+                            latestChapterLabel = effLatest,
+                            recentChaptersSummary = effRecent
+                        )
+                    )
+                }
+                try {
+                    batch.commit().await()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    handleFirestoreError(e, OperationType.WRITE, "users/$uid/library")
+                    throw e
+                }
+                return resultingItems
+            }
         }
         return WaveFetchCoordinator.runWave(
             fetcher = fetcher,
@@ -1070,7 +1180,7 @@ class HalamanRepository(
      */
     suspend fun reloadExistingReadings(
         items: List<ManhwaItem>,
-        preferredLang: String = "id"
+        preferredLang: String = "en"
     ): Pair<Int, Int> {
         if (isGuest) return guestLocal.reloadExistingReadings(items, preferredLang)
         val uid = requireUserId()
@@ -1131,7 +1241,7 @@ class HalamanRepository(
     fun searchAcrossAllDefaultSourcesProgressive(
         sources: List<ManhwaSource>,
         query: String,
-        preferredLang: String = "id",
+        preferredLang: String = "en",
         generationId: Long = 0L
     ): Flow<SmartSearchOutcome> {
         if (isGuest) return guestLocal.searchAcrossAllDefaultSourcesProgressive(sources, query, preferredLang, generationId)
@@ -1159,7 +1269,7 @@ class HalamanRepository(
     suspend fun searchAcrossAllDefaultSources(
         sources: List<ManhwaSource>,
         query: String,
-        preferredLang: String = "id"
+        preferredLang: String = "en"
     ): SmartSearchOutcome {
         var lastOutcome = SmartSearchOutcome(emptyList(), emptyList())
         searchAcrossAllDefaultSourcesProgressive(sources, query, preferredLang).collect {
@@ -1451,7 +1561,7 @@ class HalamanRepository(
 
     // --- AI Genre Normalization & Recommendations ---
 
-    suspend fun runAiGenreNormalization(library: List<ManhwaItem>): Result<Int> {
+    suspend fun runAiGenreNormalization(library: List<ManhwaItem>, isEn: Boolean = true): Result<Int> {
         if (isGuest) return guestLocal.runAiGenreNormalization(library)
         val uid = try { requireUserId() } catch (e: Exception) { return Result.failure(e) }
         val targets = library.take(25).map {
@@ -1463,7 +1573,12 @@ class HalamanRepository(
             )
         }
         if (targets.isEmpty()) {
-            return Result.failure(IllegalStateException("Katalog masih kosong. Sinkronkan sumber atau tambah manhwa dulu."))
+            return Result.failure(
+                IllegalStateException(
+                    if (isEn) "Catalog is still empty. Sync sources or add a manhwa first."
+                    else "Katalog masih kosong. Sinkronkan sumber atau tambah manhwa dulu."
+                )
+            )
         }
         val aiResult = aiService.normalizeGenres(targets)
         val mapped = aiResult.getOrElse { return Result.failure(it) }
@@ -1674,7 +1789,7 @@ class HalamanRepository(
 
     suspend fun loadChaptersForManhwa(
         manhwa: ManhwaItem,
-        preferredLanguage: String = "id",
+        preferredLanguage: String = "en",
         forceRefresh: Boolean = false
     ): List<ChapterSummary> =
         loadChaptersForManhwaDetailed(
@@ -1685,9 +1800,10 @@ class HalamanRepository(
 
     suspend fun loadChaptersForManhwaDetailed(
         manhwa: ManhwaItem,
-        preferredLanguage: String = "id",
+        preferredLanguage: String = "en",
         forceRefresh: Boolean = false
     ): ChapterFetchOutcome {
+        val isEn = !preferredLanguage.equals("id", ignoreCase = true)
         val nowMs = System.currentTimeMillis()
         val offlineKeys = runCatching {
             offlineDao.observeOfflineForManhwa(manhwa.id).first().map { it.chapterId }.toSet()
@@ -1732,7 +1848,9 @@ class HalamanRepository(
                     knownTotalChapters = mdChapters.size.toLong().takeIf { it > 0 },
                     isConfirmedComplete = mdChapters.isNotEmpty(),
                     canonicalSeriesUrl = canonicalSeriesUrl,
-                    errorMessage = if (mdChapters.isEmpty()) "Daftar bab MangaDex tidak ditemukan." else ""
+                    errorMessage = if (mdChapters.isEmpty()) {
+                        if (isEn) "MangaDex chapter list not found." else "Daftar bab MangaDex tidak ditemukan."
+                    } else ""
                 )
             }
             primarySourceUrl.startsWith("http", ignoreCase = true) ->
@@ -1955,15 +2073,18 @@ class HalamanRepository(
     suspend fun loadChapterPages(
         manhwa: ManhwaItem,
         chapter: ChapterSummary,
-        forceRefresh: Boolean = false
+        forceRefresh: Boolean = false,
+        preferredLang: String = "en"
     ): List<ChapterPage> =
-        loadChapterPagesDetailed(manhwa, chapter, forceRefresh = forceRefresh).pages
+        loadChapterPagesDetailed(manhwa, chapter, forceRefresh = forceRefresh, preferredLang = preferredLang).pages
 
     suspend fun loadChapterPagesDetailed(
         manhwa: ManhwaItem,
         chapter: ChapterSummary,
-        forceRefresh: Boolean = false
+        forceRefresh: Boolean = false,
+        preferredLang: String = "en"
     ): ChapterPagesResult {
+        val isEn = !preferredLang.equals("id", ignoreCase = true)
         val key = "${manhwa.id}__${chapter.id}"
         val offlineSaved = offlineDao.getChapterByKey(key)
         if (offlineSaved != null && offlineSaved.pagesPayload.isNotBlank()) {
@@ -2015,7 +2136,11 @@ class HalamanRepository(
             return ChapterPagesResult(
                 pages = emptyList(),
                 status = ChapterAccessStatus.EMPTY,
-                message = "Bab ini dialihkan ke situs resmi eksternal. Gunakan Mode WebView untuk membaca."
+                message = if (isEn) {
+                    "This chapter redirects to an external official site. Use WebView Mode to read."
+                } else {
+                    "Bab ini dialihkan ke situs resmi eksternal. Gunakan Mode WebView untuk membaca."
+                }
             )
         }
 
@@ -2025,7 +2150,10 @@ class HalamanRepository(
                 status = ChapterAccessStatus.PAYWALLED,
                 coinPrice = chapter.coinPrice,
                 unlockAtMillis = chapter.unlockAtMillis,
-                message = chapter.lockReason.ifBlank { "Bab ini berbayar atau terkunci di situs sumber." }
+                message = chapter.lockReason.ifBlank {
+                    if (isEn) "This chapter is paid or locked on the source site."
+                    else "Bab ini berbayar atau terkunci di situs sumber."
+                }
             )
         }
 
@@ -2037,7 +2165,11 @@ class HalamanRepository(
                 ChapterPagesResult(
                     pages = emptyList(),
                     status = ChapterAccessStatus.EMPTY,
-                    message = "Panel MangaDex tidak tersedia. Coba Mode WebView atau pilih grup rilis lain."
+                    message = if (isEn) {
+                        "MangaDex panels unavailable. Try WebView Mode or pick another scanlation group."
+                    } else {
+                        "Panel MangaDex tidak tersedia. Coba Mode WebView atau pilih grup rilis lain."
+                    }
                 )
             }
         } else if (chapter.sourceName.contains("MangaDex", ignoreCase = true) &&
@@ -2046,7 +2178,11 @@ class HalamanRepository(
             ChapterPagesResult(
                 pages = emptyList(),
                 status = ChapterAccessStatus.EMPTY,
-                message = "Bab ini dialihkan ke situs resmi eksternal. Gunakan Mode WebView untuk membaca."
+                message = if (isEn) {
+                    "This chapter redirects to an external official site. Use WebView Mode to read."
+                } else {
+                    "Bab ini dialihkan ke situs resmi eksternal. Gunakan Mode WebView untuk membaca."
+                }
             )
         } else if (chapter.externalUrl.startsWith("http", ignoreCase = true)) {
             fetcher.fetchGenericChapterPagesDetailed(
@@ -2059,7 +2195,7 @@ class HalamanRepository(
             ChapterPagesResult(
                 pages = emptyList(),
                 status = ChapterAccessStatus.EMPTY,
-                message = "Panel gambar bab tidak tersedia."
+                message = if (isEn) "Chapter image panels unavailable." else "Panel gambar bab tidak tersedia."
             )
         }
 
@@ -2094,8 +2230,9 @@ class HalamanRepository(
      */
     suspend fun runLiveSourceDiagnostic(
         source: ManhwaSource,
-        preferredLang: String = "id"
+        preferredLang: String = "en"
     ): SourceDiagnosticProbeResult {
+        val isEn = !preferredLang.equals("id", ignoreCase = true)
         val catRes = fetcher.fetchFromSource(
             source = source,
             query = "",
@@ -2105,14 +2242,16 @@ class HalamanRepository(
         val firstDraft = catRes.items.firstOrNull()
         val catalogOk = catRes.success && firstDraft != null
         val catalogNote = when {
-            catalogOk -> "${catRes.items.size} judul valid ditemukan."
+            catalogOk -> if (isEn) "${catRes.items.size} valid titles found." else "${catRes.items.size} judul valid ditemukan."
             catRes.httpCode == 403 || catRes.httpCode == 503 || catRes.statusMessage.contains("cloudflare", true) ->
-                "Perlu verifikasi WebView / Cloudflare."
-            !catRes.success -> catRes.statusMessage.ifBlank { "Gagal mengambil katalog." }
-            else -> "Katalog kosong."
+                if (isEn) "WebView / Cloudflare verification required." else "Perlu verifikasi WebView / Cloudflare."
+            !catRes.success -> catRes.statusMessage.ifBlank {
+                if (isEn) "Failed to fetch catalog." else "Gagal mengambil katalog."
+            }
+            else -> if (isEn) "Catalog is empty." else "Katalog kosong."
         }
         val traceParts = mutableListOf<String>()
-        if (catRes.httpCode > 0) traceParts.add("Katalog HTTP ${catRes.httpCode}")
+        if (catRes.httpCode > 0) traceParts.add(if (isEn) "Catalog HTTP ${catRes.httpCode}" else "Katalog HTTP ${catRes.httpCode}")
         if (catRes.endpointUrl.isNotBlank()) traceParts.add(catRes.endpointUrl.take(64))
 
         if (firstDraft == null) {
@@ -2124,7 +2263,7 @@ class HalamanRepository(
                 catalogCount = catRes.items.size,
                 catalogNote = catalogNote,
                 chaptersOk = false,
-                chaptersNote = "Dilewati karena katalog belum tersedia.",
+                chaptersNote = if (isEn) "Skipped because catalog is unavailable." else "Dilewati karena katalog belum tersedia.",
                 pagesOk = false,
                 accessStatus = if (catRes.httpCode == 403 || catRes.httpCode == 503) {
                     ChapterAccessStatus.BLOCKED
@@ -2132,7 +2271,7 @@ class HalamanRepository(
                     ChapterAccessStatus.EMPTY
                 },
                 testedChapterUrl = source.baseUrl,
-                pagesNote = "Selesaikan verifikasi sumber terlebih dahulu.",
+                pagesNote = if (isEn) "Complete source verification first." else "Selesaikan verifikasi sumber terlebih dahulu.",
                 technicalTrace = traceParts.joinToString(" · ")
             )
         }
@@ -2165,11 +2304,14 @@ class HalamanRepository(
         val chaptersOk = freeChaptersList.isNotEmpty()
         val chaptersNote = when {
             chaptersOk && hiddenPaidCount > 0 ->
-                "${freeChaptersList.size} bab gratis terbaca untuk ${firstDraft.title} ($hiddenPaidCount bab berbayar disembunyikan sementara)."
+                if (isEn) "${freeChaptersList.size} free chapters loaded for ${firstDraft.title} ($hiddenPaidCount paid chapters hidden)."
+                else "${freeChaptersList.size} bab gratis terbaca untuk ${firstDraft.title} ($hiddenPaidCount bab berbayar disembunyikan sementara)."
             chaptersOk ->
-                "${freeChaptersList.size} bab terbaca untuk ${firstDraft.title}."
+                if (isEn) "${freeChaptersList.size} chapters loaded for ${firstDraft.title}."
+                else "${freeChaptersList.size} bab terbaca untuk ${firstDraft.title}."
             else ->
-                "Daftar bab belum terbaca untuk ${firstDraft.title}."
+                if (isEn) "Chapter list not readable yet for ${firstDraft.title}."
+                else "Daftar bab belum terbaca untuk ${firstDraft.title}."
         }
 
         val nonLockedPreferred = chapters.filter {
@@ -2210,7 +2352,7 @@ class HalamanRepository(
                 pagesOk = false,
                 accessStatus = ChapterAccessStatus.EMPTY,
                 testedChapterUrl = firstDraft.sourceUrl,
-                pagesNote = "Tidak ada bab yang bisa dibuka untuk judul ini.",
+                pagesNote = if (isEn) "No readable chapter available for this title." else "Tidak ada bab yang bisa dibuka untuk judul ini.",
                 technicalTrace = traceParts.joinToString(" · ")
             )
         }
@@ -2221,7 +2363,7 @@ class HalamanRepository(
                 status = ChapterAccessStatus.PAYWALLED,
                 coinPrice = ch.coinPrice,
                 unlockAtMillis = ch.unlockAtMillis,
-                message = ch.lockReason.ifBlank { "Bab uji terkunci/berbayar." }
+                message = ch.lockReason.ifBlank { if (isEn) "Test chapter is locked/paid." else "Bab uji terkunci/berbayar." }
             )
             ch.externalUrl.contains("mangadex.org", ignoreCase = true) -> {
                 val mdPages = fetcher.fetchMangaDexChapterPages(ch.id)
@@ -2231,14 +2373,14 @@ class HalamanRepository(
                     ChapterPagesResult(
                         pages = emptyList(),
                         status = ChapterAccessStatus.EMPTY,
-                        message = "Halaman komik MangaDex tidak tersedia."
+                        message = if (isEn) "MangaDex comic pages unavailable." else "Halaman komik MangaDex tidak tersedia."
                     )
                 }
             }
             source.name.contains("MangaDex", ignoreCase = true) -> ChapterPagesResult(
                 pages = emptyList(),
                 status = ChapterAccessStatus.EMPTY,
-                message = "Bab dialihkan ke situs resmi eksternal."
+                message = if (isEn) "Chapter redirects to external official site." else "Bab dialihkan ke situs resmi eksternal."
             )
             ch.externalUrl.startsWith("http", ignoreCase = true) ->
                 fetcher.fetchGenericChapterPagesDetailed(
@@ -2248,7 +2390,7 @@ class HalamanRepository(
             else -> ChapterPagesResult(
                 pages = emptyList(),
                 status = ChapterAccessStatus.EMPTY,
-                message = "Tautan bab tidak valid."
+                message = if (isEn) "Invalid chapter link." else "Tautan bab tidak valid."
             )
         }
 
@@ -2272,27 +2414,39 @@ class HalamanRepository(
 
         val pagesOk = pageResult.status == ChapterAccessStatus.OK && pageResult.pages.isNotEmpty()
         val noiseNote = if (pageResult.filteredNoiseCount > 0) {
-            " (${pageResult.filteredNoiseCount} gambar luar komik/iklan disaring)"
+            if (isEn) " (${pageResult.filteredNoiseCount} non-comic/ad images filtered)"
+            else " (${pageResult.filteredNoiseCount} gambar luar komik/iklan disaring)"
         } else ""
         val testedChapterLabel = targetChapter.title.ifBlank {
             val numStr = if (targetChapter.number % 1.0 == 0.0) targetChapter.number.toInt().toString() else targetChapter.number.toString()
-            "Bab $numStr"
+            if (isEn) "Chapter $numStr" else "Bab $numStr"
         }
         val skippedPaywallNote = if (skippedPaywalledCount > 0) {
-            " (bab terbaru terkunci akses awal, otomatis menguji $testedChapterLabel gratis)"
+            if (isEn) " (latest chapter is early-access locked, automatically tested free $testedChapterLabel)"
+            else " (bab terbaru terkunci akses awal, otomatis menguji $testedChapterLabel gratis)"
         } else ""
         val pagesNote = when {
-            pagesOk -> "${pageResult.pages.size} halaman komik berhasil dimuat$skippedPaywallNote$noiseNote."
+            pagesOk ->
+                if (isEn) "${pageResult.pages.size} comic pages loaded$skippedPaywallNote$noiseNote."
+                else "${pageResult.pages.size} halaman komik berhasil dimuat$skippedPaywallNote$noiseNote."
             pageResult.status == ChapterAccessStatus.PAYWALLED ->
-                "Bab terbaru sedang akses awal/berbayar ($skippedPaywalledCount bab dicek). Coba buka Mode WebView."
+                if (isEn) "Latest chapters are early-access/paid ($skippedPaywalledCount checked). Try WebView Mode."
+                else "Bab terbaru sedang akses awal/berbayar ($skippedPaywalledCount bab dicek). Coba buka Mode WebView."
             pageResult.status == ChapterAccessStatus.BLOCKED ->
-                "Situs membatasi akses otomatis$noiseNote — ketuk Verifikasi WebView."
+                if (isEn) "Site restricts automated access$noiseNote — tap Verify WebView."
+                else "Situs membatasi akses otomatis$noiseNote — ketuk Verifikasi WebView."
             else ->
-                (pageResult.message.ifBlank { "Halaman isi komik belum ditemukan." }) + noiseNote
+                (pageResult.message.ifBlank {
+                    if (isEn) "Chapter content pages not found yet." else "Halaman isi komik belum ditemukan."
+                }) + noiseNote
         }
-        traceParts.add("Halaman: ${pageResult.status.name}")
-        if (skippedPaywalledCount > 0) traceParts.add("Bab berbayar dilewati: $skippedPaywalledCount")
-        if (pageResult.filteredNoiseCount > 0) traceParts.add("Disaring: ${pageResult.filteredNoiseCount}")
+        traceParts.add(if (isEn) "Pages: ${pageResult.status.name}" else "Halaman: ${pageResult.status.name}")
+        if (skippedPaywalledCount > 0) {
+            traceParts.add(if (isEn) "Paid chapters skipped: $skippedPaywalledCount" else "Bab berbayar dilewati: $skippedPaywalledCount")
+        }
+        if (pageResult.filteredNoiseCount > 0) {
+            traceParts.add(if (isEn) "Filtered: ${pageResult.filteredNoiseCount}" else "Disaring: ${pageResult.filteredNoiseCount}")
+        }
         if (targetChapter.externalUrl.isNotBlank()) traceParts.add(targetChapter.externalUrl.take(64))
 
         return SourceDiagnosticProbeResult(
@@ -2317,24 +2471,58 @@ class HalamanRepository(
         )
     }
 
-    suspend fun downloadChapterOffline(manhwa: ManhwaItem, chapter: ChapterSummary): Result<Unit> {
+    suspend fun downloadChapterOffline(
+        manhwa: ManhwaItem,
+        chapter: ChapterSummary,
+        preferredLang: String = "en"
+    ): Result<Unit> {
+        val isEn = !preferredLang.equals("id", ignoreCase = true)
         if (chapter.accessState == ChapterAccessState.EXTERNAL) {
-            return Result.failure(IllegalStateException("Bab eksternal hanya dapat dibuka di situs resmi."))
+            return Result.failure(
+                IllegalStateException(
+                    if (isEn) "External chapters can only be opened on the official site."
+                    else "Bab eksternal hanya dapat dibuka di situs resmi."
+                )
+            )
         }
         if (chapter.accessState == ChapterAccessState.UPCOMING) {
-            return Result.failure(IllegalStateException("Bab mendatang belum tersedia untuk diunduh offline."))
+            return Result.failure(
+                IllegalStateException(
+                    if (isEn) "Upcoming chapters are not available for offline download yet."
+                    else "Bab mendatang belum tersedia untuk diunduh offline."
+                )
+            )
         }
         if (chapter.isLocked || chapter.accessState == ChapterAccessState.PAID) {
-            return Result.failure(IllegalStateException("Bab berbayar/terkunci tidak dapat diunduh offline."))
+            return Result.failure(
+                IllegalStateException(
+                    if (isEn) "Paid/locked chapters cannot be downloaded offline."
+                    else "Bab berbayar/terkunci tidak dapat diunduh offline."
+                )
+            )
         }
         return try {
-            val result = loadChapterPagesDetailed(manhwa, chapter)
+            val result = loadChapterPagesDetailed(manhwa, chapter, preferredLang = preferredLang)
             if (result.status == ChapterAccessStatus.PAYWALLED) {
-                return Result.failure(IllegalStateException(result.message.ifBlank { "Bab berbayar/terkunci tidak dapat diunduh offline." }))
+                return Result.failure(
+                    IllegalStateException(
+                        result.message.ifBlank {
+                            if (isEn) "Paid/locked chapters cannot be downloaded offline."
+                            else "Bab berbayar/terkunci tidak dapat diunduh offline."
+                        }
+                    )
+                )
             }
             val pages = result.pages
             if (pages.isEmpty()) {
-                return Result.failure(IllegalStateException(result.message.ifBlank { "Tidak ada panel gambar yang dapat diunduh." }))
+                return Result.failure(
+                    IllegalStateException(
+                        result.message.ifBlank {
+                            if (isEn) "No image panels available to download."
+                            else "Tidak ada panel gambar yang dapat diunduh."
+                        }
+                    )
+                )
             }
             val payload = pages.mapNotNull { it.imageUrl ?: it.textParagraph }.joinToString(PAGE_DELIMITER)
             val resolvedReferer = MangaRouteParser.pickBestCoverReferer(

@@ -11,6 +11,7 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.Transaction
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.example.data.model.AdapterType
@@ -653,6 +654,9 @@ interface GuestDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertManhwa(item: GuestManhwaEntity)
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertManhwaBatch(items: List<GuestManhwaEntity>)
+
     @Query("DELETE FROM guest_library WHERE id = :id")
     suspend fun deleteManhwa(id: String)
 
@@ -727,6 +731,16 @@ data class PendingPageCheckpointEntity(
     val createdAtMillis: Long
 )
 
+@Entity(tableName = "source_candidate_states")
+data class SourceCandidateStateEntity(
+    @PrimaryKey val candidateKey: String,
+    val sourceId: String,
+    val genreKey: String,
+    val normalizedTitleKey: String,
+    val state: String,
+    val updatedAtMillis: Long
+)
+
 @Dao
 interface WaveStagingDao {
     @Query("SELECT * FROM pending_page_checkpoints WHERE pairKey = :pairKey LIMIT 1")
@@ -743,6 +757,38 @@ interface WaveStagingDao {
 
     @Query("DELETE FROM pending_page_checkpoints")
     suspend fun clearAllCheckpoints()
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertCandidateStates(entities: List<SourceCandidateStateEntity>)
+
+    @Query("SELECT * FROM source_candidate_states")
+    suspend fun getAllCandidateStates(): List<SourceCandidateStateEntity>
+
+    @Query(
+        """
+        DELETE FROM source_candidate_states
+        WHERE sourceId = :sourceId
+          AND state = 'REJECTED'
+          AND (:allGenres = 1 OR genreKey = :genreKey)
+        """
+    )
+    suspend fun deleteRejectedCandidateStates(
+        sourceId: String,
+        genreKey: String,
+        allGenres: Int
+    )
+
+    @Transaction
+    suspend fun commitCandidateStatesAndCheckpointIndex(
+        entities: List<SourceCandidateStateEntity>,
+        pairKey: String,
+        nextIndex: Int
+    ) {
+        if (entities.isNotEmpty()) {
+            upsertCandidateStates(entities)
+        }
+        updateNextCandidateIndex(pairKey, nextIndex)
+    }
 }
 
 @Database(
@@ -758,9 +804,10 @@ interface WaveStagingDao {
         CachedChapterEntity::class,
         ChapterCacheMetaEntity::class,
         CachedChapterPagesEntity::class,
-        PendingPageCheckpointEntity::class
+        PendingPageCheckpointEntity::class,
+        SourceCandidateStateEntity::class
     ],
-    version = 11,
+    version = 12,
     exportSchema = false
 )
 abstract class HalamanDatabase : RoomDatabase() {
@@ -1037,6 +1084,23 @@ abstract class HalamanDatabase : RoomDatabase() {
             }
         }
 
+        internal val MIGRATION_11_12 = object : Migration(11, 12) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS source_candidate_states (
+                        candidateKey TEXT NOT NULL PRIMARY KEY,
+                        sourceId TEXT NOT NULL,
+                        genreKey TEXT NOT NULL,
+                        normalizedTitleKey TEXT NOT NULL,
+                        state TEXT NOT NULL,
+                        updatedAtMillis INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun getInstance(context: Context): HalamanDatabase =
             INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -1051,7 +1115,8 @@ abstract class HalamanDatabase : RoomDatabase() {
                     MIGRATION_7_8,
                     MIGRATION_8_9,
                     MIGRATION_9_10,
-                    MIGRATION_10_11
+                    MIGRATION_10_11,
+                    MIGRATION_11_12
                 )
                     .fallbackToDestructiveMigration(true)
                     .build()

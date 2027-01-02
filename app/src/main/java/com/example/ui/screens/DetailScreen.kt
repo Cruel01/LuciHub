@@ -174,7 +174,8 @@ fun DetailScreen(
     onReloadDetail: (ManhwaItem) -> Unit = onLoadDetail,
     cachedAtMillis: Long = 0L,
     chapterStatus: DetailChapterStatusState = DetailChapterStatusState(),
-    onCoverLoadFailed: (ManhwaItem, com.example.core.ImageFailureKind) -> Unit = { _, _ -> }
+    onCoverLoadFailed: (ManhwaItem, com.example.core.ImageFailureKind) -> Unit = { _, _ -> },
+    initialChapterLanguage: String? = null
 ) {
     BackHandler { onBack() }
     LaunchedEffect(manhwa.id) { onLoadDetail(manhwa) }
@@ -195,6 +196,17 @@ fun DetailScreen(
     }
 
     // Chapter list & batch download controls
+    val isMangaDexSource = manhwa.primarySourceId == "src_mangadex"
+    val initialLangNormalized = remember(manhwa.id, initialChapterLanguage) {
+        when (initialChapterLanguage?.trim()?.lowercase()) {
+            "en" -> "en"
+            "id" -> "id"
+            else -> "en" // Default EN on MangaDex detail pages
+        }
+    }
+    var selectedChapterLang by remember(manhwa.id, initialLangNormalized) {
+        mutableStateOf(initialLangNormalized)
+    }
     var chapterQuery by remember { mutableStateOf("") }
     var sortNewest by remember { mutableStateOf(true) }
     var currentPage by remember(manhwa.id) { mutableIntStateOf(1) }
@@ -203,16 +215,47 @@ fun DetailScreen(
     var batchSelectMode by remember(manhwa.id) { mutableStateOf(false) }
     var selectedChapterIds by remember(manhwa.id) { mutableStateOf(setOf<String>()) }
 
+    fun switchChapterLanguage(nextLang: String) {
+        val normalized = if (nextLang.equals("en", ignoreCase = true)) "en" else "id"
+        if (selectedChapterLang == normalized) return
+        selectedChapterLang = normalized
+        currentPage = 1
+        selectedChapterIds = emptySet()
+        batchSelectMode = false
+    }
+
+    val (enChapterCount, idChapterCount) = remember(chapters) {
+        var en = 0
+        var id = 0
+        chapters.forEach { ch ->
+            when (ch.languageCode.trim().lowercase()) {
+                "en" -> en++
+                "id" -> id++
+            }
+        }
+        en to id
+    }
+
     val cleanedSynopsis = remember(manhwa.synopsis, hydratedSynopsis) {
         cleanSynopsisText(hydratedSynopsis).ifBlank { cleanSynopsisText(manhwa.synopsis) }
     }
 
-    val filteredChapters = remember(chapters, chapterQuery, sortNewest) {
-        val trimmed = chapterQuery.trim()
-        val list = if (trimmed.isBlank()) {
+    val languageFilteredChapters = remember(chapters, isMangaDexSource, selectedChapterLang) {
+        if (!isMangaDexSource) {
             chapters
         } else {
             chapters.filter { ch ->
+                ch.languageCode.trim().lowercase() == selectedChapterLang
+            }
+        }
+    }
+
+    val filteredChapters = remember(languageFilteredChapters, chapterQuery, sortNewest) {
+        val trimmed = chapterQuery.trim()
+        val list = if (trimmed.isBlank()) {
+            languageFilteredChapters
+        } else {
+            languageFilteredChapters.filter { ch ->
                 val numStr = formatChapterNumber(ch.number)
                 numStr.contains(trimmed, ignoreCase = true) ||
                     ch.title.contains(trimmed, ignoreCase = true)
@@ -227,7 +270,7 @@ fun DetailScreen(
 
     val safePageSize = pageSize.coerceIn(10, 50)
     val totalPages = ((filteredChapters.size + safePageSize - 1) / safePageSize).coerceAtLeast(1)
-    LaunchedEffect(totalPages, chapterQuery, sortNewest, safePageSize) {
+    LaunchedEffect(totalPages, chapterQuery, sortNewest, safePageSize, selectedChapterLang) {
         if (currentPage > totalPages) currentPage = 1
     }
 
@@ -364,8 +407,8 @@ fun DetailScreen(
                             modifier = Modifier.testTag("detail_rating_status_pill")
                         ) {
                             Text(
-                                text = if (manhwa.rating > 0) "★ %.1f · %s".format(manhwa.rating, manhwa.statusEnum().label)
-                                else manhwa.statusEnum().label,
+                                text = if (manhwa.rating > 0) "★ %.1f · %s".format(manhwa.rating, manhwa.statusEnum().displayLabel(isEn))
+                                else manhwa.statusEnum().displayLabel(isEn),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurface,
                                 maxLines = 1,
@@ -636,7 +679,11 @@ fun DetailScreen(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        text = "Mengunduh ${batchDownload.currentChapterTitle} (${batchDownload.completed + batchDownload.failed}/${batchDownload.total})",
+                                        text = if (isEn) {
+                                            "Downloading ${batchDownload.currentChapterTitle} (${batchDownload.completed + batchDownload.failed}/${batchDownload.total})"
+                                        } else {
+                                            "Mengunduh ${batchDownload.currentChapterTitle} (${batchDownload.completed + batchDownload.failed}/${batchDownload.total})"
+                                        },
                                         style = MaterialTheme.typography.labelLarge,
                                         color = MaterialTheme.colorScheme.onPrimaryContainer,
                                         maxLines = 1,
@@ -888,6 +935,31 @@ fun DetailScreen(
                         }
                     }
 
+                    if (isMangaDexSource) {
+                        IosSegmentedPill(
+                            options = listOf(
+                                IosSegmentOption(
+                                    value = "en",
+                                    label = "EN ($enChapterCount)",
+                                    testTag = "detail_chapter_lang_en"
+                                ),
+                                IosSegmentOption(
+                                    value = "id",
+                                    label = "ID ($idChapterCount)",
+                                    testTag = "detail_chapter_lang_id"
+                                )
+                            ),
+                            selectedValue = selectedChapterLang,
+                            onSelect = { nextLang -> switchChapterLanguage(nextLang) },
+                            indicatorColor = MaterialTheme.colorScheme.primary,
+                            selectedTextColor = Color.White,
+                            unselectedTextColor = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("detail_chapter_lang_pill")
+                        )
+                    }
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -958,11 +1030,43 @@ fun DetailScreen(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
+                            val altLang = if (selectedChapterLang == "id") "en" else "id"
+                            val altCount = if (altLang == "en") enChapterCount else idChapterCount
+                            val showLangEmptyQuickSwitch = isMangaDexSource &&
+                                chapterQuery.isBlank() &&
+                                languageFilteredChapters.isEmpty() &&
+                                altCount > 0
                             Text(
-                                text = if (isEn) "No matching chapters found." else "Tidak ada bab yang cocok.",
-                                style = MaterialTheme.typography.titleSmall
+                                text = when {
+                                    showLangEmptyQuickSwitch ->
+                                        if (isEn) {
+                                            "No ${selectedChapterLang.uppercase()} chapters available."
+                                        } else {
+                                            "Belum ada bab bahasa ${selectedChapterLang.uppercase()}."
+                                        }
+                                    else ->
+                                        if (isEn) "No matching chapters found." else "Tidak ada bab yang cocok."
+                                },
+                                style = MaterialTheme.typography.titleSmall,
+                                textAlign = TextAlign.Center
                             )
-                            if (chapterQuery.isNotBlank()) {
+                            if (showLangEmptyQuickSwitch) {
+                                Button(
+                                    onClick = { switchChapterLanguage(altLang) },
+                                    shape = RoundedCornerShape(50.dp),
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("detail_lang_quick_switch_button")
+                                ) {
+                                    Text(
+                                        if (isEn) {
+                                            "Switch to ${altLang.uppercase()} ($altCount)"
+                                        } else {
+                                            "Lihat ${altLang.uppercase()} ($altCount)"
+                                        }
+                                    )
+                                }
+                            } else if (chapterQuery.isNotBlank()) {
                                 TextButton(
                                     onClick = {
                                         chapterQuery = ""
@@ -1307,7 +1411,7 @@ fun DetailScreen(
         val targetUrl = manhwa.sourceUrls.firstOrNull { it.startsWith("http", ignoreCase = true) }.orEmpty()
         if (targetUrl.isNotBlank()) {
             SourceVerificationWebViewDialog(
-                sourceName = manhwa.sourceNames.firstOrNull() ?: "Sumber",
+                sourceName = manhwa.sourceNames.firstOrNull() ?: if (isEn) "Source" else "Sumber",
                 targetUrl = targetUrl,
                 onDismiss = { showWebViewVerify = false },
                 onVerifiedAndRetry = {

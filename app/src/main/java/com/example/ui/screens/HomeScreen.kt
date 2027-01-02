@@ -75,7 +75,6 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.core.LocalAppStrings
 import com.example.core.formatRelativeTime
-import com.example.core.timeBasedGreeting
 import com.example.data.model.ManhwaItem
 import com.example.data.model.ReadingProgress
 import com.example.data.model.curatedBuiltInSources
@@ -100,17 +99,18 @@ import com.example.viewmodel.HalamanUiState
 private data class GenreTile(
     val name: String,
     val subtitle: String,
+    val subtitleEn: String,
     val icon: ImageVector,
     val tint: Color
 )
 
 private val homeGenreTiles = listOf(
-    GenreTile("Action", "Laga cepat", Icons.Rounded.Bolt, Color(0xFFD76E3F)),          // Fox jacket orange
-    GenreTile("Romance", "Hangat", Icons.Rounded.Favorite, Color(0xFFB54B45)),         // Crimson scarf
-    GenreTile("Fantasy", "Dunia sihir", Icons.Rounded.AutoFixHigh, Color(0xFF48787C)), // Icon muted teal
-    GenreTile("Comedy", "Santai", Icons.Rounded.SentimentVerySatisfied, Color(0xFFD8A85B)), // Blonde gold
-    GenreTile("Murim", "Pendekar", Icons.Rounded.LocalFireDepartment, Color(0xFF9E4A37)),   // Rust bark
-    GenreTile("Slice of Life", "Harian", Icons.Rounded.Spa, Color(0xFF489964))         // Emerald eye green
+    GenreTile("Action", "Laga cepat", "Fast action", Icons.Rounded.Bolt, Color(0xFFD76E3F)),          // Fox jacket orange
+    GenreTile("Romance", "Hangat", "Warm", Icons.Rounded.Favorite, Color(0xFFB54B45)),         // Crimson scarf
+    GenreTile("Fantasy", "Dunia sihir", "Magic world", Icons.Rounded.AutoFixHigh, Color(0xFF48787C)), // Icon muted teal
+    GenreTile("Comedy", "Santai", "Lighthearted", Icons.Rounded.SentimentVerySatisfied, Color(0xFFD8A85B)), // Blonde gold
+    GenreTile("Murim", "Pendekar", "Martial arts", Icons.Rounded.LocalFireDepartment, Color(0xFF9E4A37)),   // Rust bark
+    GenreTile("Slice of Life", "Harian", "Daily life", Icons.Rounded.Spa, Color(0xFF489964))         // Emerald eye green
 )
 
 @Composable
@@ -132,6 +132,7 @@ fun HomeScreen(
     onRequestMissingCovers: (List<ManhwaItem>) -> Unit = {}
 ) {
     val strings = LocalAppStrings.current
+    val isEn = strings.langCode == "en"
     val libraryById = remember(state.library) { state.library.associateBy { it.id } }
     val progressByManhwaId = remember(state.progressList) { state.progressList.associateBy { it.manhwaId } }
     val missingCoverIdsKey = remember(state.library) {
@@ -278,6 +279,7 @@ fun HomeScreen(
                                 score = rec.matchScore.toInt(),
                                 reason = rec.reason,
                                 isFavorite = item?.favorite ?: false,
+                                isEn = isEn,
                                 onOpen = { onOpenDetail(rec.manhwaId) },
                                 onQuickBookmark = { if (item != null) onToggleFavorite(item) },
                                 onCoverLoadFailed = { kind ->
@@ -398,14 +400,21 @@ fun HomeScreen(
                         ) {
                             Image(
                                 painter = painterResource(id = R.drawable.img_empty_library_1798038088370),
-                                contentDescription = "Rak manhwa masih kosong",
+                                contentDescription = if (isEn) "Empty manhwa shelf" else "Rak manhwa masih kosong",
                                 modifier = Modifier
                                     .size(116.dp)
                                     .clip(RoundedCornerShape(20.dp))
                             )
-                            Text("Rak LuciHub masih kosong", style = MaterialTheme.typography.titleMedium)
                             Text(
-                                "Ketuk tombol di bawah untuk mengambil bacaan dari sumber komik yang tersedia.",
+                                text = if (isEn) "LuciHub Shelf is Empty" else "Rak LuciHub masih kosong",
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                            Text(
+                                text = if (isEn) {
+                                    "Tap the button below to fetch comics from available reading sources."
+                                } else {
+                                    "Ketuk tombol di bawah untuk mengambil bacaan dari sumber komik yang tersedia."
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -504,7 +513,7 @@ fun HomeScreen(
                                             verticalAlignment = Alignment.Bottom
                                         ) {
                                             Text(
-                                                text = if (count > 0) "$count" else tile.subtitle,
+                                                text = if (count > 0) "$count" else if (isEn) tile.subtitleEn else tile.subtitle,
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                                             )
@@ -609,7 +618,7 @@ fun HomeScreen(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Settings,
-                            contentDescription = "Pengaturan",
+                            contentDescription = if (isEn) "Settings" else "Pengaturan",
                             tint = MaterialTheme.colorScheme.onBackground,
                             modifier = Modifier.size(22.dp)
                         )
@@ -734,7 +743,11 @@ private fun LatestUpdateStoreCard(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = if (item.totalChapters > 0) "Bab ${item.totalChapters}" else item.statusEnum().label,
+                            text = if (item.totalChapters > 0) {
+                                if (langCode == "en") "Ch. ${item.totalChapters}" else "Bab ${item.totalChapters}"
+                            } else {
+                                item.statusEnum().displayLabel(langCode == "en")
+                            },
                             style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
                             color = MaterialTheme.colorScheme.onSurface
                         )
@@ -871,7 +884,7 @@ private fun CompactManhwaCard(
             }
             QuickPlusButton(
                 isActive = item.favorite,
-                contentDescription = "Simpan ${item.title}",
+                contentDescription = if (isEn) "Save ${item.title}" else "Simpan ${item.title}",
                 onClick = onQuickBookmark,
                 modifier = Modifier.align(Alignment.BottomEnd),
                 testTag = "quick_fav_${item.id}"
@@ -904,6 +917,7 @@ private fun RecommendationCard(
     score: Int,
     reason: String,
     isFavorite: Boolean,
+    isEn: Boolean = false,
     onOpen: () -> Unit,
     onQuickBookmark: () -> Unit,
     onCoverLoadFailed: (com.example.core.ImageFailureKind) -> Unit = {}
@@ -967,7 +981,7 @@ private fun RecommendationCard(
                         modifier = Modifier.size(14.dp)
                     )
                     Text(
-                        text = "$score% cocok",
+                        text = if (isEn) "$score% match" else "$score% cocok",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.primary
                     )

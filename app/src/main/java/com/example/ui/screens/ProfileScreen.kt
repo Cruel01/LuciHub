@@ -277,7 +277,7 @@ fun ProfileScreen(
                         ) {
                             StatMiniCard(
                                 label = if (isEn) "Read Time" else "Waktu Baca",
-                                value = formatDurationIndonesian(totalSeconds),
+                                value = formatDurationIndonesian(totalSeconds, isEn = isEn),
                                 icon = Icons.Rounded.Schedule,
                                 modifier = Modifier.weight(1f)
                             )
@@ -468,7 +468,7 @@ fun ProfileScreen(
                                             modifier = Modifier.weight(1f)
                                         )
                                         Text(
-                                            "${prog.percentComplete.toInt()}% · ${formatDurationIndonesian(prog.readingSeconds)}",
+                                            "${prog.percentComplete.toInt()}% · ${formatDurationIndonesian(prog.readingSeconds, isEn = isEn)}",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.primary
                                         )
@@ -576,7 +576,7 @@ fun ProfileScreen(
 
                                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                         Text(
-                                            text = formatDurationIndonesian(totalSeconds),
+                                            text = formatDurationIndonesian(totalSeconds, isEn = isEn),
                                             style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
                                             color = MaterialTheme.colorScheme.onSurface
                                         )
@@ -656,13 +656,13 @@ fun ProfileScreen(
                                     ) {
                                         Icon(
                                             imageVector = badgeIconForKey(badge.iconKey),
-                                            contentDescription = badge.title,
+                                            contentDescription = badge.displayTitle(isEn),
                                             tint = if (isUnlocked) MaterialTheme.colorScheme.primary
                                             else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
                                             modifier = Modifier.size(26.dp)
                                         )
                                         Text(
-                                            text = badge.title,
+                                            text = badge.displayTitle(isEn),
                                             style = MaterialTheme.typography.labelSmall,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis

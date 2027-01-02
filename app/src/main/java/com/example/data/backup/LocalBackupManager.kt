@@ -53,7 +53,7 @@ object LocalBackupManager {
                 .put("nightStartHour", prefs.nightStartHour.coerceIn(15, 23))
                 .put("readerFontSizeSp", prefs.readerFontSizeSp.toDouble().coerceIn(14.0, 28.0))
                 .put("readerSurfaceMode", prefs.readerSurfaceMode.name)
-                .put("appLanguage", if (prefs.appLanguage == "en") "en" else "id")
+                .put("appLanguage", if (prefs.appLanguage.equals("id", ignoreCase = true)) "id" else "en")
                 .put("chapterPageSize", prefs.chapterPageSize.coerceIn(10, 100))
                 .put("continuousReading", prefs.continuousReading)
                 .put("autoScrollSpeedPxPerSec", prefs.autoScrollSpeedPxPerSec.coerceIn(60, 420))
@@ -140,17 +140,17 @@ object LocalBackupManager {
 
     fun decodeBackupJson(rawJson: String): Result<LocalBackupSnapshot> {
         if (rawJson.isBlank()) {
-            return Result.failure(IllegalArgumentException("File backup kosong."))
+            return Result.failure(IllegalArgumentException("Backup file is empty."))
         }
         if (rawJson.toByteArray(Charsets.UTF_8).size > MAX_BACKUP_BYTES) {
-            return Result.failure(IllegalArgumentException("Ukuran file backup melebihi batas 5 MB."))
+            return Result.failure(IllegalArgumentException("Backup file size exceeds the 5 MB limit."))
         }
         return runCatching {
             val root = JSONObject(rawJson)
             val version = root.optInt("schemaVersion", -1)
             if (version != BACKUP_SCHEMA_VERSION) {
                 throw IllegalArgumentException(
-                    "Versi format backup tidak didukung (v$version). Gunakan file backup LuciHub v$BACKUP_SCHEMA_VERSION."
+                    "Unsupported backup format version (v$version). Use a LuciHub v$BACKUP_SCHEMA_VERSION backup file."
                 )
             }
             val exportedAt = root.optLong("exportedAtMillis", System.currentTimeMillis())
@@ -162,7 +162,7 @@ object LocalBackupManager {
                     nightStartHour = p.optInt("nightStartHour", 18).coerceIn(15, 23),
                     readerFontSizeSp = p.optDouble("readerFontSizeSp", 17.0).toFloat().coerceIn(14f, 28f),
                     readerSurfaceMode = ReaderSurfaceMode.fromRaw(p.optString("readerSurfaceMode")),
-                    appLanguage = if (p.optString("appLanguage").equals("en", ignoreCase = true)) "en" else "id",
+                    appLanguage = if (p.optString("appLanguage").equals("id", ignoreCase = true)) "id" else "en",
                     chapterPageSize = p.optInt("chapterPageSize", 20).coerceIn(10, 100),
                     continuousReading = p.optBoolean("continuousReading", false),
                     autoScrollSpeedPxPerSec = p.optInt("autoScrollSpeedPxPerSec", 180).coerceIn(60, 420),

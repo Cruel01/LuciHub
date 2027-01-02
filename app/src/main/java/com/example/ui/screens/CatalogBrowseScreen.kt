@@ -792,7 +792,8 @@ private fun BrowseWorkCard(
                 )
                 val metaLabel = when {
                     group.popularitySourceLabel.isNotBlank() -> group.popularitySourceLabel
-                    group.orderingVerified && group.updatedAtMillis > 0L -> formatRelativeTime(group.updatedAtMillis)
+                    group.orderingVerified && group.updatedAtMillis > 0L ->
+                        formatRelativeTime(group.updatedAtMillis, if (isEn) "en" else "id")
                     else -> if (isEn) "Source order" else "Urutan sumber"
                 }
                 Text(

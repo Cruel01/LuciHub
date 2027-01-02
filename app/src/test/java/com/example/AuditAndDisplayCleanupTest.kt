@@ -161,11 +161,11 @@ class AuditAndDisplayCleanupTest {
         // Decoded HTML entity in wrapping title + clean chapter count underneath
         composeRule.onNodeWithText("A Villain's Will to Survive", substring = true)
             .assertIsDisplayed()
-        composeRule.onNodeWithText("77 bab", substring = true)
+        composeRule.onNodeWithText("77 ch", substring = true)
             .assertIsDisplayed()
         // Generic slogan must NOT appear; loading indicator shows instead
         composeRule.onNodeWithText("Read manga and manhwa online for free").assertDoesNotExist()
-        composeRule.onNodeWithText("Memuat sinopsis...").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Loading synopsis...").performScrollTo().assertIsDisplayed()
         // Paid chapter remains visible with Berbayar badge & clean subtitle (no "1 day ago" leak)
         composeRule.onNode(hasScrollToNodeAction())
             .performScrollToNode(hasTestTag("chapter_row_ch_77"))

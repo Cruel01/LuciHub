@@ -72,14 +72,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import com.example.core.NetworkImageLoader
+import com.example.core.LocalAppStrings
 import com.example.core.WebViewCookieBridge
+import com.example.core.WebViewDiagnostics
 import com.example.core.WebViewRequestFilter
 import kotlinx.coroutines.delay
 
 enum class WebViewVerificationState {
     LOADING,
     SUCCESS,
+    CHALLENGE_REQUIRED,
     NETWORK_ERROR,
     HTTP_ERROR,
     SSL_ERROR,
@@ -94,7 +96,15 @@ data class WebViewVerificationUiSnapshot(
     val errorCode: Int? = null,
     val message: String = "",
     val loadGeneration: Int = 0,
-    val hasCookie: Boolean = false
+    val hasCookie: Boolean = false,
+    val didCrash: Boolean? = null,
+    val rendererPriorityAtExit: Int? = null,
+    val challengeDetected: Boolean = false,
+    val providerPackage: String = "",
+    val providerVersion: String = "",
+    val initialHost: String = "",
+    val finalHost: String = "",
+    val durationMs: Long = 0L
 ) {
     val isErrorState: Boolean
         get() = state == WebViewVerificationState.NETWORK_ERROR ||
@@ -103,6 +113,56 @@ data class WebViewVerificationUiSnapshot(
             state == WebViewVerificationState.TIMEOUT ||
             state == WebViewVerificationState.RENDER_PROCESS_GONE
 }
+
+internal fun reduceWebViewPageFinished(
+    current: WebViewVerificationUiSnapshot,
+    url: String?,
+    hasCookie: Boolean,
+    challengeDetected: Boolean,
+    durationMs: Long = 0L
+): WebViewVerificationUiSnapshot {
+    val nextUrl = url?.takeIf { it.isNotBlank() } ?: current.mainFrameUrl
+    val nextHost = WebViewDiagnostics.hostOf(nextUrl).ifBlank { current.finalHost }
+    if (current.isErrorState) {
+        return current.copy(
+            hasCookie = hasCookie,
+            finalHost = nextHost,
+            durationMs = durationMs.coerceAtLeast(current.durationMs)
+        )
+    }
+    // Cloudflare cookie alone NEVER proves verification succeeded while challenge page is still shown
+    val nextState = if (challengeDetected) {
+        WebViewVerificationState.CHALLENGE_REQUIRED
+    } else {
+        WebViewVerificationState.SUCCESS
+    }
+    return current.copy(
+        state = nextState,
+        mainFrameUrl = nextUrl,
+        hasCookie = hasCookie,
+        challengeDetected = challengeDetected,
+        finalHost = nextHost,
+        durationMs = durationMs.coerceAtLeast(0L)
+    )
+}
+
+internal fun reduceWebViewRenderProcessGone(
+    current: WebViewVerificationUiSnapshot,
+    didCrash: Boolean?,
+    rendererPriorityAtExit: Int?,
+    durationMs: Long = 0L,
+    isEn: Boolean = false
+): WebViewVerificationUiSnapshot = current.copy(
+    state = WebViewVerificationState.RENDER_PROCESS_GONE,
+    didCrash = didCrash,
+    rendererPriorityAtExit = rendererPriorityAtExit,
+    durationMs = durationMs.coerceAtLeast(0L),
+    message = WebViewDiagnostics.formatRendererGoneMessage(
+        didCrash = didCrash,
+        priority = rendererPriorityAtExit,
+        isEn = isEn
+    )
+)
 
 internal fun sanitizeExternalBrowserUrl(rawUrl: String): String? {
     val trimmed = rawUrl.trim()
@@ -132,13 +192,17 @@ internal fun WebViewVerificationErrorCard(
     onClose: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val isEn = LocalAppStrings.current.langCode == "en"
     val titleText = when (snapshot.state) {
-        WebViewVerificationState.NETWORK_ERROR -> "Gagal Terhubung ke Situs"
-        WebViewVerificationState.HTTP_ERROR -> "Halaman Tidak Dapat Dimuat"
-        WebViewVerificationState.SSL_ERROR -> "Koneksi Aman Bermasalah"
-        WebViewVerificationState.TIMEOUT -> "Waktu Muat Habis"
-        WebViewVerificationState.RENDER_PROCESS_GONE -> "Halaman Dihentikan Sistem"
-        else -> "Halaman Belum Siap"
+        WebViewVerificationState.NETWORK_ERROR -> if (isEn) "Could Not Connect to Site" else "Gagal Terhubung ke Situs"
+        WebViewVerificationState.HTTP_ERROR -> if (isEn) "Page Could Not Be Loaded" else "Halaman Tidak Dapat Dimuat"
+        WebViewVerificationState.SSL_ERROR -> if (isEn) "Secure Connection Issue" else "Koneksi Aman Bermasalah"
+        WebViewVerificationState.TIMEOUT -> if (isEn) "Loading Timed Out" else "Waktu Muat Habis"
+        WebViewVerificationState.RENDER_PROCESS_GONE -> when (snapshot.didCrash) {
+            true -> if (isEn) "Site View Crashed" else "Proses Tampilan Crash"
+            else -> if (isEn) "Page Stopped by System" else "Halaman Dihentikan Sistem"
+        }
+        else -> if (isEn) "Page Not Ready Yet" else "Halaman Belum Siap"
     }
 
     Column(
@@ -201,7 +265,7 @@ internal fun WebViewVerificationErrorCard(
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Muat Ulang")
+                    Text(if (isEn) "Reload" else "Muat Ulang")
                 }
                 OutlinedButton(
                     onClick = onOpenBrowser,
@@ -217,7 +281,7 @@ internal fun WebViewVerificationErrorCard(
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Buka di Browser")
+                    Text(if (isEn) "Open in Browser" else "Buka di Browser")
                 }
                 TextButton(
                     onClick = onClose,
@@ -227,7 +291,7 @@ internal fun WebViewVerificationErrorCard(
                         .heightIn(min = 48.dp)
                         .testTag("source_webview_error_close_button")
                 ) {
-                    Text("Tutup")
+                    Text(if (isEn) "Close" else "Tutup")
                 }
             }
         }
@@ -242,11 +306,16 @@ fun SourceVerificationWebViewDialog(
     onDismiss: () -> Unit,
     onVerifiedAndRetry: () -> Unit
 ) {
+    val isEn = LocalAppStrings.current.langCode == "en"
     val uriHandler = LocalUriHandler.current
     val surfaceBgArgb = MaterialTheme.colorScheme.surface.toArgb()
     val safeUrl = remember(targetUrl) {
         sanitizeExternalBrowserUrl(targetUrl) ?: "https://example.com"
     }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val envSnapshot = remember(context) { WebViewDiagnostics.captureEnvSnapshot(context) }
+    val initialHost = remember(safeUrl) { WebViewDiagnostics.hostOf(safeUrl) }
+    var loadStartNs by remember(safeUrl) { mutableStateOf(System.nanoTime()) }
     var loadProgress by remember(safeUrl) { mutableIntStateOf(0) }
     var reloadNonce by remember(safeUrl) { mutableIntStateOf(0) }
     var browserLaunchError by remember(safeUrl) { mutableStateOf<String?>(null) }
@@ -256,36 +325,56 @@ fun SourceVerificationWebViewDialog(
                 state = WebViewVerificationState.LOADING,
                 mainFrameUrl = safeUrl,
                 loadGeneration = 0,
-                hasCookie = WebViewCookieBridge.hasCloudflareCookie(safeUrl)
+                hasCookie = WebViewCookieBridge.hasCloudflareCookie(safeUrl),
+                providerPackage = envSnapshot.providerPackage,
+                providerVersion = envSnapshot.providerVersion,
+                initialHost = initialHost,
+                finalHost = initialHost
             )
         )
     }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
 
+    fun elapsedLoadMs(): Long = ((System.nanoTime() - loadStartNs) / 1_000_000L).coerceAtLeast(0L)
+
     fun restartNavigation() {
         val nextGen = snapshot.loadGeneration + 1
+        loadStartNs = System.nanoTime()
         browserLaunchError = null
         loadProgress = 10
         snapshot = WebViewVerificationUiSnapshot(
             state = WebViewVerificationState.LOADING,
             mainFrameUrl = safeUrl,
             loadGeneration = nextGen,
-            hasCookie = WebViewCookieBridge.hasCloudflareCookie(safeUrl)
+            hasCookie = WebViewCookieBridge.hasCloudflareCookie(safeUrl),
+            providerPackage = envSnapshot.providerPackage,
+            providerVersion = envSnapshot.providerVersion,
+            initialHost = initialHost,
+            finalHost = initialHost
         )
+        // One manual retry always mounts exactly one fresh WebView instance (no auto-reload())
         reloadNonce++
     }
 
     fun openInExternalBrowser() {
         val validUrl = sanitizeExternalBrowserUrl(snapshot.mainFrameUrl.ifBlank { safeUrl })
         if (validUrl == null) {
-            browserLaunchError = "URL situs tidak valid untuk dibuka di browser."
+            browserLaunchError = if (isEn) {
+                "Site URL is invalid to open in browser."
+            } else {
+                "URL situs tidak valid untuk dibuka di browser."
+            }
             return
         }
         runCatching {
             uriHandler.openUri(validUrl)
             browserLaunchError = null
         }.onFailure {
-            browserLaunchError = "Tidak dapat membuka aplikasi browser eksternal."
+            browserLaunchError = if (isEn) {
+                "Could not open external browser app."
+            } else {
+                "Tidak dapat membuka aplikasi browser eksternal."
+            }
         }
     }
 
@@ -299,7 +388,11 @@ fun SourceVerificationWebViewDialog(
             webViewRef?.stopLoading()
             snapshot = snapshot.copy(
                 state = WebViewVerificationState.TIMEOUT,
-                message = "Situs tidak selesai dimuat dalam 15 detik. Periksa koneksi atau buka di browser."
+                message = if (isEn) {
+                    "Site did not finish loading within 15 seconds. Check your connection or open in browser."
+                } else {
+                    "Situs tidak selesai dimuat dalam 15 detik. Periksa koneksi atau buka di browser."
+                }
             )
         }
     }
@@ -346,12 +439,12 @@ fun SourceVerificationWebViewDialog(
                     ) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                            contentDescription = "Tutup halaman"
+                            contentDescription = if (isEn) "Close page" else "Tutup halaman"
                         )
                     }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = sourceName.ifBlank { "Verifikasi Situs" },
+                            text = sourceName.ifBlank { if (isEn) "Site Verification" else "Verifikasi Situs" },
                             style = MaterialTheme.typography.titleSmall,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
@@ -360,7 +453,7 @@ fun SourceVerificationWebViewDialog(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
-                            if (snapshot.hasCookie) {
+                            if (snapshot.hasCookie && snapshot.state != WebViewVerificationState.CHALLENGE_REQUIRED) {
                                 Icon(
                                     imageVector = Icons.Rounded.CheckCircle,
                                     contentDescription = null,
@@ -370,16 +463,27 @@ fun SourceVerificationWebViewDialog(
                             }
                             Text(
                                 text = when {
-                                    snapshot.hasCookie -> "Sesi aktif — ketuk Selesai"
-                                    snapshot.state == WebViewVerificationState.LOADING -> "Memuat halaman..."
-                                    snapshot.isErrorState -> "Gagal dimuat — coba muat ulang"
-                                    else -> "Selesaikan verifikasi, lalu Selesai"
+                                    snapshot.state == WebViewVerificationState.CHALLENGE_REQUIRED ->
+                                        if (isEn) "Verification required — complete it on page" else "Verifikasi diperlukan — selesaikan di halaman"
+                                    snapshot.hasCookie && snapshot.state == WebViewVerificationState.SUCCESS ->
+                                        if (isEn) "Session active — tap Done" else "Sesi aktif — ketuk Selesai"
+                                    snapshot.state == WebViewVerificationState.LOADING ->
+                                        if (isEn) "Loading page..." else "Memuat halaman..."
+                                    snapshot.isErrorState ->
+                                        if (isEn) "Failed to load — try reloading" else "Gagal dimuat — coba muat ulang"
+                                    else ->
+                                        if (isEn) "Complete verification, then tap Done" else "Selesaikan verifikasi, lalu Selesai"
                                 },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = when {
-                                    snapshot.hasCookie -> MaterialTheme.colorScheme.tertiary
-                                    snapshot.isErrorState -> MaterialTheme.colorScheme.error
-                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                    snapshot.state == WebViewVerificationState.CHALLENGE_REQUIRED ->
+                                        MaterialTheme.colorScheme.primary
+                                    snapshot.hasCookie && snapshot.state == WebViewVerificationState.SUCCESS ->
+                                        MaterialTheme.colorScheme.tertiary
+                                    snapshot.isErrorState ->
+                                        MaterialTheme.colorScheme.error
+                                    else ->
+                                        MaterialTheme.colorScheme.onSurfaceVariant
                                 },
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
@@ -392,7 +496,7 @@ fun SourceVerificationWebViewDialog(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Refresh,
-                            contentDescription = "Muat ulang halaman"
+                            contentDescription = if (isEn) "Reload page" else "Muat ulang halaman"
                         )
                     }
                     Button(
@@ -406,7 +510,7 @@ fun SourceVerificationWebViewDialog(
                             .heightIn(min = 48.dp)
                             .testTag("source_webview_done_button")
                     ) {
-                        Text("Selesai", style = MaterialTheme.typography.labelMedium)
+                        Text(if (isEn) "Done" else "Selesai", style = MaterialTheme.typography.labelMedium)
                     }
                 }
             }
@@ -447,7 +551,7 @@ fun SourceVerificationWebViewDialog(
                                     settings.builtInZoomControls = true
                                     settings.displayZoomControls = false
                                     settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                                    settings.userAgentString = NetworkImageLoader.CHROME_MOBILE_UA
+                                    // Use Android System WebView default User-Agent without spoofing a fixed device/Chrome version
                                     CookieManager.getInstance().setAcceptCookie(true)
                                     CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                                     webChromeClient = object : WebChromeClient() {
@@ -471,16 +575,66 @@ fun SourceVerificationWebViewDialog(
                                             if (snapshot.loadGeneration != activeGen) return
                                             loadProgress = 100
                                             WebViewCookieBridge.flushCookies()
-                                            val hasCookie = WebViewCookieBridge.hasCloudflareCookie(url ?: safeUrl)
-                                            // Never overwrite a main-frame error state with SUCCESS
-                                            if (!snapshot.isErrorState) {
-                                                snapshot = snapshot.copy(
-                                                    state = WebViewVerificationState.SUCCESS,
-                                                    mainFrameUrl = url ?: snapshot.mainFrameUrl,
-                                                    hasCookie = hasCookie
+                                            val pageUrl = url ?: snapshot.mainFrameUrl
+                                            val hasCookie = WebViewCookieBridge.hasCloudflareCookie(pageUrl.ifBlank { safeUrl })
+                                            val pageTitle = view?.title.orEmpty()
+                                            val initialChallenge = WebViewDiagnostics.isChallengePage(
+                                                url = pageUrl,
+                                                title = pageTitle
+                                            )
+                                            val elapsed = elapsedLoadMs()
+                                            snapshot = reduceWebViewPageFinished(
+                                                current = snapshot,
+                                                url = pageUrl,
+                                                hasCookie = hasCookie,
+                                                challengeDetected = initialChallenge,
+                                                durationMs = elapsed
+                                            )
+                                            runCatching {
+                                                android.util.Log.i(
+                                                    "SourceVerifyWebView",
+                                                    WebViewDiagnostics.formatSanitizedLog(
+                                                        surface = "visible",
+                                                        event = "page_finished",
+                                                        env = envSnapshot,
+                                                        initialUrl = safeUrl,
+                                                        finalUrl = pageUrl,
+                                                        durationMs = elapsed,
+                                                        challengeDetected = initialChallenge,
+                                                        outcome = snapshot.state.name
+                                                    )
                                                 )
-                                            } else {
-                                                snapshot = snapshot.copy(hasCookie = hasCookie)
+                                            }
+                                            // Probe brief visible challenge text without reading or logging full HTML
+                                            if (!snapshot.isErrorState && !initialChallenge && view != null) {
+                                                runCatching {
+                                                    view.evaluateJavascript(
+                                                        "(function(){try{return JSON.stringify({t:String(document.title||''),b:String((document.body&&document.body.innerText)?document.body.innerText.slice(0,500):'')});}catch(e){return '';}})();"
+                                                    ) { raw ->
+                                                        if (snapshot.loadGeneration != activeGen || snapshot.isErrorState) return@evaluateJavascript
+                                                        val parsed = runCatching {
+                                                            if (raw.isNullOrBlank() || raw == "null") null
+                                                            else {
+                                                                val lit = if (raw.startsWith("\"")) org.json.JSONArray("[$raw]").getString(0) else raw
+                                                                org.json.JSONObject(lit)
+                                                            }
+                                                        }.getOrNull() ?: return@evaluateJavascript
+                                                        val probedChallenge = WebViewDiagnostics.isChallengePage(
+                                                            url = pageUrl,
+                                                            title = parsed.optString("t", ""),
+                                                            textSample = parsed.optString("b", "")
+                                                        )
+                                                        if (probedChallenge) {
+                                                            snapshot = reduceWebViewPageFinished(
+                                                                current = snapshot,
+                                                                url = pageUrl,
+                                                                hasCookie = WebViewCookieBridge.hasCloudflareCookie(pageUrl.ifBlank { safeUrl }),
+                                                                challengeDetected = true,
+                                                                durationMs = elapsedLoadMs()
+                                                            )
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
 
@@ -492,13 +646,37 @@ fun SourceVerificationWebViewDialog(
                                             // Ignore subresource failures (images, CSS, scripts)
                                             if (request?.isForMainFrame != true) return
                                             if (snapshot.loadGeneration != activeGen) return
+                                            val elapsed = elapsedLoadMs()
+                                            val failedUrl = request.url?.toString() ?: snapshot.mainFrameUrl
+                                            val code = error?.errorCode
+                                            runCatching {
+                                                android.util.Log.w(
+                                                    "SourceVerifyWebView",
+                                                    WebViewDiagnostics.formatSanitizedLog(
+                                                        surface = "visible",
+                                                        event = "network_error",
+                                                        env = envSnapshot,
+                                                        initialUrl = safeUrl,
+                                                        finalUrl = failedUrl,
+                                                        durationMs = elapsed,
+                                                        errorCode = code,
+                                                        outcome = WebViewVerificationState.NETWORK_ERROR.name
+                                                    )
+                                                )
+                                            }
                                             loadProgress = 0
                                             snapshot = snapshot.copy(
                                                 state = WebViewVerificationState.NETWORK_ERROR,
-                                                mainFrameUrl = request.url?.toString() ?: snapshot.mainFrameUrl,
-                                                errorCode = error?.errorCode,
+                                                mainFrameUrl = failedUrl,
+                                                finalHost = WebViewDiagnostics.hostOf(failedUrl),
+                                                errorCode = code,
+                                                durationMs = elapsed,
                                                 message = error?.description?.toString()?.takeIf { it.isNotBlank() }
-                                                    ?: "Koneksi jaringan atau DNS gagal saat memuat halaman."
+                                                    ?: if (isEn) {
+                                                        "Network or DNS connection failed while loading the page."
+                                                    } else {
+                                                        "Koneksi jaringan atau DNS gagal saat memuat halaman."
+                                                    }
                                             )
                                         }
 
@@ -512,12 +690,55 @@ fun SourceVerificationWebViewDialog(
                                             if (snapshot.loadGeneration != activeGen) return
                                             val statusCode = errorResponse?.statusCode ?: return
                                             if (statusCode < 400) return
+                                            val elapsed = elapsedLoadMs()
+                                            val failedUrl = request.url?.toString() ?: snapshot.mainFrameUrl
+                                            val cfMitigated = errorResponse.responseHeaders
+                                                ?.entries
+                                                ?.firstOrNull { it.key.equals("cf-mitigated", ignoreCase = true) }
+                                                ?.value
+                                                .orEmpty()
+                                            val isChallenge = cfMitigated.equals("challenge", ignoreCase = true) ||
+                                                WebViewDiagnostics.isChallengePage(failedUrl)
+                                            runCatching {
+                                                android.util.Log.w(
+                                                    "SourceVerifyWebView",
+                                                    WebViewDiagnostics.formatSanitizedLog(
+                                                        surface = "visible",
+                                                        event = if (isChallenge) "http_challenge" else "http_error",
+                                                        env = envSnapshot,
+                                                        initialUrl = safeUrl,
+                                                        finalUrl = failedUrl,
+                                                        durationMs = elapsed,
+                                                        httpStatus = statusCode,
+                                                        challengeDetected = isChallenge,
+                                                        outcome = if (isChallenge) WebViewVerificationState.CHALLENGE_REQUIRED.name else WebViewVerificationState.HTTP_ERROR.name
+                                                    )
+                                                )
+                                            }
+                                            if (isChallenge) {
+                                                // Keep WebView visible and interactive for manual verification
+                                                snapshot = snapshot.copy(
+                                                    state = WebViewVerificationState.CHALLENGE_REQUIRED,
+                                                    mainFrameUrl = failedUrl,
+                                                    finalHost = WebViewDiagnostics.hostOf(failedUrl),
+                                                    httpStatus = statusCode,
+                                                    challengeDetected = true,
+                                                    durationMs = elapsed
+                                                )
+                                                return
+                                            }
                                             loadProgress = 0
                                             snapshot = snapshot.copy(
                                                 state = WebViewVerificationState.HTTP_ERROR,
-                                                mainFrameUrl = request.url?.toString() ?: snapshot.mainFrameUrl,
+                                                mainFrameUrl = failedUrl,
+                                                finalHost = WebViewDiagnostics.hostOf(failedUrl),
                                                 httpStatus = statusCode,
-                                                message = "Halaman tidak dapat diakses saat ini."
+                                                durationMs = elapsed,
+                                                message = if (isEn) {
+                                                    "Page is currently unavailable."
+                                                } else {
+                                                    "Halaman tidak dapat diakses saat ini."
+                                                }
                                             )
                                         }
 
@@ -529,11 +750,35 @@ fun SourceVerificationWebViewDialog(
                                             // ALWAYS cancel SSL errors safely — never call handler.proceed()
                                             handler?.cancel()
                                             if (snapshot.loadGeneration != activeGen) return
+                                            val elapsed = elapsedLoadMs()
+                                            val failedUrl = error?.url ?: snapshot.mainFrameUrl
+                                            runCatching {
+                                                android.util.Log.w(
+                                                    "SourceVerifyWebView",
+                                                    WebViewDiagnostics.formatSanitizedLog(
+                                                        surface = "visible",
+                                                        event = "ssl_error",
+                                                        env = envSnapshot,
+                                                        initialUrl = safeUrl,
+                                                        finalUrl = failedUrl,
+                                                        durationMs = elapsed,
+                                                        errorCode = error?.primaryError,
+                                                        sslError = true,
+                                                        outcome = WebViewVerificationState.SSL_ERROR.name
+                                                    )
+                                                )
+                                            }
                                             loadProgress = 0
                                             snapshot = snapshot.copy(
                                                 state = WebViewVerificationState.SSL_ERROR,
                                                 errorCode = error?.primaryError,
-                                                message = "Koneksi aman situs tidak dapat diverifikasi."
+                                                finalHost = WebViewDiagnostics.hostOf(failedUrl),
+                                                durationMs = elapsed,
+                                                message = if (isEn) {
+                                                    "Site secure connection could not be verified."
+                                                } else {
+                                                    "Koneksi aman situs tidak dapat diverifikasi."
+                                                }
                                             )
                                         }
 
@@ -550,17 +795,35 @@ fun SourceVerificationWebViewDialog(
                                             view: WebView?,
                                             detail: RenderProcessGoneDetail?
                                         ): Boolean {
-                                            android.util.Log.w(
-                                                "SourceVerifyWebView",
-                                                "Renderer process gone (didCrash=${detail?.didCrash()}, priority=${detail?.rendererPriorityAtExit()})"
-                                            )
+                                            val didCrash = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) detail?.didCrash() else null
+                                            val priority = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) detail?.rendererPriorityAtExit() else null
+                                            val elapsed = elapsedLoadMs()
+                                            runCatching {
+                                                android.util.Log.w(
+                                                    "SourceVerifyWebView",
+                                                    WebViewDiagnostics.formatSanitizedLog(
+                                                        surface = "visible",
+                                                        event = "render_process_gone",
+                                                        env = envSnapshot,
+                                                        initialUrl = safeUrl,
+                                                        finalUrl = snapshot.mainFrameUrl,
+                                                        durationMs = elapsed,
+                                                        didCrash = didCrash,
+                                                        rendererPriorityAtExit = priority,
+                                                        outcome = WebViewVerificationState.RENDER_PROCESS_GONE.name
+                                                    )
+                                                )
+                                            }
                                             val deadView = view ?: webViewRef
                                             webViewRef = null
                                             WebViewRequestFilter.disposeDeadWebView(deadView)
                                             loadProgress = 0
-                                            snapshot = snapshot.copy(
-                                                state = WebViewVerificationState.RENDER_PROCESS_GONE,
-                                                message = "Halaman dihentikan sementara oleh sistem untuk menghemat memori."
+                                            snapshot = reduceWebViewRenderProcessGone(
+                                                current = snapshot,
+                                                didCrash = didCrash,
+                                                rendererPriorityAtExit = priority,
+                                                durationMs = elapsed,
+                                                isEn = isEn
                                             )
                                             return true
                                         }
@@ -605,7 +868,11 @@ fun SourceVerificationWebViewDialog(
                                         strokeWidth = 2.dp
                                     )
                                     Text(
-                                        text = "Memuat ${sourceName.ifBlank { "situs" }}...",
+                                        text = if (isEn) {
+                                            "Loading ${sourceName.ifBlank { "site" }}..."
+                                        } else {
+                                            "Memuat ${sourceName.ifBlank { "situs" }}..."
+                                        },
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurface
                                     )
@@ -626,6 +893,7 @@ fun ImportSeriesByUrlDialog(
     onImport: (url: String, onComplete: (Result<String>) -> Unit) -> Unit,
     onOpenWebView: (url: String) -> Unit
 ) {
+    val isEn = LocalAppStrings.current.langCode == "en"
     var urlText by remember(initialUrl) { mutableStateOf(initialUrl) }
     var isImporting by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
@@ -645,14 +913,18 @@ fun ImportSeriesByUrlDialog(
         },
         title = {
             Text(
-                text = "Tambah dari Tautan",
+                text = if (isEn) "Add from Link" else "Tambah dari Tautan",
                 style = MaterialTheme.typography.titleLarge
             )
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "Tempel tautan halaman judul dari sumber bacaan untuk menambahkannya langsung ke pustakamu.",
+                    text = if (isEn) {
+                        "Paste a title page link from a reading source to add it directly to your library."
+                    } else {
+                        "Tempel tautan halaman judul dari sumber bacaan untuk menambahkannya langsung ke pustakamu."
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -663,7 +935,7 @@ fun ImportSeriesByUrlDialog(
                         errorMessage = null
                     },
                     enabled = !isImporting,
-                    label = { Text("Tautan Halaman Seri") },
+                    label = { Text(if (isEn) "Series Page Link" else "Tautan Halaman Seri") },
                     placeholder = { Text("https://...") },
                     singleLine = true,
                     trailingIcon = {
@@ -674,7 +946,7 @@ fun ImportSeriesByUrlDialog(
                             }) {
                                 Icon(
                                     imageVector = Icons.Rounded.Clear,
-                                    contentDescription = "Hapus tautan"
+                                    contentDescription = if (isEn) "Clear link" else "Hapus tautan"
                                 )
                             }
                         }
@@ -713,7 +985,7 @@ fun ImportSeriesByUrlDialog(
                                         modifier = Modifier.size(16.dp)
                                     )
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Buka Halaman Situs")
+                                    Text(if (isEn) "Open Site Page" else "Buka Halaman Situs")
                                 }
                             }
                         }
@@ -733,7 +1005,11 @@ fun ImportSeriesByUrlDialog(
                         result.onSuccess {
                             onDismiss()
                         }.onFailure { err ->
-                            errorMessage = err.localizedMessage ?: "Gagal mengimpor tautan seri."
+                            errorMessage = err.localizedMessage ?: if (isEn) {
+                                "Failed to import series link."
+                            } else {
+                                "Gagal mengimpor tautan seri."
+                            }
                         }
                     }
                 },
@@ -750,7 +1026,7 @@ fun ImportSeriesByUrlDialog(
                         modifier = Modifier.size(18.dp)
                     )
                 } else {
-                    Text("Impor")
+                    Text(if (isEn) "Import" else "Impor")
                 }
             }
         },
@@ -761,7 +1037,7 @@ fun ImportSeriesByUrlDialog(
                 shape = RoundedCornerShape(50.dp),
                 modifier = Modifier.height(48.dp)
             ) {
-                Text("Batal")
+                Text(if (isEn) "Cancel" else "Batal")
             }
         }
     )

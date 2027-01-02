@@ -1,7 +1,9 @@
 package com.example.data.repository
 
 import com.example.data.local.PendingPageCheckpointEntity
+import com.example.data.local.SourceCandidateStateEntity
 import com.example.data.local.WaveStagingDao
+import com.example.data.model.CandidateProcessingState
 import com.example.data.model.ChapterCountKind
 import com.example.data.model.CursorDecodeResult
 import com.example.data.model.CursorPairKey
@@ -9,6 +11,7 @@ import com.example.data.model.FetchCursor
 import com.example.data.model.ManhwaSource
 import com.example.data.model.ManhwaStatus
 import com.example.data.model.PendingPageCheckpoint
+import com.example.data.model.SourceCandidateRecord
 import com.example.data.network.FetchedManhwaDraft
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -25,6 +28,19 @@ interface PendingPageCheckpointStore {
     suspend fun updateNextCandidateIndex(sourceId: String, targetGenre: String, nextCandidateIndex: Int)
     suspend fun deleteCheckpoint(sourceId: String, targetGenre: String)
     suspend fun clearAllCheckpoints()
+
+    suspend fun readCandidateStates(): Map<String, SourceCandidateRecord> = emptyMap()
+
+    suspend fun commitCandidateStatesAndIndex(
+        records: List<SourceCandidateRecord>,
+        sourceId: String,
+        targetGenre: String,
+        nextCandidateIndex: Int
+    ) {
+        updateNextCandidateIndex(sourceId, targetGenre, nextCandidateIndex)
+    }
+
+    suspend fun deleteRejectedCandidateStates(sourceId: String, targetGenre: String) {}
 }
 
 internal object DraftCheckpointCodec {
@@ -169,11 +185,60 @@ class RoomPendingPageCheckpointStore(
     override suspend fun clearAllCheckpoints() {
         dao.clearAllCheckpoints()
     }
+
+    override suspend fun readCandidateStates(): Map<String, SourceCandidateRecord> =
+        dao.getAllCandidateStates().mapNotNull { entity ->
+            val st = runCatching { CandidateProcessingState.valueOf(entity.state) }.getOrNull()
+                ?: return@mapNotNull null
+            SourceCandidateRecord(
+                candidateKey = entity.candidateKey,
+                sourceId = entity.sourceId,
+                genreKey = entity.genreKey,
+                normalizedTitleKey = entity.normalizedTitleKey,
+                state = st,
+                updatedAtMillis = entity.updatedAtMillis
+            )
+        }.associateBy { it.candidateKey }
+
+    override suspend fun commitCandidateStatesAndIndex(
+        records: List<SourceCandidateRecord>,
+        sourceId: String,
+        targetGenre: String,
+        nextCandidateIndex: Int
+    ) {
+        val pairKey = CursorPairKey.encode(sourceId, targetGenre)
+        val entities = records.map { rec ->
+            SourceCandidateStateEntity(
+                candidateKey = rec.candidateKey,
+                sourceId = rec.sourceId,
+                genreKey = rec.genreKey,
+                normalizedTitleKey = rec.normalizedTitleKey,
+                state = rec.state.name,
+                updatedAtMillis = rec.updatedAtMillis
+            )
+        }
+        dao.commitCandidateStatesAndCheckpointIndex(
+            entities = entities,
+            pairKey = pairKey,
+            nextIndex = nextCandidateIndex.coerceAtLeast(0)
+        )
+    }
+
+    override suspend fun deleteRejectedCandidateStates(sourceId: String, targetGenre: String) {
+        val genreNorm = CursorPairKey.normalizeGenre(targetGenre)
+        val allGenres = if (genreNorm == CursorPairKey.ALL_GENRES_KEY) 1 else 0
+        dao.deleteRejectedCandidateStates(
+            sourceId = sourceId.trim(),
+            genreKey = genreNorm,
+            allGenres = allGenres
+        )
+    }
 }
 
 class InMemoryPendingPageCheckpointStore : PendingPageCheckpointStore {
     private val mutex = Mutex()
     private val checkpoints = mutableMapOf<String, PendingPageCheckpoint>()
+    private val candidateStates = mutableMapOf<String, SourceCandidateRecord>()
 
     override suspend fun readCheckpoint(source: ManhwaSource, targetGenre: String): PendingPageCheckpoint? =
         mutex.withLock {
@@ -215,6 +280,37 @@ class InMemoryPendingPageCheckpointStore : PendingPageCheckpointStore {
     override suspend fun clearAllCheckpoints() {
         mutex.withLock {
             checkpoints.clear()
+            candidateStates.clear()
+        }
+    }
+
+    override suspend fun readCandidateStates(): Map<String, SourceCandidateRecord> = mutex.withLock {
+        candidateStates.toMap()
+    }
+
+    override suspend fun commitCandidateStatesAndIndex(
+        records: List<SourceCandidateRecord>,
+        sourceId: String,
+        targetGenre: String,
+        nextCandidateIndex: Int
+    ) {
+        mutex.withLock {
+            records.forEach { candidateStates[it.candidateKey] = it }
+            val pairKey = CursorPairKey.encode(sourceId, targetGenre)
+            checkpoints[pairKey]?.let { cp ->
+                checkpoints[pairKey] = cp.copy(nextCandidateIndex = nextCandidateIndex.coerceAtLeast(0))
+            }
+        }
+    }
+
+    override suspend fun deleteRejectedCandidateStates(sourceId: String, targetGenre: String) {
+        mutex.withLock {
+            val genreNorm = CursorPairKey.normalizeGenre(targetGenre)
+            candidateStates.entries.removeIf { (_, rec) ->
+                rec.sourceId == sourceId.trim() &&
+                    (genreNorm == CursorPairKey.ALL_GENRES_KEY || rec.genreKey == genreNorm) &&
+                    rec.state == CandidateProcessingState.REJECTED
+            }
         }
     }
 }

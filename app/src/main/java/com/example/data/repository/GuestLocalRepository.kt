@@ -280,7 +280,7 @@ class GuestLocalRepository(
     suspend fun updateDisplayName(rawName: String): Result<String> = try {
         val cleaned = rawName.trim().replace(Regex("""\s+"""), " ").take(40)
         if (cleaned.isEmpty()) {
-            return Result.failure(IllegalArgumentException("Nama tidak boleh kosong."))
+            return Result.failure(IllegalArgumentException("Name cannot be empty."))
         }
         val current = guestDao.getProfile() ?: GuestProfileEntity(displayName = cleaned)
         guestDao.upsertProfile(current.copy(displayName = cleaned))
@@ -491,7 +491,7 @@ class GuestLocalRepository(
         sources: List<ManhwaSource>,
         existingLibrary: List<ManhwaItem>,
         query: String,
-        preferredLang: String = "id",
+        preferredLang: String = "en",
         selectedSourceIds: Set<String>? = null,
         targetGenre: String = "",
         maxItemsPerSource: Int = DEFAULT_WAVE_CAPACITY,
@@ -513,11 +513,11 @@ class GuestLocalRepository(
                 )
             }
 
-            override suspend fun persistSingleDraft(
+            private suspend fun buildEntityForDraft(
                 key: String,
                 draft: com.example.data.network.FetchedManhwaDraft,
                 existing: ManhwaItem?
-            ): ManhwaItem {
+            ): GuestManhwaEntity {
                 val id = sanitizeId(existing?.id ?: "mh_${draft.sourceName}_${draft.externalId.ifBlank { key }}")
                 val current = existing?.let { guestDao.getManhwa(it.id) }
                 val resolvedReferer = draft.coverRefererUrl.ifBlank {
@@ -525,7 +525,7 @@ class GuestLocalRepository(
                         MangaRouteParser.pickBestCoverReferer(draft.coverUrl, "", listOf(draft.sourceUrl))
                     }
                 }
-                val entity = GuestManhwaEntity(
+                return GuestManhwaEntity(
                     id = id,
                     title = draft.title.take(200),
                     normalizedKey = key.take(200),
@@ -557,8 +557,27 @@ class GuestLocalRepository(
                     ),
                     readingStatus = current?.readingStatus ?: ReadingShelfStatus.NONE.name
                 )
+            }
+
+            override suspend fun persistSingleDraft(
+                key: String,
+                draft: com.example.data.network.FetchedManhwaDraft,
+                existing: ManhwaItem?
+            ): ManhwaItem {
+                val entity = buildEntityForDraft(key, draft, existing)
                 guestDao.upsertManhwa(entity)
                 return entity.toDomain()
+            }
+
+            override suspend fun persistBatchDrafts(
+                items: List<Triple<String, com.example.data.network.FetchedManhwaDraft, ManhwaItem?>>
+            ): List<ManhwaItem> {
+                if (items.isEmpty()) return emptyList()
+                val entities = items.map { (key, draft, existing) ->
+                    buildEntityForDraft(key, draft, existing)
+                }
+                guestDao.upsertManhwaBatch(entities)
+                return entities.map { it.toDomain() }
             }
         }
         return WaveFetchCoordinator.runWave(
@@ -581,7 +600,7 @@ class GuestLocalRepository(
 
     suspend fun reloadExistingReadings(
         items: List<ManhwaItem>,
-        preferredLang: String = "id"
+        preferredLang: String = "en"
     ): Pair<Int, Int> {
         var updated = 0
         var failed = 0
@@ -642,7 +661,7 @@ class GuestLocalRepository(
     fun searchAcrossAllDefaultSourcesProgressive(
         sources: List<ManhwaSource>,
         query: String,
-        preferredLang: String = "id",
+        preferredLang: String = "en",
         generationId: Long = 0L
     ): kotlinx.coroutines.flow.Flow<SmartSearchOutcome> {
         val searchTargets = curatedBuiltInSources(sources.map(::normalizeLegacySourceInMemory))
@@ -667,7 +686,7 @@ class GuestLocalRepository(
     suspend fun searchAcrossAllDefaultSources(
         sources: List<ManhwaSource>,
         query: String,
-        preferredLang: String = "id"
+        preferredLang: String = "en"
     ): SmartSearchOutcome {
         var lastOutcome = SmartSearchOutcome(emptyList(), emptyList())
         searchAcrossAllDefaultSourcesProgressive(sources, query, preferredLang).collect {
@@ -767,7 +786,7 @@ class GuestLocalRepository(
             GenreNormalizationInput(it.id, it.title, it.synopsis, it.rawTags)
         }
         if (targets.isEmpty()) {
-            return Result.failure(IllegalStateException("Katalog masih kosong. Sinkronkan sumber atau tambah manhwa dulu."))
+            return Result.failure(IllegalStateException("Catalog is still empty. Sync sources or add a manhwa first."))
         }
         val mapped = aiService.normalizeGenres(targets).getOrElse { return Result.failure(it) }
         var updated = 0

@@ -58,6 +58,7 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import com.example.core.LocalAppStrings
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
@@ -644,9 +645,14 @@ fun IosExpandableCard(
                         .background(circleBg)
                         .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f), CircleShape)
                 ) {
+                    val isEn = LocalAppStrings.current.langCode == "en"
                     Icon(
                         imageVector = Icons.Rounded.Add,
-                        contentDescription = if (expanded) "Tutup" else "Buka",
+                        contentDescription = if (isEn) {
+                            if (expanded) "Collapse" else "Expand"
+                        } else {
+                            if (expanded) "Tutup" else "Buka"
+                        },
                         tint = circleTint,
                         modifier = Modifier
                             .size(16.dp)

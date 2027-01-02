@@ -80,11 +80,11 @@ import com.example.ui.components.rememberIosHaptic
 import com.example.ui.components.staggeredEntrance
 import com.example.viewmodel.HalamanUiState
 
-private enum class LibraryTab(val label: String) {
-    FAVORITES("Favorit"),
-    PAGES("Halaman"),
-    OFFLINE("Offline"),
-    HISTORY("Riwayat")
+private enum class LibraryTab {
+    FAVORITES,
+    PAGES,
+    OFFLINE,
+    HISTORY
 }
 
 @Composable
@@ -140,7 +140,11 @@ fun LibraryScreen(
             ) {
                 EditorialTitleText(
                     primary = strings.libraryTitle,
-                    secondary = "$totalCount item",
+                    secondary = if (isEn) {
+                        if (totalCount == 1) "1 item" else "$totalCount items"
+                    } else {
+                        "$totalCount item"
+                    },
                     modifier = Modifier.weight(1f)
                 )
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -261,7 +265,17 @@ fun LibraryScreen(
             ) {
                 if (currentTabCount == 0) {
                     item {
-                        LibraryEmptyState(tab = currentTab)
+                        val currentTabLabel = when (currentTab) {
+                            LibraryTab.FAVORITES -> strings.tabFavorites
+                            LibraryTab.PAGES -> strings.tabPages
+                            LibraryTab.OFFLINE -> strings.tabOffline
+                            LibraryTab.HISTORY -> strings.tabHistory
+                        }
+                        LibraryEmptyState(
+                            tab = currentTab,
+                            tabLabel = currentTabLabel,
+                            isEn = isEn
+                        )
                     }
                 } else {
                     when (currentTab) {
@@ -312,7 +326,7 @@ fun LibraryScreen(
                                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                         Text(item.title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                         Text(
-                                            item.effectiveGenres().take(3).joinToString(" · ").ifBlank { item.statusEnum().label },
+                                            item.effectiveGenres().take(3).joinToString(" · ").ifBlank { item.statusEnum().displayLabel(isEn) },
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
@@ -388,7 +402,8 @@ fun LibraryScreen(
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(bm.manhwaTitle, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                         Text(
-                                            "Bab ${bm.chapterNumber.toInt()} · Halaman ${bm.pageNumber}",
+                                            if (isEn) "Ch. ${bm.chapterNumber.toInt()} · Page ${bm.pageNumber}"
+                                            else "Bab ${bm.chapterNumber.toInt()} · Halaman ${bm.pageNumber}",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.primary
                                         )
@@ -397,7 +412,11 @@ fun LibraryScreen(
                                         }
                                     }
                                     IconButton(onClick = { onDeleteBookmark(bm.id) }) {
-                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "Hapus bookmark", tint = MaterialTheme.colorScheme.error)
+                                        Icon(
+                                            Icons.Rounded.DeleteOutline,
+                                            contentDescription = if (isEn) "Delete bookmark" else "Hapus bookmark",
+                                            tint = MaterialTheme.colorScheme.error
+                                        )
                                     }
                                 }
                             }
@@ -432,13 +451,17 @@ fun LibraryScreen(
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(off.manhwaTitle, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                         Text(
-                                            "${off.chapterTitle} · Siap offline",
+                                            if (isEn) "${off.chapterTitle} · Ready offline" else "${off.chapterTitle} · Siap offline",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
                                     }
                                     IconButton(onClick = { onDeleteOffline(off.chapterKey) }) {
-                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "Hapus unduhan", tint = MaterialTheme.colorScheme.error)
+                                        Icon(
+                                            Icons.Rounded.DeleteOutline,
+                                            contentDescription = if (isEn) "Delete download" else "Hapus unduhan",
+                                            tint = MaterialTheme.colorScheme.error
+                                        )
                                     }
                                 }
                             }
@@ -474,12 +497,16 @@ fun LibraryScreen(
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(prog.manhwaTitle, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                         Text(
-                                            "${prog.chapterTitle} · Hal ${prog.lastPageIndex + 1}/${prog.totalPages.coerceAtLeast(1)} (${prog.percentComplete.toInt()}%)",
+                                            "${prog.chapterTitle} · ${if (isEn) "Pg" else "Hal"} ${prog.lastPageIndex + 1}/${prog.totalPages.coerceAtLeast(1)} (${prog.percentComplete.toInt()}%)",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
                                         Text(
-                                            "Durasi: ${formatDurationIndonesian(prog.readingSeconds)}",
+                                            if (isEn) {
+                                                "Duration: ${formatDurationIndonesian(prog.readingSeconds, isEn = true)}"
+                                            } else {
+                                                "Durasi: ${formatDurationIndonesian(prog.readingSeconds, isEn = false)}"
+                                            },
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.primary
                                         )
@@ -537,12 +564,32 @@ fun LibraryScreen(
 }
 
 @Composable
-private fun LibraryEmptyState(tab: LibraryTab) {
+private fun LibraryEmptyState(
+    tab: LibraryTab,
+    tabLabel: String,
+    isEn: Boolean
+) {
     val msg = when (tab) {
-        LibraryTab.FAVORITES -> "Ketuk ikon hati atau + pada manhwa agar cepat diakses kembali di sini."
-        LibraryTab.PAGES -> "Saat membaca, ketuk ikon bookmark untuk menyimpan halaman atau adegan penting."
-        LibraryTab.OFFLINE -> "Unduh bab dari halaman detail manhwa agar bisa dibaca tanpa internet."
-        LibraryTab.HISTORY -> "Riwayat dan posisi halaman terakhir akan tercatat otomatis saat kamu membaca."
+        LibraryTab.FAVORITES -> if (isEn) {
+            "Tap the heart or + icon on any manhwa to access it quickly here."
+        } else {
+            "Ketuk ikon hati atau + pada manhwa agar cepat diakses kembali di sini."
+        }
+        LibraryTab.PAGES -> if (isEn) {
+            "While reading, tap the bookmark icon to save an important page or scene."
+        } else {
+            "Saat membaca, ketuk ikon bookmark untuk menyimpan halaman atau adegan penting."
+        }
+        LibraryTab.OFFLINE -> if (isEn) {
+            "Download chapters from a manhwa's detail page to read without internet."
+        } else {
+            "Unduh bab dari halaman detail manhwa agar bisa dibaca tanpa internet."
+        }
+        LibraryTab.HISTORY -> if (isEn) {
+            "Your reading history and last page position are recorded automatically while you read."
+        } else {
+            "Riwayat dan posisi halaman terakhir akan tercatat otomatis saat kamu membaca."
+        }
     }
     val g = LuciHubTheme.gradients
     Surface(
@@ -563,12 +610,15 @@ private fun LibraryEmptyState(tab: LibraryTab) {
         ) {
             Image(
                 painter = painterResource(id = R.drawable.img_empty_library_1798038088370),
-                contentDescription = "Daftar kosong",
+                contentDescription = if (isEn) "Empty list" else "Daftar kosong",
                 modifier = Modifier
                     .size(116.dp)
                     .clip(RoundedCornerShape(18.dp))
             )
-            Text("Belum ada ${tab.label.lowercase()}", style = MaterialTheme.typography.titleMedium)
+            Text(
+                text = if (isEn) "No ${tabLabel.lowercase()} yet" else "Belum ada ${tabLabel.lowercase()}",
+                style = MaterialTheme.typography.titleMedium
+            )
             Text(
                 msg,
                 style = MaterialTheme.typography.bodySmall,

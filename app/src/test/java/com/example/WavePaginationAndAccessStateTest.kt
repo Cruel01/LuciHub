@@ -457,7 +457,9 @@ class WavePaginationAndAccessStateTest {
             // Verify MangaDex external chapter returns EMPTY status with official-site message
             val extPages = repo.loadChapterPagesDetailed(manhwa, externalCh)
             assertEquals(ChapterAccessStatus.EMPTY, extPages.status)
-            assertTrue(extPages.message.contains("situs resmi eksternal", ignoreCase = true))
+            assertTrue(extPages.message.contains("external official site", ignoreCase = true))
+            val extPagesId = repo.loadChapterPagesDetailed(manhwa, externalCh, preferredLang = "id")
+            assertTrue(extPagesId.message.contains("situs resmi eksternal", ignoreCase = true))
         } finally {
             db.close()
         }

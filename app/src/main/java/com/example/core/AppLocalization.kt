@@ -13,6 +13,7 @@ data class AppStrings(
     val navProfile: String,
     val bannerGreetingDay: String,
     val bannerGreetingNight: String,
+    val bannerTeaser: String,
     val bannerHeadline: String,
     val bannerCtaSync: String,
     val syncingLabel: String,
@@ -75,6 +76,7 @@ data class AppStrings(
             navProfile = "Profil",
             bannerGreetingDay = "Selamat Pagi",
             bannerGreetingNight = "Selamat Malam",
+            bannerTeaser = "Coba nih, sepertinya bagus!",
             bannerHeadline = "Temukan bacaan\nfavoritmu di sini",
             bannerCtaSync = "Jelajah",
             syncingLabel = "Memuat...",
@@ -137,6 +139,7 @@ data class AppStrings(
             navProfile = "Profile",
             bannerGreetingDay = "Good Morning",
             bannerGreetingNight = "Good Evening",
+            bannerTeaser = "Try this, looks promising!",
             bannerHeadline = "Find your favorite\nreads right here",
             bannerCtaSync = "Explore",
             syncingLabel = "Loading...",
@@ -192,19 +195,19 @@ data class AppStrings(
         )
 
         fun forCode(code: String): AppStrings =
-            if (code.equals("en", ignoreCase = true)) EN else ID
+            if (code.equals("id", ignoreCase = true)) ID else EN
     }
 }
 
-val LocalAppStrings = staticCompositionLocalOf { AppStrings.ID }
+val LocalAppStrings = staticCompositionLocalOf { AppStrings.EN }
 
-fun formatRelativeTime(timestampMillis: Long, langCode: String = "id"): String {
-    if (timestampMillis <= 0L) return if (langCode == "en") "Recently" else "Baru saja"
+fun formatRelativeTime(timestampMillis: Long, langCode: String = "en"): String {
+    val isEn = !langCode.equals("id", ignoreCase = true)
+    if (timestampMillis <= 0L) return if (isEn) "Recently" else "Baru saja"
     val diffMs = (System.currentTimeMillis() - timestampMillis).coerceAtLeast(0L)
     val mins = TimeUnit.MILLISECONDS.toMinutes(diffMs)
     val hours = TimeUnit.MILLISECONDS.toHours(diffMs)
     val days = TimeUnit.MILLISECONDS.toDays(diffMs)
-    val isEn = langCode.equals("en", ignoreCase = true)
     return when {
         mins < 1L -> if (isEn) "Just now" else "Baru saja"
         mins < 60L -> if (isEn) "${mins}m ago" else "$mins mnt lalu"
@@ -218,10 +221,10 @@ fun formatRelativeTime(timestampMillis: Long, langCode: String = "id"): String {
 }
 
 fun timeBasedGreeting(
-    langCode: String = "id",
+    langCode: String = "en",
     hourOfDay: Int = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
 ): String {
-    val isEn = langCode.equals("en", ignoreCase = true)
+    val isEn = !langCode.equals("id", ignoreCase = true)
     return when (hourOfDay) {
         in 4..10 -> if (isEn) "Good Morning" else "Selamat Pagi"
         in 11..14 -> if (isEn) "Good Afternoon" else "Selamat Siang"

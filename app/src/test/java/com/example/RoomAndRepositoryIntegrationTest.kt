@@ -178,7 +178,8 @@ class RoomAndRepositoryIntegrationTest {
                 HalamanDatabase.MIGRATION_7_8,
                 HalamanDatabase.MIGRATION_8_9,
                 HalamanDatabase.MIGRATION_9_10,
-                HalamanDatabase.MIGRATION_10_11
+                HalamanDatabase.MIGRATION_10_11,
+                HalamanDatabase.MIGRATION_11_12
             )
             .allowMainThreadQueries()
             .build()

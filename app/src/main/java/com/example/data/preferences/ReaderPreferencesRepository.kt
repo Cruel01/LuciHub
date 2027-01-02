@@ -136,7 +136,7 @@ class ReaderPreferencesRepository(private val context: Context) : WavePagination
             readerFontSizeSp = (prefs[Keys.READER_FONT_SIZE] ?: 17f).coerceIn(14f, 28f),
             readerSurfaceMode = ReaderSurfaceMode.fromRaw(prefs[Keys.READER_SURFACE]),
             hideControlsOnScroll = true,
-            appLanguage = prefs[Keys.APP_LANGUAGE] ?: "id",
+            appLanguage = prefs[Keys.APP_LANGUAGE] ?: "en",
             chapterPageSize = (prefs[Keys.CHAPTER_PAGE_SIZE] ?: 20).coerceIn(10, 100),
             githubReleasesRepo = BuildConfig.GITHUB_RELEASES_REPO,
             recentSearches = parsedHistory,
@@ -210,7 +210,7 @@ class ReaderPreferencesRepository(private val context: Context) : WavePagination
     }
 
     suspend fun applyBackupPreferences(prefs: ReaderPreferences) {
-        val safeLang = if (prefs.appLanguage.equals("en", ignoreCase = true)) "en" else "id"
+        val safeLang = if (prefs.appLanguage.equals("id", ignoreCase = true)) "id" else "en"
         context.halamanDataStore.edit {
             it[Keys.THEME_MODE] = prefs.themeMode.name
             it[Keys.DAY_START_HOUR] = prefs.dayStartHour.coerceIn(4, 11)
@@ -244,7 +244,7 @@ class ReaderPreferencesRepository(private val context: Context) : WavePagination
     }
 
     suspend fun setAppLanguage(langCode: String) {
-        val safe = if (langCode.equals("en", ignoreCase = true)) "en" else "id"
+        val safe = if (langCode.equals("id", ignoreCase = true)) "id" else "en"
         context.halamanDataStore.edit { it[Keys.APP_LANGUAGE] = safe }
     }
 
@@ -314,7 +314,7 @@ class ReaderPreferencesRepository(private val context: Context) : WavePagination
                 pairKey = pairKey,
                 cursor = null,
                 storageState = SourceCursorStorageState.CURSOR_INVALID,
-                invalidReason = invalidMap[pairKey].orEmpty().ifBlank { "Cursor tersimpan tidak valid" },
+                invalidReason = invalidMap[pairKey].orEmpty().ifBlank { "Saved cursor is invalid" },
                 recentFingerprints = effectiveFingerprints,
                 lastStatusMessage = waveStatus?.errorMessage.orEmpty(),
                 logicalPageIndex = storedLogicalPage ?: 1
@@ -405,7 +405,7 @@ class ReaderPreferencesRepository(private val context: Context) : WavePagination
                     invalidMap.remove(commit.pairKey)
                 }
                 SourceCursorStorageState.CURSOR_INVALID -> {
-                    invalidMap[commit.pairKey] = commit.invalidReason.ifBlank { "Cursor tidak dapat dibaca" }
+                    invalidMap[commit.pairKey] = commit.invalidReason.ifBlank { "Unreadable cursor" }
                 }
                 else -> {
                     exhaustedSet.remove(commit.pairKey)
@@ -548,7 +548,7 @@ class ReaderPreferencesRepository(private val context: Context) : WavePagination
         return parseCandidateStatesJson(prefs[Keys.CANDIDATE_STATES_JSON].orEmpty())
     }
 
-    suspend fun markCorruptCursorRawForTest(sourceId: String, targetGenre: String, rawCorrupt: String, reason: String = "Cursor korup") {
+    suspend fun markCorruptCursorRawForTest(sourceId: String, targetGenre: String, rawCorrupt: String, reason: String = "Corrupt cursor") {
         val pairKey = cursorKey(sourceId, targetGenre)
         context.halamanDataStore.edit { prefs ->
             val v1Map = parseStringMapJson(prefs[Keys.FETCH_CURSORS_V1_JSON].orEmpty()).toMutableMap()

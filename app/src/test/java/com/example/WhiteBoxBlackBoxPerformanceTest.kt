@@ -109,7 +109,7 @@ class WhiteBoxBlackBoxPerformanceTest {
         assertEquals(4, prefs.dayStartHour)
         assertEquals(23, prefs.nightStartHour)
         assertEquals(28f, prefs.readerFontSizeSp)
-        assertEquals("id", prefs.appLanguage)
+        assertEquals("en", prefs.appLanguage)
         assertEquals(100, prefs.chapterPageSize)
         assertEquals(420, prefs.autoScrollSpeedPxPerSec)
         assertEquals(1, decoded.library.size)

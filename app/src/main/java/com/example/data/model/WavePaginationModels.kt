@@ -345,6 +345,9 @@ data class CatalogPageResult(
     val verifierDecision: String = "",
     val logicalPageIndex: Int = 1,
     val schemaRecognized: Boolean = true,
+    val httpDurationMs: Long = 0L,
+    val parsingDurationMs: Long = 0L,
+    val qualityGateDurationMs: Long = 0L,
     val responseOutcome: CatalogResponseOutcome = when {
         items.isNotEmpty() || rawItemCount > 0 -> CatalogResponseOutcome.PARSED_WITH_ITEMS
         status == PageStatus.EXHAUSTED -> CatalogResponseOutcome.RECOGNIZED_EMPTY

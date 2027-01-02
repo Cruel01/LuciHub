@@ -17,6 +17,12 @@ enum class AdapterType(val label: String) {
     CUSTOM_JSON("JSON API Kustom"),
     MANUAL("Manual");
 
+    fun displayLabel(isEn: Boolean = false): String = when (this) {
+        AUTO_GENERAL -> if (isEn) "Automatic" else "Otomatis"
+        CUSTOM_JSON -> if (isEn) "Custom JSON API" else "JSON API Kustom"
+        else -> label
+    }
+
     companion object {
         fun fromRaw(raw: String?): AdapterType =
             entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: AUTO_GENERAL
@@ -114,6 +120,13 @@ enum class ThemeScheduleMode(val label: String) {
     DARK("Gelap"),
     SYSTEM("Ikuti Sistem");
 
+    fun displayLabel(isEn: Boolean = false): String = when (this) {
+        AUTO_SCHEDULE -> if (isEn) "Auto Schedule" else "Otomatis Waktu"
+        LIGHT -> if (isEn) "Light" else "Terang"
+        DARK -> if (isEn) "Dark" else "Gelap"
+        SYSTEM -> if (isEn) "System" else "Ikuti Sistem"
+    }
+
     companion object {
         fun fromRaw(raw: String?): ThemeScheduleMode =
             entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: AUTO_SCHEDULE
@@ -125,6 +138,13 @@ enum class ReaderSurfaceMode(val label: String) {
     SEPIA("Sepia"),
     DARK("Gelap"),
     FOLLOW_APP("Ikuti Aplikasi");
+
+    fun displayLabel(isEn: Boolean = false): String = when (this) {
+        WARM_CREAM -> if (isEn) "Warm Cream" else "Krem"
+        SEPIA -> "Sepia"
+        DARK -> if (isEn) "Dark" else "Gelap"
+        FOLLOW_APP -> if (isEn) "Follow App" else "Ikuti Aplikasi"
+    }
 
     companion object {
         fun fromRaw(raw: String?): ReaderSurfaceMode =
@@ -138,6 +158,8 @@ enum class ProgressLinePosition(val labelId: String, val labelEn: String) {
     LEFT("Kiri", "Left"),
     RIGHT("Kanan", "Right"),
     HIDDEN("Sembunyi", "Off");
+
+    fun displayLabel(isEn: Boolean = false): String = if (isEn) labelEn else labelId
 
     companion object {
         fun fromRaw(raw: String?): ProgressLinePosition =
@@ -254,6 +276,22 @@ data class ManhwaSource(
     @ServerTimestamp val updatedAt: Timestamp? = null
 ) {
     fun adapter(): AdapterType = AdapterType.fromRaw(adapterType)
+
+    fun displayLastSyncStatus(isEn: Boolean = false): String {
+        if (!isEn) return lastSyncStatus
+        return when (lastSyncStatus.trim()) {
+            "Belum disinkronkan" -> "Not synced yet"
+            "Siap digunakan" -> "Ready to use"
+            "Siap disinkronkan" -> "Ready to sync"
+            "Perlu VPN/WARP" -> "Needs VPN/WARP"
+            "Nonaktif (perlu VPN/WARP)" -> "Disabled (needs VPN/WARP)"
+            else -> when {
+                lastSyncStatus.startsWith("Diperbarui ke ") ->
+                    "Updated to " + lastSyncStatus.removePrefix("Diperbarui ke ")
+                else -> lastSyncStatus
+            }
+        }
+    }
 }
 
 @Keep
@@ -412,7 +450,7 @@ data class ChapterSummary(
     val externalUrl: String = "",
     val pageCount: Int = 8,
     val offlineSaved: Boolean = false,
-    val languageCode: String = "id",
+    val languageCode: String = "en",
     val publishedAtMillis: Long = 0L,
     val thumbnailUrl: String = "",
     val isLocked: Boolean = false,
@@ -435,7 +473,7 @@ data class ReaderPreferences(
     val readerFontSizeSp: Float = 17f,
     val readerSurfaceMode: ReaderSurfaceMode = ReaderSurfaceMode.FOLLOW_APP,
     val hideControlsOnScroll: Boolean = true,
-    val appLanguage: String = "id",
+    val appLanguage: String = "en",
     val chapterPageSize: Int = 20,
     val githubReleasesRepo: String = "",
     val recentSearches: List<String> = emptyList(),
@@ -539,20 +577,25 @@ data class AchievementBadge(
     val title: String,
     val description: String,
     val iconKey: String,
-    val xpReward: Int
-)
+    val xpReward: Int,
+    val titleEn: String = title,
+    val descriptionEn: String = description
+) {
+    fun displayTitle(isEn: Boolean = false): String = if (isEn) titleEn else title
+    fun displayDescription(isEn: Boolean = false): String = if (isEn) descriptionEn else description
+}
 
 object AchievementCatalog {
     val ALL = listOf(
-        AchievementBadge("first_chapter", "Bab Pertama", "Mulai membaca bab pertamamu di LuciHub.", "menu_book", 50),
-        AchievementBadge("chapter_10", "Pembaca Tekun", "Selesaikan 10 bab manhwa.", "local_fire_department", 150),
-        AchievementBadge("night_owl", "Pembaca Malam", "Baca selama 15 menit pada jam malam.", "nights_stay", 120),
-        AchievementBadge("collector_5", "Kolektor Rak", "Simpan 5 judul ke favorit atau bookmark.", "bookmark", 100),
-        AchievementBadge("multi_source", "Penjelajah Sumber", "Hubungkan minimal 2 sumber situs aktif.", "public", 150),
-        AchievementBadge("offline_ready", "Siap Offline", "Unduh bab untuk dibaca tanpa internet.", "download_done", 100),
-        AchievementBadge("genre_master", "Kurator Genre", "Normalisasi genre lintas situs dengan AI.", "auto_awesome", 200),
-        AchievementBadge("marathon_1h", "Maraton 1 Jam", "Total waktu baca mencapai 60 menit.", "schedule", 250),
-        AchievementBadge("streak_3", "Konsisten 3 Hari", "Pertahankan kebiasaan baca 3 hari beruntun.", "emoji_events", 200)
+        AchievementBadge("first_chapter", "Bab Pertama", "Mulai membaca bab pertamamu di LuciHub.", "menu_book", 50, "First Chapter", "Start reading your first chapter on LuciHub."),
+        AchievementBadge("chapter_10", "Pembaca Tekun", "Selesaikan 10 bab manhwa.", "local_fire_department", 150, "Avid Reader", "Finish 10 manhwa chapters."),
+        AchievementBadge("night_owl", "Pembaca Malam", "Baca selama 15 menit pada jam malam.", "nights_stay", 120, "Night Owl", "Read for 15 minutes during night hours."),
+        AchievementBadge("collector_5", "Kolektor Rak", "Simpan 5 judul ke favorit atau bookmark.", "bookmark", 100, "Shelf Collector", "Save 5 titles to favorites or bookmarks."),
+        AchievementBadge("multi_source", "Penjelajah Sumber", "Hubungkan minimal 2 sumber situs aktif.", "public", 150, "Source Explorer", "Connect at least 2 active site sources."),
+        AchievementBadge("offline_ready", "Siap Offline", "Unduh bab untuk dibaca tanpa internet.", "download_done", 100, "Offline Ready", "Download a chapter to read offline."),
+        AchievementBadge("genre_master", "Kurator Genre", "Normalisasi genre lintas situs dengan AI.", "auto_awesome", 200, "Genre Curator", "Normalize cross-site genres using AI."),
+        AchievementBadge("marathon_1h", "Maraton 1 Jam", "Total waktu baca mencapai 60 menit.", "schedule", 250, "1-Hour Marathon", "Reach 60 minutes of total reading time."),
+        AchievementBadge("streak_3", "Konsisten 3 Hari", "Pertahankan kebiasaan baca 3 hari beruntun.", "emoji_events", 200, "3-Day Streak", "Keep your reading habit for 3 days in a row.")
     )
 
     fun evaluateUnlocked(
@@ -1088,6 +1131,7 @@ data class SourceStatusSummary(
     val anomalyNotes: List<String> = emptyList(),
     val sourceId: String = "",
     val durationMs: Long = 0L,
+    val timingBreakdown: FetchWaveTimingBreakdown = FetchWaveTimingBreakdown(),
     val responseOutcome: CatalogResponseOutcome = when {
         success && itemCount > 0 -> CatalogResponseOutcome.PARSED_WITH_ITEMS
         success && itemCount == 0 -> CatalogResponseOutcome.RECOGNIZED_EMPTY
@@ -1119,7 +1163,9 @@ data class BulkGetSummary(
     val logicalPagesVisited: Int = 0,
     val totalHttpAttempts: Int = 0,
     val activeSourceId: String = "",
-    val hasPendingCheckpoint: Boolean = false
+    val hasPendingCheckpoint: Boolean = false,
+    val totalDurationMs: Long = 0L,
+    val timingBreakdown: FetchWaveTimingBreakdown = FetchWaveTimingBreakdown()
 )
 
 data class PendingFetchRequest(

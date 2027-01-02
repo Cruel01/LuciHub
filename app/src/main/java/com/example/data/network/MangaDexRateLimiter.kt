@@ -126,6 +126,22 @@ object MangaDexRateLimiter {
         return remaining
     }
 
+    /**
+     * Adds random jitter strictly AFTER the server-requested minimum wait duration,
+     * guaranteeing retries never fire earlier than `Retry-After`.
+     */
+    fun nextRetryDelayWithPostMinJitter(
+        minWaitMs: Long,
+        maxJitterMs: Long = 800L,
+        jitterRoll: (Long) -> Long = { bound ->
+            if (bound <= 0L) 0L else kotlin.random.Random.nextLong(0L, bound + 1L)
+        }
+    ): Long {
+        val base = minWaitMs.coerceIn(0L, MAX_COOLDOWN_MS)
+        val extra = if (maxJitterMs > 0L) jitterRoll(maxJitterMs).coerceIn(0L, maxJitterMs) else 0L
+        return (base + extra).coerceAtMost(MAX_COOLDOWN_MS + maxJitterMs.coerceAtLeast(0L))
+    }
+
     fun recordRateLimit429(
         scope: MangaDexRateLimitScope,
         retryAfterHeader: String? = null,

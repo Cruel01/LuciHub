@@ -101,8 +101,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import com.example.core.NetworkImageLoader
+import com.example.core.LocalAppStrings
 import com.example.core.WebViewCookieBridge
+import com.example.core.WebViewDiagnostics
 import com.example.data.model.ChapterSummary
 import com.example.data.model.ProgressLinePosition
 import com.example.data.model.ReaderPreferences
@@ -112,8 +113,6 @@ import com.example.ui.components.IosSwitch
 import com.example.ui.components.pressScale
 import com.example.ui.components.rememberIosHaptic
 
-private const val READER_WEBVIEW_USER_AGENT = NetworkImageLoader.CHROME_MOBILE_UA
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ReaderChapterPickerSheet(
@@ -122,6 +121,7 @@ internal fun ReaderChapterPickerSheet(
     onSelectChapter: (ChapterSummary) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val isEn = LocalAppStrings.current.langCode == "en"
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val listState = rememberLazyListState()
     LaunchedEffect(activeChapterId, chapters.size) {
@@ -162,11 +162,11 @@ internal fun ReaderChapterPickerSheet(
                     )
                     Column {
                         Text(
-                            text = "Daftar Bab",
+                            text = if (isEn) "Chapter List" else "Daftar Bab",
                             style = MaterialTheme.typography.titleLarge
                         )
                         Text(
-                            text = "${chapters.size} bab tersedia",
+                            text = if (isEn) "${chapters.size} chapters available" else "${chapters.size} bab tersedia",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -176,7 +176,7 @@ internal fun ReaderChapterPickerSheet(
                     onClick = onDismiss,
                     modifier = Modifier.testTag("reader_chapter_sheet_close")
                 ) {
-                    Icon(Icons.Rounded.Close, contentDescription = "Tutup daftar bab")
+                    Icon(Icons.Rounded.Close, contentDescription = if (isEn) "Close chapter list" else "Tutup daftar bab")
                 }
             }
 
@@ -188,7 +188,7 @@ internal fun ReaderChapterPickerSheet(
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = "Belum ada daftar bab untuk judul ini.",
+                        text = if (isEn) "No chapter list available for this title yet." else "Belum ada daftar bab untuk judul ini.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -220,9 +220,9 @@ internal fun ReaderChapterPickerSheet(
                         val isExternal = accessState == com.example.data.model.ChapterAccessState.EXTERNAL
                         val isUnverified = accessState == com.example.data.model.ChapterAccessState.UNVERIFIED
                         val isDimmed = isPaid || isUpcoming
-                        val unlockShort = remember(chapter.unlockAtMillis) {
+                        val unlockShort = remember(chapter.unlockAtMillis, isEn) {
                             if (chapter.unlockAtMillis > System.currentTimeMillis()) {
-                                SimpleDateFormat("d MMM", Locale.forLanguageTag("id-ID"))
+                                SimpleDateFormat("d MMM", if (isEn) Locale.US else Locale.forLanguageTag("id-ID"))
                                     .format(Date(chapter.unlockAtMillis))
                             } else ""
                         }
@@ -266,13 +266,17 @@ internal fun ReaderChapterPickerSheet(
                                     )
                                     val metaParts = buildList {
                                         if (chapter.sourceName.isNotBlank()) add(chapter.sourceName)
-                                        if (chapter.pageCount > 0 && !isDimmed && !isExternal) add("${chapter.pageCount} hal")
+                                        if (chapter.pageCount > 0 && !isDimmed && !isExternal) {
+                                            add(if (isEn) "${chapter.pageCount} pg" else "${chapter.pageCount} hal")
+                                        }
                                         when {
-                                            isPaid && unlockShort.isNotBlank() -> add("Gratis $unlockShort")
+                                            isPaid && unlockShort.isNotBlank() ->
+                                                add(if (isEn) "Free $unlockShort" else "Gratis $unlockShort")
                                             isPaid && chapter.lockReason.isNotBlank() -> add(chapter.lockReason)
-                                            isUpcoming && unlockShort.isNotBlank() -> add("Gratis $unlockShort")
-                                            isExternal -> add("Situs resmi")
-                                            isUnverified -> add("Belum dicek")
+                                            isUpcoming && unlockShort.isNotBlank() ->
+                                                add(if (isEn) "Free $unlockShort" else "Gratis $unlockShort")
+                                            isExternal -> add(if (isEn) "Official site" else "Situs resmi")
+                                            isUnverified -> add(if (isEn) "Not checked" else "Belum dicek")
                                         }
                                     }
                                     if (metaParts.isNotEmpty()) {
@@ -299,10 +303,18 @@ internal fun ReaderChapterPickerSheet(
                                             else -> Icons.Rounded.Lock
                                         }
                                         val badgeText = when (accessState) {
-                                            com.example.data.model.ChapterAccessState.EXTERNAL -> "Resmi"
+                                            com.example.data.model.ChapterAccessState.EXTERNAL -> if (isEn) "Official" else "Resmi"
                                             com.example.data.model.ChapterAccessState.UPCOMING ->
-                                                if (unlockShort.isNotBlank()) "Gratis $unlockShort" else "Segera"
-                                            else -> if (chapter.coinPrice > 0) "${chapter.coinPrice} koin" else "Berbayar"
+                                                if (unlockShort.isNotBlank()) {
+                                                    if (isEn) "Free $unlockShort" else "Gratis $unlockShort"
+                                                } else {
+                                                    if (isEn) "Soon" else "Segera"
+                                                }
+                                            else -> if (chapter.coinPrice > 0) {
+                                                if (isEn) "${chapter.coinPrice} coins" else "${chapter.coinPrice} koin"
+                                            } else {
+                                                if (isEn) "Paid" else "Berbayar"
+                                            }
                                         }
                                         val badgeTint = when (accessState) {
                                             com.example.data.model.ChapterAccessState.EXTERNAL -> MaterialTheme.colorScheme.secondary
@@ -349,12 +361,12 @@ internal fun ReaderChapterPickerSheet(
                                             ) {
                                                 Icon(
                                                     imageVector = Icons.Rounded.HelpOutline,
-                                                    contentDescription = "Belum dicek",
+                                                    contentDescription = if (isEn) "Not checked" else "Belum dicek",
                                                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                                     modifier = Modifier.size(12.dp)
                                                 )
                                                 Text(
-                                                    text = "Cek",
+                                                    text = if (isEn) "Check" else "Cek",
                                                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                     maxLines = 1
@@ -370,7 +382,7 @@ internal fun ReaderChapterPickerSheet(
                                                 modifier = Modifier.testTag("reader_chapter_free_${chapter.id}")
                                             ) {
                                                 Text(
-                                                    text = "Gratis",
+                                                    text = if (isEn) "Free" else "Gratis",
                                                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                                                     color = MaterialTheme.colorScheme.primary,
                                                     maxLines = 1,
@@ -383,7 +395,7 @@ internal fun ReaderChapterPickerSheet(
                                 if (chapter.offlineSaved && !isDimmed && !isExternal) {
                                     Icon(
                                         imageVector = Icons.Rounded.CloudDone,
-                                        contentDescription = "Tersimpan offline",
+                                        contentDescription = if (isEn) "Saved offline" else "Tersimpan offline",
                                         tint = MaterialTheme.colorScheme.tertiary,
                                         modifier = Modifier.size(18.dp)
                                     )
@@ -391,7 +403,7 @@ internal fun ReaderChapterPickerSheet(
                                 if (isActive) {
                                     Icon(
                                         imageVector = Icons.Rounded.CheckCircle,
-                                        contentDescription = "Bab sedang dibaca",
+                                        contentDescription = if (isEn) "Currently reading chapter" else "Bab sedang dibaca",
                                         tint = MaterialTheme.colorScheme.primary,
                                         modifier = Modifier.size(20.dp)
                                     )
@@ -421,6 +433,7 @@ internal fun ReaderSettingsSheet(
     onReset: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    val isEn = LocalAppStrings.current.langCode == "en"
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -443,7 +456,7 @@ internal fun ReaderSettingsSheet(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
-                    text = "Pengaturan Baca",
+                    text = if (isEn) "Reader Settings" else "Pengaturan Baca",
                     style = MaterialTheme.typography.headlineSmall,
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
@@ -470,13 +483,13 @@ internal fun ReaderSettingsSheet(
                         onClick = onDismiss,
                         modifier = Modifier.testTag("reader_settings_close_button")
                     ) {
-                        Icon(Icons.Rounded.Close, contentDescription = "Tutup pengaturan baca")
+                        Icon(Icons.Rounded.Close, contentDescription = if (isEn) "Close reader settings" else "Tutup pengaturan baca")
                     }
                 }
             }
 
             Text(
-                text = "MEMBACA",
+                text = if (isEn) "READING" else "MEMBACA",
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -496,7 +509,7 @@ internal fun ReaderSettingsSheet(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = "Mode baca",
+                            text = if (isEn) "Reading mode" else "Mode baca",
                             style = MaterialTheme.typography.titleSmall,
                             color = MaterialTheme.colorScheme.onSurface
                         )
@@ -512,7 +525,7 @@ internal fun ReaderSettingsSheet(
                                     shape = RoundedCornerShape(50.dp),
                                     label = {
                                         Text(
-                                            text = mode.displayLabel(),
+                                            text = mode.displayLabel(isEn),
                                             maxLines = 1,
                                             modifier = Modifier.fillMaxWidth(),
                                             textAlign = TextAlign.Center
@@ -546,12 +559,12 @@ internal fun ReaderSettingsSheet(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Baca berkelanjutan",
+                                text = if (isEn) "Continuous reading" else "Baca berkelanjutan",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "Bab berikutnya terbuka otomatis saat sampai akhir",
+                                text = if (isEn) "Opens the next chapter automatically at the end" else "Bab berikutnya terbuka otomatis saat sampai akhir",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -587,7 +600,7 @@ internal fun ReaderSettingsSheet(
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Text(
-                                    text = "Sentuh atau geser layar untuk jeda",
+                                    text = if (isEn) "Touch or swipe the screen to pause" else "Sentuh atau geser layar untuk jeda",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -614,7 +627,7 @@ internal fun ReaderSettingsSheet(
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text(if (isAutoScrolling) "Jeda" else "Mulai")
+                                Text(if (isAutoScrolling) (if (isEn) "Pause" else "Jeda") else (if (isEn) "Start" else "Mulai"))
                             }
                         }
 
@@ -624,7 +637,7 @@ internal fun ReaderSettingsSheet(
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Text(
-                                text = "Kecepatan",
+                                text = if (isEn) "Speed" else "Kecepatan",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -659,7 +672,7 @@ internal fun ReaderSettingsSheet(
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Text(
-                            text = "Garis progres",
+                            text = if (isEn) "Progress bar" else "Garis progres",
                             style = MaterialTheme.typography.titleSmall,
                             color = MaterialTheme.colorScheme.onSurface
                         )
@@ -697,7 +710,7 @@ internal fun ReaderSettingsSheet(
                                         if (pos == ProgressLinePosition.HIDDEN) {
                                             Icon(
                                                 imageVector = Icons.Rounded.VisibilityOff,
-                                                contentDescription = "Sembunyikan garis progres",
+                                                contentDescription = if (isEn) "Hide progress bar" else "Sembunyikan garis progres",
                                                 tint = if (selected) {
                                                     MaterialTheme.colorScheme.onPrimaryContainer
                                                 } else {
@@ -742,12 +755,18 @@ internal fun ReaderSettingsSheet(
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text(if (useWebViewMode) "Kembali ke Mode Baca" else "Buka Halaman Situs")
+                    Text(
+                        if (useWebViewMode) {
+                            if (isEn) "Back to Reader Mode" else "Kembali ke Mode Baca"
+                        } else {
+                            if (isEn) "Open Site Page" else "Buka Halaman Situs"
+                        }
+                    )
                 }
             }
 
             Text(
-                text = "Tersimpan otomatis di perangkat ini.",
+                text = if (isEn) "Automatically saved on this device." else "Tersimpan otomatis di perangkat ini.",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
@@ -900,10 +919,14 @@ internal fun ReaderWebViewFallback(
     onExitWebView: () -> Unit,
     onBack: () -> Unit
 ) {
+    val isEn = LocalAppStrings.current.langCode == "en"
     val uriHandler = LocalUriHandler.current
     var loadProgress by remember(chapterUrl) { mutableIntStateOf(0) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var renderProcessGone by remember(chapterUrl) { mutableStateOf(false) }
+    var renderGoneDidCrash by remember(chapterUrl) { mutableStateOf<Boolean?>(null) }
+    var renderGonePriority by remember(chapterUrl) { mutableStateOf<Int?>(null) }
+    var renderGoneMessage by remember(chapterUrl) { mutableStateOf("") }
     var reloadNonce by remember(chapterUrl) { mutableIntStateOf(0) }
     var lastLoadedUrl by remember(chapterUrl, reloadNonce) { mutableStateOf("") }
 
@@ -939,17 +962,17 @@ internal fun ReaderWebViewFallback(
                     onClick = onBack,
                     modifier = Modifier.testTag("reader_webview_back_button")
                 ) {
-                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Kembali")
+                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = if (isEn) "Back" else "Kembali")
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = chapterTitle.ifBlank { "Halaman Situs" },
+                        text = chapterTitle.ifBlank { if (isEn) "Site Page" else "Halaman Situs" },
                         style = MaterialTheme.typography.titleSmall,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "Tampilan situs sumber",
+                        text = if (isEn) "Source site view" else "Tampilan situs sumber",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.primary
                     )
@@ -958,6 +981,9 @@ internal fun ReaderWebViewFallback(
                     onClick = {
                         if (renderProcessGone || webViewRef == null) {
                             renderProcessGone = false
+                            renderGoneDidCrash = null
+                            renderGonePriority = null
+                            renderGoneMessage = ""
                             reloadNonce++
                         } else {
                             webViewRef?.reload()
@@ -965,13 +991,13 @@ internal fun ReaderWebViewFallback(
                     },
                     modifier = Modifier.testTag("reader_webview_reload_button")
                 ) {
-                    Icon(Icons.Rounded.Refresh, contentDescription = "Muat ulang halaman")
+                    Icon(Icons.Rounded.Refresh, contentDescription = if (isEn) "Reload page" else "Muat ulang halaman")
                 }
                 IconButton(
                     onClick = { runCatching { uriHandler.openUri(chapterUrl) } },
                     modifier = Modifier.testTag("reader_webview_external_button")
                 ) {
-                    Icon(Icons.Rounded.OpenInBrowser, contentDescription = "Buka di browser luar")
+                    Icon(Icons.Rounded.OpenInBrowser, contentDescription = if (isEn) "Open in external browser" else "Buka di browser luar")
                 }
                 OutlinedButton(
                     onClick = onExitWebView,
@@ -981,7 +1007,7 @@ internal fun ReaderWebViewFallback(
                         .heightIn(min = 48.dp)
                         .testTag("reader_webview_exit_button")
                 ) {
-                    Text("Panel", style = MaterialTheme.typography.labelMedium)
+                    Text(if (isEn) "Panels" else "Panel", style = MaterialTheme.typography.labelMedium)
                 }
             }
         }
@@ -1002,15 +1028,21 @@ internal fun ReaderWebViewFallback(
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Text(
-                    text = "Halaman situs ditutup sementara untuk menghemat memori.",
+                    text = renderGoneMessage.ifBlank {
+                        WebViewDiagnostics.formatRendererGoneMessage(renderGoneDidCrash, renderGonePriority, isEn = isEn)
+                    },
                     style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onBackground
+                    color = MaterialTheme.colorScheme.onBackground,
+                    textAlign = TextAlign.Center
                 )
                 Spacer(modifier = Modifier.height(12.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Button(
                         onClick = {
                             renderProcessGone = false
+                            renderGoneDidCrash = null
+                            renderGonePriority = null
+                            renderGoneMessage = ""
                             reloadNonce++
                         },
                         shape = RoundedCornerShape(50.dp),
@@ -1018,14 +1050,14 @@ internal fun ReaderWebViewFallback(
                             .heightIn(min = 48.dp)
                             .testTag("reader_webview_recover_button")
                     ) {
-                        Text("Muat Ulang")
+                        Text(if (isEn) "Reload" else "Muat Ulang")
                     }
                     OutlinedButton(
                         onClick = onExitWebView,
                         shape = RoundedCornerShape(50.dp),
                         modifier = Modifier.heightIn(min = 48.dp)
                     ) {
-                        Text("Kembali ke Panel")
+                        Text(if (isEn) "Back to Panels" else "Kembali ke Panel")
                     }
                 }
             }
@@ -1045,7 +1077,7 @@ internal fun ReaderWebViewFallback(
                             settings.builtInZoomControls = true
                             settings.displayZoomControls = false
                             settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                            settings.userAgentString = READER_WEBVIEW_USER_AGENT
+                            // Use Android System WebView default User-Agent without spoofing a fixed device/Chrome version
                             CookieManager.getInstance().setAcceptCookie(true)
                             CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                             webChromeClient = object : WebChromeClient() {
@@ -1090,14 +1122,34 @@ internal fun ReaderWebViewFallback(
                                     view: WebView?,
                                     detail: RenderProcessGoneDetail?
                                 ): Boolean {
-                                    android.util.Log.w(
-                                        "ReaderWebView",
-                                        "Renderer process gone (didCrash=${detail?.didCrash()}, priority=${detail?.rendererPriorityAtExit()})"
-                                    )
+                                    val didCrash = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) detail?.didCrash() else null
+                                    val priority = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) detail?.rendererPriorityAtExit() else null
+                                    val env = WebViewDiagnostics.captureEnvSnapshot(view?.context)
+                                    runCatching {
+                                        android.util.Log.w(
+                                            "ReaderWebView",
+                                            WebViewDiagnostics.formatSanitizedLog(
+                                                surface = "reader",
+                                                event = "render_process_gone",
+                                                env = env,
+                                                initialUrl = chapterUrl,
+                                                finalUrl = lastLoadedUrl,
+                                                didCrash = didCrash,
+                                                rendererPriorityAtExit = priority
+                                            )
+                                        )
+                                    }
                                     val deadView = view ?: webViewRef
                                     webViewRef = null
                                     WebViewRequestFilter.disposeDeadWebView(deadView)
                                     loadProgress = 0
+                                    renderGoneDidCrash = didCrash
+                                    renderGonePriority = priority
+                                    renderGoneMessage = WebViewDiagnostics.formatRendererGoneMessage(
+                                        didCrash = didCrash,
+                                        priority = priority,
+                                        isEn = isEn
+                                    )
                                     renderProcessGone = true
                                     return true
                                 }

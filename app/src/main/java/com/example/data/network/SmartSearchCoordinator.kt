@@ -41,7 +41,11 @@ object SmartSearchCoordinator {
     const val DEFAULT_MAIN_WALL_CLOCK_MS = 18_000L
     const val DEFAULT_AI_WAIT_BUDGET_MS = 2_600L
 
-    fun toSmartSearchSourceStatus(res: SourceFetchResult, directMatchCount: Int): SmartSearchSourceStatus {
+    fun toSmartSearchSourceStatus(
+        res: SourceFetchResult,
+        directMatchCount: Int,
+        isEn: Boolean = true
+    ): SmartSearchSourceStatus {
         val code = when {
             res.failureCategory == FetchFailureCategory.CLOUDFLARE_CHALLENGE -> SmartSearchSourceStatusCode.CLOUDFLARE_BLOCKED
             res.failureCategory == FetchFailureCategory.RATE_LIMITED_429 || res.httpCode == 429 -> SmartSearchSourceStatusCode.RATE_LIMITED
@@ -63,17 +67,28 @@ object SmartSearchCoordinator {
         }
         val safeMsg = FetchDiagnosticSanitizer.sanitizeText(
             when (code) {
-                SmartSearchSourceStatusCode.SUCCESS_WITH_RESULTS -> "$directMatchCount judul cocok"
-                SmartSearchSourceStatusCode.EMPTY_CONFIRMED -> "0 hasil terkonfirmasi"
-                SmartSearchSourceStatusCode.PARSER_FAILURE -> res.statusMessage.ifBlank { "Struktur respons tidak dikenali" }
-                SmartSearchSourceStatusCode.TIMEOUT -> "Timeout > ${res.durationMs / 1000}d"
+                SmartSearchSourceStatusCode.SUCCESS_WITH_RESULTS ->
+                    if (isEn) "$directMatchCount matching titles" else "$directMatchCount judul cocok"
+                SmartSearchSourceStatusCode.EMPTY_CONFIRMED ->
+                    if (isEn) "0 confirmed results" else "0 hasil terkonfirmasi"
+                SmartSearchSourceStatusCode.PARSER_FAILURE -> res.statusMessage.ifBlank {
+                    if (isEn) "Unrecognized response structure" else "Struktur respons tidak dikenali"
+                }
+                SmartSearchSourceStatusCode.TIMEOUT ->
+                    if (isEn) "Timeout > ${res.durationMs / 1000}s" else "Timeout > ${res.durationMs / 1000}d"
                 SmartSearchSourceStatusCode.RATE_LIMITED -> "Rate limit (HTTP 429)"
-                SmartSearchSourceStatusCode.CLOUDFLARE_BLOCKED -> "Diblokir Cloudflare / anti-bot"
+                SmartSearchSourceStatusCode.CLOUDFLARE_BLOCKED ->
+                    if (isEn) "Blocked by Cloudflare / anti-bot" else "Diblokir Cloudflare / anti-bot"
                 SmartSearchSourceStatusCode.HTTP_ERROR -> res.statusMessage.ifBlank { "HTTP ${res.httpCode}" }
-                SmartSearchSourceStatusCode.NETWORK_ERROR -> res.statusMessage.ifBlank { "Gagal koneksi jaringan" }
-                SmartSearchSourceStatusCode.UNSUPPORTED -> "Tidak didukung"
-                SmartSearchSourceStatusCode.CANCELLED -> "Dibatalkan"
-                SmartSearchSourceStatusCode.LOADING -> "Mencari..."
+                SmartSearchSourceStatusCode.NETWORK_ERROR -> res.statusMessage.ifBlank {
+                    if (isEn) "Network connection failed" else "Gagal koneksi jaringan"
+                }
+                SmartSearchSourceStatusCode.UNSUPPORTED ->
+                    if (isEn) "Unsupported" else "Tidak didukung"
+                SmartSearchSourceStatusCode.CANCELLED ->
+                    if (isEn) "Cancelled" else "Dibatalkan"
+                SmartSearchSourceStatusCode.LOADING ->
+                    if (isEn) "Searching..." else "Mencari..."
             }
         )
         return SmartSearchSourceStatus(
@@ -304,6 +319,7 @@ object SmartSearchCoordinator {
         maxConcurrency: Int = 3,
         generationId: Long = 0L
     ): Flow<SmartSearchOutcome> = channelFlow {
+        val isEn = !preferredLang.equals("id", ignoreCase = true)
         val localCorePhrases = TitleMatchHelper.extractCoreSearchPhrases(query)
         val localRelatedThemes = TitleMatchHelper.extractLocalRelatedThemes(query)
         val queryNorm = normalizeTitleKey(query)
@@ -314,7 +330,7 @@ object SmartSearchCoordinator {
                 sourceId = src.id,
                 sourceName = src.name,
                 statusCode = SmartSearchSourceStatusCode.LOADING,
-                message = "Mencari..."
+                message = if (isEn) "Searching..." else "Mencari..."
             )
         }.toMutableMap()
 
@@ -366,7 +382,7 @@ object SmartSearchCoordinator {
 
             resultsById.values.forEach { res ->
                 val count = freshBySourceId[res.sourceId]?.size ?: 0
-                initialStatuses[res.sourceId] = toSmartSearchSourceStatus(res, count)
+                initialStatuses[res.sourceId] = toSmartSearchSourceStatus(res, count, isEn = isEn)
             }
 
             val orderedStatuses = searchTargets.mapNotNull { initialStatuses[it.id] }
@@ -421,7 +437,7 @@ object SmartSearchCoordinator {
                         sourceId = src.id,
                         sourceName = src.name,
                         items = emptyList(),
-                        statusMessage = "Batas waktu pencarian tercapai",
+                        statusMessage = if (isEn) "Search time limit reached" else "Batas waktu pencarian tercapai",
                         success = false,
                         endpointUrl = src.baseUrl,
                         fetchState = SourceFetchState.TIMEOUT,

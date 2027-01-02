@@ -54,7 +54,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.core.LocalAppStrings
-import com.example.core.timeBasedGreeting
 import com.example.data.model.ManhwaItem
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -80,9 +79,10 @@ fun TrendingHeroBanner(
 
     if (slides.isEmpty()) {
         EmptyLibraryHeroBanner(
-            greeting = timeBasedGreeting(strings.langCode),
+            greeting = strings.bannerTeaser,
             headline = strings.bannerHeadline,
             ctaLabel = strings.bannerCtaSync,
+            isEn = strings.langCode == "en",
             onOpenExplorer = onOpenExplorer,
             modifier = modifier
         )
@@ -137,7 +137,7 @@ fun TrendingHeroBanner(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = timeBasedGreeting(strings.langCode),
+                text = strings.bannerTeaser,
                 style = MaterialTheme.typography.labelLarge,
                 color = Color(0xFFF6D9BF),
                 maxLines = 1,
@@ -379,6 +379,7 @@ private fun EmptyLibraryHeroBanner(
     greeting: String,
     headline: String,
     ctaLabel: String,
+    isEn: Boolean = true,
     onOpenExplorer: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -393,7 +394,7 @@ private fun EmptyLibraryHeroBanner(
     ) {
         Image(
             painter = painterResource(id = R.drawable.img_lucihub_reading_banner_1798085016018),
-            contentDescription = "Banner membaca LuciHub",
+            contentDescription = if (isEn) "LuciHub reading banner" else "Banner membaca LuciHub",
             contentScale = ContentScale.Crop,
             modifier = Modifier.fillMaxSize()
         )

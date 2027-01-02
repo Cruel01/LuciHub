@@ -680,7 +680,7 @@ class MultiSourceFetcher(
      */
     suspend fun validateDraftHasReadableChapter(
         draft: FetchedManhwaDraft,
-        preferredLang: String = "id"
+        preferredLang: String = "en"
     ): Boolean = withContext(Dispatchers.IO) {
         val tempId = "probe_${draft.normalizedKey.ifBlank { normalizeTitleKey(draft.title) }.take(24)}"
         val sampleChapters = runCatching {
@@ -737,7 +737,7 @@ class MultiSourceFetcher(
      */
     suspend fun filterReadableDrafts(
         drafts: List<FetchedManhwaDraft>,
-        preferredLang: String = "id"
+        preferredLang: String = "en"
     ): Pair<List<FetchedManhwaDraft>, Int> = coroutineScope {
         if (drafts.isEmpty()) return@coroutineScope emptyList<FetchedManhwaDraft>() to 0
         val semaphore = Semaphore(4)
@@ -799,7 +799,7 @@ class MultiSourceFetcher(
     suspend fun fetchSourcesConcurrently(
         sources: List<ManhwaSource>,
         query: String = "",
-        preferredLang: String = "id",
+        preferredLang: String = "en",
         targetGenre: String = "",
         maxItemsPerSource: Int = DEFAULT_WAVE_CAPACITY,
         pageBySourceId: Map<String, Int> = emptyMap()
@@ -837,7 +837,7 @@ class MultiSourceFetcher(
         sources: List<ManhwaSource>,
         query: String,
         expandedQueries: List<String> = emptyList(),
-        preferredLang: String = "id",
+        preferredLang: String = "en",
         limitPerSource: Int = DEFAULT_SEARCH_DISPLAY_LIMIT,
         maxCandidatesPerSource: Int = maxOf(limitPerSource, DEFAULT_SEARCH_MAX_CANDIDATES),
         perSourceTimeoutMs: Long = 7_500L,
@@ -967,7 +967,7 @@ class MultiSourceFetcher(
         sources: List<ManhwaSource>,
         query: String,
         expandedQueries: List<String> = emptyList(),
-        preferredLang: String = "id",
+        preferredLang: String = "en",
         limitPerSource: Int = DEFAULT_SEARCH_DISPLAY_LIMIT,
         maxCandidatesPerSource: Int = maxOf(limitPerSource, DEFAULT_SEARCH_MAX_CANDIDATES)
     ): List<SourceFetchResult> {
@@ -1080,7 +1080,7 @@ class MultiSourceFetcher(
         source: ManhwaSource,
         cursor: FetchCursor? = null,
         query: String = "",
-        preferredLang: String = "id",
+        preferredLang: String = "en",
         targetGenre: String = "",
         maxItemsHint: Int = DEFAULT_WAVE_CAPACITY,
         lightweightSearch: Boolean = false,
@@ -1303,6 +1303,9 @@ class MultiSourceFetcher(
         var blockedOrRateLimited = false
 
         val notFoundPaths = mutableSetOf<String>()
+        var httpDurationNs = 0L
+        var parseDurationNs = 0L
+        var qualityGateDurationNs = 0L
         var attemptsBudgetLeft = minOf(
             SiteCatalogHandlerRegistry.MAX_ATTEMPTS_PER_LOGICAL_PAGE,
             request.remainingAttemptBudget.coerceAtLeast(0)
@@ -1334,7 +1337,8 @@ class MultiSourceFetcher(
                 continue
             }
 
-            val startMs = System.currentTimeMillis()
+            val startNs = System.nanoTime()
+            val httpStartNs = startNs
             var redirectSeen = ""
             try {
                 val resp = executeGet(
@@ -1348,7 +1352,9 @@ class MultiSourceFetcher(
                     trackAsSmartSearch = request.query.isNotBlank(),
                     smartSearchGenerationId = request.smartSearchGenerationId
                 )
-                val duration = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+                val httpCallNs = (System.nanoTime() - httpStartNs).coerceAtLeast(0L)
+                httpDurationNs += httpCallNs
+                val duration = (httpCallNs / 1_000_000L).coerceAtLeast(0L)
                 val cls = classifyHttpResponse(resp.code, resp.body, resp.contentType, resp.cfMitigated, resp.finalUrl)
                 lastCode = resp.code
                 lastUrl = resp.finalUrl
@@ -1494,16 +1500,21 @@ class MultiSourceFetcher(
                                 rejectedJunkCount = totalRejectedJunk,
                                 attempts = attempts,
                                 logicalPageIndex = request.logicalPageIndex,
-                                verifierDecision = "EXHAUSTED_EMPTY"
+                                verifierDecision = "EXHAUSTED_EMPTY",
+                                httpDurationMs = (httpDurationNs / 1_000_000L).coerceAtLeast(0L),
+                                parsingDurationMs = (parseDurationNs / 1_000_000L).coerceAtLeast(0L),
+                                qualityGateDurationMs = (qualityGateDurationNs / 1_000_000L).coerceAtLeast(0L)
                             )
                         }
                         Http200SchemaClassification.RECOGNIZED_WITH_ITEMS -> {
+                            val parseStartNs = System.nanoTime()
                             val rawDrafts = if (strategy.isAsuraApiSeries) {
                                 extractAsuraSeriesApiDrafts(trimmed, source, strategy.referer.ifBlank { cleanBase })
                             } else {
                                 extractJsonCatalog(trimmed, source, cleanBase)
                                     .filter { !isNovelEntry(it.title, it.sourceUrl, it.rawTags) }
                             }
+                            parseDurationNs += (System.nanoTime() - parseStartNs).coerceAtLeast(0L)
                             if (rawDrafts.isEmpty()) {
                                 // Array had elements but none parsed into valid series (schema shift or all novels)
                                 sawUnrecognizedSchema = true
@@ -1527,7 +1538,9 @@ class MultiSourceFetcher(
                                 )
                                 continue
                             }
+                            val gateStartNs = System.nanoTime()
                             val (validDrafts, rejectedNow) = applySeriesQualityGate(rawDrafts)
+                            qualityGateDurationNs += (System.nanoTime() - gateStartNs).coerceAtLeast(0L)
                             totalRejectedJunk += rejectedNow
                             val filtered = filterCatalogDrafts(validDrafts, request.query, request.targetGenre, request.lightweightSearch)
                             if (request.lightweightSearch && request.query.isNotBlank() && filtered.isEmpty()) {
@@ -1539,6 +1552,9 @@ class MultiSourceFetcher(
                                             finalUrl = resp.finalUrl,
                                             httpCode = resp.code,
                                             itemCount = 0,
+                                            rawItemCount = rawDrafts.size,
+                                            validItemCount = validDrafts.size,
+                                            rejectedJunkCount = rejectedNow,
                                             verifierDecision = "NO_QUERY_MATCH",
                                             reason = "Tidak cocok kata kunci",
                                             durationMs = duration,
@@ -1586,13 +1602,16 @@ class MultiSourceFetcher(
                                         httpCode = resp.code,
                                         contentType = resp.contentType,
                                         itemCount = rawDrafts.size,
+                                        rawItemCount = rawDrafts.size,
+                                        validItemCount = validDrafts.size,
+                                        rejectedJunkCount = rejectedNow,
                                         reportedCurrentPage = reportedCur,
                                         reportedTotalPages = reportedLast,
                                         pageFingerprint = eval.pageFingerprint.orEmpty(),
                                         verifierDecision = eval.decision.name,
                                         reason = eval.reason,
                                         responseSnippet = cls.snippet,
-                                        durationMs = duration,
+                                        durationMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L),
                                         logicalPageIndex = request.logicalPageIndex
                                     )
                                 )
@@ -1629,13 +1648,18 @@ class MultiSourceFetcher(
                                 attempts = attempts,
                                 anomalyNotes = anomalyNotes,
                                 verifierDecision = eval.decision.name,
-                                logicalPageIndex = request.logicalPageIndex
+                                logicalPageIndex = request.logicalPageIndex,
+                                httpDurationMs = (httpDurationNs / 1_000_000L).coerceAtLeast(0L),
+                                parsingDurationMs = (parseDurationNs / 1_000_000L).coerceAtLeast(0L),
+                                qualityGateDurationMs = (qualityGateDurationNs / 1_000_000L).coerceAtLeast(0L)
                             )
                         }
                     }
                 } else {
                     // HTML fallback strategy using shared extractDraftsFromHtmlPayload helper
+                    val parseHtmlStartNs = System.nanoTime()
                     val (drafts, rejectedNow) = extractDraftsFromHtmlPayload(resp.body, source, strategy.referer.ifBlank { cleanBase })
+                    parseDurationNs += (System.nanoTime() - parseHtmlStartNs).coerceAtLeast(0L)
                     totalRejectedJunk += rejectedNow
                     if (drafts.isEmpty()) {
                         val isBodyBlank = resp.body.isBlank()
@@ -1656,6 +1680,9 @@ class MultiSourceFetcher(
                                 attempts = attempts,
                                 logicalPageIndex = request.logicalPageIndex,
                                 schemaRecognized = true,
+                                httpDurationMs = (httpDurationNs / 1_000_000L).coerceAtLeast(0L),
+                                parsingDurationMs = (parseDurationNs / 1_000_000L).coerceAtLeast(0L),
+                                qualityGateDurationMs = (qualityGateDurationNs / 1_000_000L).coerceAtLeast(0L),
                                 responseOutcome = CatalogResponseOutcome.RECOGNIZED_EMPTY
                             )
                         }
@@ -1710,10 +1737,13 @@ class MultiSourceFetcher(
                                 httpCode = resp.code,
                                 contentType = resp.contentType,
                                 itemCount = drafts.size,
+                                rawItemCount = drafts.size + rejectedNow,
+                                validItemCount = drafts.size,
+                                rejectedJunkCount = rejectedNow,
                                 pageFingerprint = eval.pageFingerprint.orEmpty(),
                                 verifierDecision = eval.decision.name,
                                 reason = eval.reason,
-                                durationMs = duration,
+                                durationMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L),
                                 logicalPageIndex = request.logicalPageIndex
                             )
                         )
@@ -1740,7 +1770,10 @@ class MultiSourceFetcher(
                         attempts = attempts,
                         anomalyNotes = anomalyNotes,
                         verifierDecision = eval.decision.name,
-                        logicalPageIndex = request.logicalPageIndex
+                        logicalPageIndex = request.logicalPageIndex,
+                        httpDurationMs = (httpDurationNs / 1_000_000L).coerceAtLeast(0L),
+                        parsingDurationMs = (parseDurationNs / 1_000_000L).coerceAtLeast(0L),
+                        qualityGateDurationMs = (qualityGateDurationNs / 1_000_000L).coerceAtLeast(0L)
                     )
                 }
             } catch (e: CancellationException) {
@@ -1760,6 +1793,7 @@ class MultiSourceFetcher(
                 )
                 lastFailureCategory = FetchFailureCategory.ACCESS_DENIED_403
             } catch (e: SocketTimeoutException) {
+                httpDurationNs += (System.nanoTime() - startNs).coerceAtLeast(0L)
                 lastFailureCategory = FetchFailureCategory.TIMEOUT
                 attempts.add(
                     FetchDiagnosticSanitizer.sanitizeAttempt(
@@ -1769,12 +1803,13 @@ class MultiSourceFetcher(
                             failureCategory = FetchFailureCategory.TIMEOUT,
                             verifierDecision = "TIMEOUT",
                             reason = formatExceptionDetail(e),
-                            durationMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L),
+                            durationMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L),
                             logicalPageIndex = request.logicalPageIndex
                         )
                     )
                 )
             } catch (e: Exception) {
+                httpDurationNs += (System.nanoTime() - startNs).coerceAtLeast(0L)
                 lastFailureCategory = FetchFailureCategory.NETWORK_ERROR
                 attempts.add(
                     FetchDiagnosticSanitizer.sanitizeAttempt(
@@ -1784,7 +1819,7 @@ class MultiSourceFetcher(
                             failureCategory = FetchFailureCategory.NETWORK_ERROR,
                             verifierDecision = "NETWORK_ERROR",
                             reason = formatExceptionDetail(e),
-                            durationMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L),
+                            durationMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L),
                             logicalPageIndex = request.logicalPageIndex
                         )
                     )
@@ -1868,7 +1903,10 @@ class MultiSourceFetcher(
                             attempts = attempts,
                             anomalyNotes = anomalyNotes,
                             verifierDecision = eval.decision.name,
-                            logicalPageIndex = request.logicalPageIndex
+                            logicalPageIndex = request.logicalPageIndex,
+                            httpDurationMs = (httpDurationNs / 1_000_000L).coerceAtLeast(0L),
+                            parsingDurationMs = (parseDurationNs / 1_000_000L).coerceAtLeast(0L),
+                            qualityGateDurationMs = (qualityGateDurationNs / 1_000_000L).coerceAtLeast(0L)
                         )
                     } else if (eval.decision == PageAdvanceDecision.STALE) {
                         sawStale = true
@@ -1940,6 +1978,9 @@ class MultiSourceFetcher(
             verifierDecision = if (sawStale) "PAGINATION_LOOP" else attempts.lastOrNull()?.verifierDecision.orEmpty(),
             logicalPageIndex = request.logicalPageIndex,
             schemaRecognized = !(sawUnrecognizedSchema || sawHtmlParserFailure),
+            httpDurationMs = (httpDurationNs / 1_000_000L).coerceAtLeast(0L),
+            parsingDurationMs = (parseDurationNs / 1_000_000L).coerceAtLeast(0L),
+            qualityGateDurationMs = (qualityGateDurationNs / 1_000_000L).coerceAtLeast(0L),
             responseOutcome = finalOutcome
         )
     }
@@ -2063,10 +2104,11 @@ class MultiSourceFetcher(
         }
         val validUrl = (check as ValidatedPaginationUrl.Valid).normalizedUrl
 
-        val startMs = System.currentTimeMillis()
+        val startNs = System.nanoTime()
         var redirectSeen = ""
         return try {
             MangaDexRateLimiter.awaitPermit()
+            val httpStartNs = System.nanoTime()
             val resp = executeGet(
                 url = validUrl,
                 preferJson = true,
@@ -2077,7 +2119,8 @@ class MultiSourceFetcher(
                 trackAsSmartSearch = request.query.isNotBlank(),
                 smartSearchGenerationId = request.smartSearchGenerationId
             )
-            val duration = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+            val httpDurationMs = ((System.nanoTime() - httpStartNs) / 1_000_000L).coerceAtLeast(0L)
+            val duration = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
             val cls = classifyHttpResponse(resp.code, resp.body, resp.contentType, resp.cfMitigated, resp.finalUrl)
             val trimmed = resp.body.trimStart()
             val isEdgeChallenge = resp.finalUrl.contains("/edge/challenge", ignoreCase = true) ||
@@ -2126,7 +2169,8 @@ class MultiSourceFetcher(
                     responseSnippet = FetchDiagnosticSanitizer.sanitizeText(cls.snippet),
                     failureCategory = cat,
                     attempts = listOf(attempt),
-                    logicalPageIndex = request.logicalPageIndex
+                    logicalPageIndex = request.logicalPageIndex,
+                    httpDurationMs = httpDurationMs
                 )
             }
 
@@ -2167,14 +2211,17 @@ class MultiSourceFetcher(
                     responseSnippet = FetchDiagnosticSanitizer.sanitizeText(cls.snippet),
                     attempts = listOf(attempt),
                     logicalPageIndex = request.logicalPageIndex,
-                    schemaRecognized = schemaCls != Http200SchemaClassification.UNRECOGNIZED_SCHEMA
+                    schemaRecognized = schemaCls != Http200SchemaClassification.UNRECOGNIZED_SCHEMA,
+                    httpDurationMs = httpDurationMs
                 )
             }
 
+            val parseStartNs = System.nanoTime()
             val root = JSONObject(trimmed)
             val data = root.optJSONArray("data") ?: JSONArray()
             val serverTotal = root.optInt("total", -1)
             if (data.length() == 0) {
+                val parseMs = ((System.nanoTime() - parseStartNs) / 1_000_000L).coerceAtLeast(0L)
                 return CatalogPageResult(
                     sourceId = source.id,
                     sourceName = source.name,
@@ -2186,7 +2233,9 @@ class MultiSourceFetcher(
                     endpointUrl = FetchDiagnosticSanitizer.sanitizeUrl(resp.finalUrl),
                     finalUrl = FetchDiagnosticSanitizer.sanitizeUrl(resp.finalUrl),
                     contentType = resp.contentType,
-                    logicalPageIndex = request.logicalPageIndex
+                    logicalPageIndex = request.logicalPageIndex,
+                    httpDurationMs = httpDurationMs,
+                    parsingDurationMs = parseMs
                 )
             }
 
@@ -2198,10 +2247,15 @@ class MultiSourceFetcher(
                 previousFingerprints = request.previousFingerprints,
                 hasValidNextCursor = true
             )
+            val parseDurationMs = ((System.nanoTime() - parseStartNs) / 1_000_000L).coerceAtLeast(0L)
+
+            val gateStartNs = System.nanoTime()
             val (qualityDrafts, rejectedJunkCount) = applySeriesQualityGate(
                 parsed.distinctBy { it.externalId.ifBlank { it.normalizedKey } }
             )
             val genreMatched = qualityDrafts.filter { matchesTargetGenre(it, request.targetGenre) }
+            val qualityGateDurationMs = ((System.nanoTime() - gateStartNs) / 1_000_000L).coerceAtLeast(0L)
+
             val nextOffset = offset + data.length()
             val isServerEnd =
                 (serverTotal >= 0 && nextOffset >= serverTotal) ||
@@ -2216,9 +2270,12 @@ class MultiSourceFetcher(
                     httpCode = resp.code,
                     contentType = resp.contentType,
                     itemCount = data.length(),
+                    rawItemCount = parsed.size,
+                    validItemCount = genreMatched.size,
+                    rejectedJunkCount = rejectedJunkCount,
                     pageFingerprint = eval.pageFingerprint.orEmpty(),
                     verifierDecision = eval.decision.name,
-                    durationMs = duration,
+                    durationMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L),
                     logicalPageIndex = request.logicalPageIndex
                 )
             )
@@ -2242,7 +2299,10 @@ class MultiSourceFetcher(
                 currentCursorLabel = FetchCursor.Offset(offset, requestLimit).displayPageLabel(),
                 attempts = listOf(attempt),
                 verifierDecision = eval.decision.name,
-                logicalPageIndex = request.logicalPageIndex
+                logicalPageIndex = request.logicalPageIndex,
+                httpDurationMs = httpDurationMs,
+                parsingDurationMs = parseDurationMs,
+                qualityGateDurationMs = qualityGateDurationMs
             )
         } catch (e: CancellationException) {
             throw e
@@ -2255,7 +2315,8 @@ class MultiSourceFetcher(
                 errorDetail = formatExceptionDetail(e),
                 endpointUrl = FetchDiagnosticSanitizer.sanitizeUrl(attemptedUrl),
                 failureCategory = FetchFailureCategory.TIMEOUT,
-                logicalPageIndex = request.logicalPageIndex
+                logicalPageIndex = request.logicalPageIndex,
+                httpDurationMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
             )
         } catch (e: Exception) {
             CatalogPageResult(
@@ -2266,7 +2327,8 @@ class MultiSourceFetcher(
                 errorDetail = formatExceptionDetail(e),
                 endpointUrl = FetchDiagnosticSanitizer.sanitizeUrl(attemptedUrl),
                 failureCategory = FetchFailureCategory.NETWORK_ERROR,
-                logicalPageIndex = request.logicalPageIndex
+                logicalPageIndex = request.logicalPageIndex,
+                httpDurationMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
             )
         }
     }
@@ -2377,7 +2439,7 @@ class MultiSourceFetcher(
     suspend fun fetchFromSource(
         source: ManhwaSource,
         query: String = "",
-        preferredLang: String = "id",
+        preferredLang: String = "en",
         targetGenre: String = "",
         maxItemsPerSource: Int = DEFAULT_WAVE_CAPACITY,
         lightweightSearch: Boolean = false,
@@ -4394,14 +4456,14 @@ class MultiSourceFetcher(
         val queue = urlCandidates.take(2)
         val timeoutMs = if (lightweightSearch) 6_500L else 8_500L
         val betweenMs = if (lightweightSearch) 450L else 750L
-        provider.captureBatch(
+        val batchResult = provider.captureBatchWithOutcome(
             urls = queue,
             timeoutPerUrlMs = timeoutMs,
             delayBetweenMs = betweenMs
         ) { _, snap ->
             if (snap.isCloudflareChallenge) {
                 sawChallenge = true
-                return@captureBatch
+                return@captureBatchWithOutcome
             }
             val effectiveBase = normalizeBaseUrl(
                 runCatching {
@@ -4436,6 +4498,26 @@ class MultiSourceFetcher(
                 filterCatalogDrafts(valid, query, targetGenre, lightweightSearch).forEach { d ->
                     if (collected.size < maxItemsPerSource) collected.putIfAbsent(d.normalizedKey, d)
                 }
+            }
+        }
+        if (batchResult.outcome == com.example.core.HeadlessCaptureOutcome.STOP_BLOCKED) {
+            sawChallenge = true
+        }
+        if (batchResult.outcome != com.example.core.HeadlessCaptureOutcome.SUCCESS) {
+            runCatching {
+                android.util.Log.i(
+                    "MultiSourceFetcher",
+                    com.example.core.WebViewDiagnostics.formatSanitizedLog(
+                        surface = "catalog_headless",
+                        event = "batch_outcome",
+                        initialUrl = queue.firstOrNull().orEmpty(),
+                        durationMs = batchResult.durationMs,
+                        challengeDetected = sawChallenge,
+                        didCrash = batchResult.didCrash,
+                        rendererPriorityAtExit = batchResult.rendererPriorityAtExit,
+                        outcome = batchResult.outcome.name
+                    )
+                )
             }
         }
         return if (collected.isNotEmpty()) {
@@ -4997,7 +5079,7 @@ class MultiSourceFetcher(
         manhwaId: String,
         externalId: String,
         sourceName: String,
-        preferredLanguage: String = "id",
+        preferredLanguage: String = "en",
         seriesCoverUrl: String = ""
     ): List<ChapterSummary> = withContext(Dispatchers.IO) {
         if (externalId.isBlank()) return@withContext emptyList()
@@ -5145,7 +5227,7 @@ class MultiSourceFetcher(
         manhwaId: String,
         seriesUrl: String,
         sourceName: String,
-        preferredLanguage: String = "id",
+        preferredLanguage: String = "en",
         seriesCoverUrl: String = "",
         externalId: String = "",
         expectedTotalChapters: Long = 0L
@@ -5163,7 +5245,7 @@ class MultiSourceFetcher(
         manhwaId: String,
         seriesUrl: String,
         sourceName: String,
-        preferredLanguage: String = "id",
+        preferredLanguage: String = "en",
         seriesCoverUrl: String = "",
         externalId: String = "",
         expectedTotalChapters: Long = 0L

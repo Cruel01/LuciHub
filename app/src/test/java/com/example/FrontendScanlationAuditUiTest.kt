@@ -452,7 +452,7 @@ class FrontendScanlationAuditUiTest {
         val extChapter = chapters.first { it.number == 2.0 }
         assertEquals("https://mangaplus.shueisha.co.jp/viewer/123", extChapter.externalUrl)
 
-        val result = repo.loadChapterPagesDetailed(item, extChapter)
+        val result = repo.loadChapterPagesDetailed(item, extChapter, preferredLang = "id")
         assertEquals(ChapterAccessStatus.EMPTY, result.status)
         assertTrue(result.message.contains("situs resmi eksternal", ignoreCase = true))
 

@@ -564,7 +564,8 @@ class MultiSourceFetcherIntegrationTest {
         )
         assertEquals("https://luacomic.org/series/obsessed-with-shuelina/chapter-87", req.headers["Referer"])
         assertEquals("https://luacomic.org", req.headers["Origin"])
-        assertTrue(req.headers["User-Agent"].orEmpty().contains("Chrome/"))
+        assertEquals(com.example.core.NetworkImageLoader.APP_USER_AGENT, req.headers["User-Agent"])
+        assertFalse(req.headers["User-Agent"].orEmpty().contains("Chrome/"))
     }
 
     @Test

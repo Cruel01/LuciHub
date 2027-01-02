@@ -193,7 +193,9 @@ private fun HalamanAuthenticatedApp(
                     context.contentResolver.openOutputStream(uri)?.use { out ->
                         out.write(json.toByteArray(Charsets.UTF_8))
                         out.flush()
-                    } ?: throw IllegalStateException("Tidak dapat membuka lokasi file.")
+                    } ?: throw IllegalStateException(
+                        if (isEn) "Cannot open file location." else "Tidak dapat membuka lokasi file."
+                    )
                 }.onSuccess {
                     vm.notifyBackupMessage(
                         if (isEn) "Backup JSON saved successfully." else "Backup JSON berhasil disimpan."
@@ -232,7 +234,9 @@ private fun HalamanAuthenticatedApp(
                         )
                     }
                     String(buffer, 0, total, Charsets.UTF_8)
-                } ?: throw IllegalStateException("File backup tidak dapat dibaca.")
+                } ?: throw IllegalStateException(
+                    if (isEn) "Backup file could not be read." else "File backup tidak dapat dibaca."
+                )
             }.onSuccess { rawJson ->
                 vm.importLocalBackupJson(rawJson)
             }.onFailure { err ->

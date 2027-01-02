@@ -42,6 +42,173 @@ data class WebViewPageSnapshot(
     val isCloudflareChallenge: Boolean = false
 )
 
+enum class HeadlessCaptureOutcome {
+    SUCCESS,
+    SKIPPED_LOW_PERFORMANCE,
+    STOP_BLOCKED,
+    NO_DATA,
+    FAILED
+}
+
+data class HeadlessBatchResult(
+    val outcome: HeadlessCaptureOutcome,
+    val snapshots: List<WebViewPageSnapshot> = emptyList(),
+    val didCrash: Boolean? = null,
+    val rendererPriorityAtExit: Int? = null,
+    val durationMs: Long = 0L,
+    val detail: String = ""
+)
+
+data class WebViewEnvSnapshot(
+    val deviceModel: String = "",
+    val sdkInt: Int = 0,
+    val miuiVersion: String = "",
+    val providerPackage: String = "",
+    val providerVersion: String = "",
+    val defaultUserAgent: String = ""
+)
+
+/**
+ * Sanitized WebView environment & lifecycle diagnostics helper.
+ * Strictly never logs cookies, tokens, HTML bodies, or authentication headers.
+ */
+object WebViewDiagnostics {
+    fun captureEnvSnapshot(context: Context?): WebViewEnvSnapshot {
+        val model = runCatching { android.os.Build.MODEL.orEmpty() }.getOrDefault("")
+        val sdk = runCatching { android.os.Build.VERSION.SDK_INT }.getOrDefault(0)
+        val miui = readMiuiVersion()
+        var pkgName = ""
+        var pkgVersion = ""
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            runCatching { WebView.getCurrentWebViewPackage() }.getOrNull()?.let { pkg ->
+                pkgName = pkg.packageName.orEmpty()
+                pkgVersion = pkg.versionName.orEmpty()
+            }
+        }
+        val defaultUa = if (context != null) {
+            runCatching { WebSettings.getDefaultUserAgent(context).orEmpty() }.getOrDefault("")
+        } else {
+            ""
+        }
+        return WebViewEnvSnapshot(
+            deviceModel = model,
+            sdkInt = sdk,
+            miuiVersion = miui,
+            providerPackage = pkgName,
+            providerVersion = pkgVersion,
+            defaultUserAgent = defaultUa
+        )
+    }
+
+    private fun readMiuiVersion(): String = runCatching {
+        val cls = Class.forName("android.os.SystemProperties")
+        val get = cls.getMethod("get", String::class.java, String::class.java)
+        (get.invoke(null, "ro.miui.ui.version.name", "") as? String).orEmpty().trim()
+    }.getOrDefault("")
+
+    fun hostOf(url: String): String {
+        val trimmed = url.trim()
+        if (trimmed.isBlank()) return ""
+        return runCatching { java.net.URI(trimmed).host?.lowercase().orEmpty() }.getOrDefault("")
+    }
+
+    fun isChallengePage(
+        url: String,
+        title: String = "",
+        textSample: String = "",
+        htmlHead: String = ""
+    ): Boolean {
+        val lowerUrl = url.lowercase()
+        val lowerTitle = title.lowercase()
+        val lowerText = textSample.lowercase()
+        val lowerHtml = htmlHead.take(4000).lowercase()
+        return lowerUrl.contains("/edge/challenge") ||
+            lowerUrl.contains("/cdn-cgi/challenge-platform") ||
+            lowerTitle.contains("just a moment") ||
+            lowerTitle.contains("attention required") ||
+            lowerTitle.contains("browser verification") ||
+            lowerText.contains("checking your browser") ||
+            lowerText.contains("verify you are human") ||
+            lowerText.contains("enable javascript and cookies") ||
+            lowerHtml.contains("cf-browser-verification") ||
+            lowerHtml.contains("id=\"challenge-form\"")
+    }
+
+    fun rendererPriorityLabel(priority: Int?): String = when (priority) {
+        WebView.RENDERER_PRIORITY_IMPORTANT -> "IMPORTANT"
+        WebView.RENDERER_PRIORITY_BOUND -> "BOUND"
+        WebView.RENDERER_PRIORITY_WAIVED -> "WAIVED"
+        null -> "UNKNOWN"
+        else -> "PRIORITY_$priority"
+    }
+
+    fun formatRendererGoneMessage(
+        didCrash: Boolean?,
+        priority: Int?,
+        isEn: Boolean = false
+    ): String {
+        val prio = rendererPriorityLabel(priority)
+        return when (didCrash) {
+            true -> if (isEn) {
+                "Site view renderer crashed ($prio). Tap Reload to open a fresh view."
+            } else {
+                "Proses tampilan situs mengalami crash ($prio). Ketuk Muat Ulang untuk membuat tampilan baru."
+            }
+            false -> if (isEn) {
+                "System stopped the site view to save memory ($prio). Tap Reload to continue."
+            } else {
+                "Halaman dihentikan oleh sistem untuk menghemat memori ($prio). Ketuk Muat Ulang untuk melanjutkan."
+            }
+            null -> if (isEn) {
+                "Site view stopped unexpectedly ($prio). Tap Reload to continue."
+            } else {
+                "Halaman berhenti secara tidak terduga ($prio). Ketuk Muat Ulang untuk melanjutkan."
+            }
+        }
+    }
+
+    fun formatSanitizedLog(
+        surface: String,
+        event: String,
+        env: WebViewEnvSnapshot? = null,
+        initialUrl: String = "",
+        finalUrl: String = "",
+        durationMs: Long = 0L,
+        httpStatus: Int? = null,
+        errorCode: Int? = null,
+        sslError: Boolean = false,
+        challengeDetected: Boolean = false,
+        didCrash: Boolean? = null,
+        rendererPriorityAtExit: Int? = null,
+        outcome: String = ""
+    ): String = buildString {
+        append("surface=").append(surface)
+        append(" event=").append(event)
+        if (outcome.isNotBlank()) append(" outcome=").append(outcome)
+        val initHost = hostOf(initialUrl)
+        val endHost = hostOf(finalUrl)
+        if (initHost.isNotBlank()) append(" initHost=").append(initHost)
+        if (endHost.isNotBlank()) append(" finalHost=").append(endHost)
+        if (durationMs > 0L) append(" durationMs=").append(durationMs)
+        if (httpStatus != null) append(" http=").append(httpStatus)
+        if (errorCode != null) append(" errCode=").append(errorCode)
+        if (sslError) append(" sslError=true")
+        if (challengeDetected) append(" challenge=true")
+        if (didCrash != null) append(" didCrash=").append(didCrash)
+        if (rendererPriorityAtExit != null) append(" priority=").append(rendererPriorityLabel(rendererPriorityAtExit))
+        if (env != null) {
+            if (env.deviceModel.isNotBlank()) append(" model=").append(env.deviceModel)
+            if (env.sdkInt > 0) append(" sdk=").append(env.sdkInt)
+            if (env.miuiVersion.isNotBlank()) append(" miui=").append(env.miuiVersion)
+            if (env.providerPackage.isNotBlank()) {
+                append(" provider=").append(env.providerPackage)
+                if (env.providerVersion.isNotBlank()) append("@").append(env.providerVersion)
+            }
+            if (env.defaultUserAgent.isNotBlank()) append(" ua=\"").append(env.defaultUserAgent.take(180)).append("\"")
+        }
+    }
+}
+
 fun interface WebViewSnapshotProvider {
     suspend fun capturePage(url: String, timeoutMs: Long): WebViewPageSnapshot?
 
@@ -72,6 +239,27 @@ fun interface WebViewSnapshotProvider {
             }
         }
         return results
+    }
+
+    suspend fun captureBatchWithOutcome(
+        urls: List<String>,
+        timeoutPerUrlMs: Long = 8_500L,
+        delayBetweenMs: Long = 1_100L,
+        onItemCaptured: suspend (String, WebViewPageSnapshot) -> Unit = { _, _ -> }
+    ): HeadlessBatchResult {
+        val startNs = System.nanoTime()
+        val snaps = captureBatch(urls, timeoutPerUrlMs, delayBetweenMs, onItemCaptured)
+        val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
+        val outcome = when {
+            snaps.isEmpty() -> HeadlessCaptureOutcome.NO_DATA
+            snaps.all { it.isCloudflareChallenge } -> HeadlessCaptureOutcome.STOP_BLOCKED
+            else -> HeadlessCaptureOutcome.SUCCESS
+        }
+        return HeadlessBatchResult(
+            outcome = outcome,
+            snapshots = snaps,
+            durationMs = elapsedMs
+        )
     }
 }
 
@@ -254,20 +442,54 @@ class AndroidHeadlessWebViewProvider(
             delayBetweenMs = 0L
         ).firstOrNull()
 
-    @SuppressLint("SetJavaScriptEnabled")
     override suspend fun captureBatch(
         urls: List<String>,
         timeoutPerUrlMs: Long,
         delayBetweenMs: Long,
         onItemCaptured: suspend (String, WebViewPageSnapshot) -> Unit
-    ): List<WebViewPageSnapshot> {
+    ): List<WebViewPageSnapshot> = captureBatchWithOutcome(
+        urls = urls,
+        timeoutPerUrlMs = timeoutPerUrlMs,
+        delayBetweenMs = delayBetweenMs,
+        onItemCaptured = onItemCaptured
+    ).snapshots
+
+    @SuppressLint("SetJavaScriptEnabled")
+    override suspend fun captureBatchWithOutcome(
+        urls: List<String>,
+        timeoutPerUrlMs: Long,
+        delayBetweenMs: Long,
+        onItemCaptured: suspend (String, WebViewPageSnapshot) -> Unit
+    ): HeadlessBatchResult {
         val validUrls = urls.filter {
             it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)
         }
-        if (validUrls.isEmpty() || isLowPerformanceEnabled()) return emptyList()
+        if (isLowPerformanceEnabled()) {
+            val res = HeadlessBatchResult(
+                outcome = HeadlessCaptureOutcome.SKIPPED_LOW_PERFORMANCE,
+                detail = "Low Performance Mode enabled"
+            )
+            runCatching {
+                android.util.Log.i(
+                    "HeadlessWebView",
+                    WebViewDiagnostics.formatSanitizedLog(
+                        surface = "headless",
+                        event = "skipped",
+                        outcome = res.outcome.name,
+                        initialUrl = validUrls.firstOrNull().orEmpty()
+                    )
+                )
+            }
+            return res
+        }
+        if (validUrls.isEmpty()) {
+            return HeadlessBatchResult(outcome = HeadlessCaptureOutcome.NO_DATA)
+        }
 
+        val startNs = System.nanoTime()
         return captureMutex.withLock {
             withContext(Dispatchers.Main.immediate) {
+                val env = WebViewDiagnostics.captureEnvSnapshot(appContext)
                 val results = mutableListOf<WebViewPageSnapshot>()
                 var webView: WebView? = null
                 val handler = Handler(Looper.getMainLooper())
@@ -275,6 +497,11 @@ class AndroidHeadlessWebViewProvider(
                 var latestHttpStatus = 200
                 var consecutiveCf = 0
                 var rendererDead = false
+                var lastDidCrash: Boolean? = null
+                var lastPriority: Int? = null
+                var sawException = false
+                var sawChallenge = false
+                var sawServerFailure = false
 
                 try {
                     val created = WebView(appContext).apply {
@@ -290,7 +517,7 @@ class AndroidHeadlessWebViewProvider(
                         settings.allowContentAccess = false
                         settings.cacheMode = WebSettings.LOAD_DEFAULT
                         settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                        settings.userAgentString = NetworkImageLoader.CHROME_MOBILE_UA
+                        // Use Android System WebView default User-Agent without spoofing a fixed device/Chrome version
                         CookieManager.getInstance().setAcceptCookie(true)
                         CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                         webViewClient = object : WebViewClient() {
@@ -349,10 +576,21 @@ class AndroidHeadlessWebViewProvider(
                             ): Boolean {
                                 val didCrash = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) detail?.didCrash() else null
                                 val priority = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) detail?.rendererPriorityAtExit() else null
-                                android.util.Log.w(
-                                    "HeadlessWebView",
-                                    "Renderer process gone (didCrash=$didCrash, priority=$priority)"
-                                )
+                                lastDidCrash = didCrash
+                                lastPriority = priority
+                                runCatching {
+                                    android.util.Log.w(
+                                        "HeadlessWebView",
+                                        WebViewDiagnostics.formatSanitizedLog(
+                                            surface = "headless",
+                                            event = "render_process_gone",
+                                            env = env,
+                                            initialUrl = validUrls.firstOrNull().orEmpty(),
+                                            didCrash = didCrash,
+                                            rendererPriorityAtExit = priority
+                                        )
+                                    )
+                                }
                                 rendererDead = true
                                 activeSignal?.let { sig ->
                                     if (!sig.isCompleted) sig.complete(false)
@@ -386,6 +624,7 @@ class AndroidHeadlessWebViewProvider(
                                 signal.await()
                             } ?: false
                             if (!loaded && latestHttpStatus >= 500) {
+                                sawServerFailure = true
                                 return@withTimeoutOrNull null
                             }
 
@@ -423,6 +662,7 @@ class AndroidHeadlessWebViewProvider(
                             results.add(snap)
                             onItemCaptured(targetUrl, snap)
                             if (snap.isCloudflareChallenge) {
+                                sawChallenge = true
                                 consecutiveCf++
                                 if (consecutiveCf >= 2) break // Circuit breaker
                             } else {
@@ -431,6 +671,7 @@ class AndroidHeadlessWebViewProvider(
                         }
                     }
                 } catch (_: Throwable) {
+                    sawException = true
                     // Return whatever queued items succeeded so far
                 } finally {
                     activeSignal = null
@@ -446,7 +687,43 @@ class AndroidHeadlessWebViewProvider(
                         WebViewRequestFilter.disposeDeadWebView(this)
                     }
                 }
-                results
+                val durationMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
+                val outcome = when {
+                    sawChallenge && results.none { !it.isCloudflareChallenge } -> HeadlessCaptureOutcome.STOP_BLOCKED
+                    results.isNotEmpty() -> HeadlessCaptureOutcome.SUCCESS
+                    rendererDead || sawException || sawServerFailure -> HeadlessCaptureOutcome.FAILED
+                    else -> HeadlessCaptureOutcome.NO_DATA
+                }
+                runCatching {
+                    android.util.Log.i(
+                        "HeadlessWebView",
+                        WebViewDiagnostics.formatSanitizedLog(
+                            surface = "headless",
+                            event = "batch_done",
+                            env = env,
+                            initialUrl = validUrls.firstOrNull().orEmpty(),
+                            finalUrl = results.lastOrNull()?.finalUrl.orEmpty(),
+                            durationMs = durationMs,
+                            httpStatus = latestHttpStatus.takeIf { it >= 400 },
+                            challengeDetected = sawChallenge,
+                            didCrash = lastDidCrash,
+                            rendererPriorityAtExit = lastPriority,
+                            outcome = outcome.name
+                        )
+                    )
+                }
+                HeadlessBatchResult(
+                    outcome = outcome,
+                    snapshots = results,
+                    didCrash = lastDidCrash,
+                    rendererPriorityAtExit = lastPriority,
+                    durationMs = durationMs,
+                    detail = if (outcome == HeadlessCaptureOutcome.FAILED) {
+                        WebViewDiagnostics.formatRendererGoneMessage(lastDidCrash, lastPriority)
+                    } else {
+                        ""
+                    }
+                )
             }
         }
     }
@@ -487,16 +764,12 @@ class AndroidHeadlessWebViewProvider(
             val html = obj.optString("html", "")
             val lowerFinalUrl = finalUrl.lowercase()
             val lowerHtmlHead = html.take(4000).lowercase()
-            val isCf = lowerFinalUrl.contains("/edge/challenge") ||
-                lowerFinalUrl.contains("/cdn-cgi/challenge-platform") ||
-                title.contains("just a moment") ||
-                title.contains("attention required") ||
-                title.contains("browser verification") ||
-                textSample.contains("checking your browser") ||
-                textSample.contains("verify you are human") ||
-                textSample.contains("enable javascript and cookies") ||
-                lowerHtmlHead.contains("cf-browser-verification") ||
-                lowerHtmlHead.contains("id=\"challenge-form\"")
+            val isCf = WebViewDiagnostics.isChallengePage(
+                url = finalUrl,
+                title = title,
+                textSample = textSample,
+                htmlHead = html
+            )
 
             val intercepted = mutableListOf<InterceptedJsonPayload>()
             val arr = obj.optJSONArray("intercepted")

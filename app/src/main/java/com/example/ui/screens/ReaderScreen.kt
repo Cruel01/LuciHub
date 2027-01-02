@@ -113,6 +113,7 @@ import coil.compose.SubcomposeAsyncImageContent
 import coil.imageLoader
 import coil.network.HttpException
 import coil.request.CachePolicy
+import com.example.core.LocalAppStrings
 import com.example.core.NetworkImageLoader
 import com.example.data.model.ChapterAccessStatus
 import com.example.data.model.ChapterSummary
@@ -167,6 +168,7 @@ fun ReaderScreen(
         isPaywallDetected: Boolean
     ) -> Unit = { _, _, _, _, _ -> }
 ) {
+    val isEn = LocalAppStrings.current.langCode == "en"
     val currentOnReportProof by rememberUpdatedState(onReportChapterAccessProof)
     var proofReportedForChapterId by remember(readerState.activeChapter?.id) { mutableStateOf(false) }
     val currentOnExitAndSave by rememberUpdatedState(onExitAndSave)
@@ -413,7 +415,7 @@ fun ReaderScreen(
             ) {
                 CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
                 Text(
-                    text = "Memuat bab...",
+                    text = if (isEn) "Loading chapter..." else "Memuat bab...",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -432,9 +434,10 @@ fun ReaderScreen(
                 ?: readerState.activeChapter?.coinPrice ?: 0
             val unlockAt = readerState.detectedUnlockAtMillis.takeIf { it > 0L }
                 ?: readerState.activeChapter?.unlockAtMillis ?: 0L
-            val unlockDateText = remember(unlockAt) {
+            val unlockDateText = remember(unlockAt, isEn) {
                 if (unlockAt > 0L) {
-                    SimpleDateFormat("d MMM yyyy HH:mm", Locale.forLanguageTag("id-ID")).format(Date(unlockAt))
+                    val locale = if (isEn) Locale.ENGLISH else Locale.forLanguageTag("id-ID")
+                    SimpleDateFormat("d MMM yyyy HH:mm", locale).format(Date(unlockAt))
                 } else ""
             }
             val prevFree = if (chapterIdx >= 0) {
@@ -481,9 +484,9 @@ fun ReaderScreen(
                         )
                         Text(
                             text = if (isPaywalled) {
-                                "Bab berbayar / belum bisa diakses"
+                                if (isEn) "Paid / restricted chapter" else "Bab berbayar / belum bisa diakses"
                             } else {
-                                "Panel gambar bab tidak dapat dimuat"
+                                if (isEn) "Chapter panels could not be loaded" else "Panel gambar bab tidak dapat dimuat"
                             },
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onSurface,
@@ -495,8 +498,8 @@ fun ReaderScreen(
                                 color = MaterialTheme.colorScheme.primaryContainer
                             ) {
                                 val badgeParts = buildList {
-                                    if (coinPrice > 0) add("$coinPrice koin")
-                                    if (unlockDateText.isNotBlank()) add("Gratis $unlockDateText")
+                                    if (coinPrice > 0) add(if (isEn) "$coinPrice coins" else "$coinPrice koin")
+                                    if (unlockDateText.isNotBlank()) add(if (isEn) "Free $unlockDateText" else "Gratis $unlockDateText")
                                 }
                                 Text(
                                     text = badgeParts.joinToString(" · "),
@@ -509,13 +512,29 @@ fun ReaderScreen(
                         Text(
                             text = when {
                                 isPaywalled && readerState.accessMessage.isNotBlank() ->
-                                    "${readerState.accessMessage}. Jika kamu memiliki akses di situs sumber, buka langsung lewat halaman situs atau browser."
+                                    if (isEn) {
+                                        "${readerState.accessMessage}. If you have access on the source site, open it directly via the site page or browser."
+                                    } else {
+                                        "${readerState.accessMessage}. Jika kamu memiliki akses di situs sumber, buka langsung lewat halaman situs atau browser."
+                                    }
                                 isPaywalled ->
-                                    "Bab ini terkunci atau memerlukan akses awal di situs sumber. Kamu tetap bisa membukanya di halaman situs atau pindah ke bab gratis."
+                                    if (isEn) {
+                                        "This chapter is locked or requires early access on the source site. You can still open it in WebView or switch to a free chapter."
+                                    } else {
+                                        "Bab ini terkunci atau memerlukan akses awal di situs sumber. Kamu tetap bisa membukanya di halaman situs atau pindah ke bab gratis."
+                                    }
                                 readerState.accessMessage.isNotBlank() ->
-                                    "${readerState.accessMessage} Kamu bisa langsung membukanya lewat halaman situs di dalam aplikasi."
+                                    if (isEn) {
+                                        "${readerState.accessMessage} You can open it directly via the in-app site page."
+                                    } else {
+                                        "${readerState.accessMessage} Kamu bisa langsung membukanya lewat halaman situs di dalam aplikasi."
+                                    }
                                 else ->
-                                    "Halaman ini memerlukan verifikasi di situs sumber. Kamu bisa langsung membukanya lewat halaman situs di dalam aplikasi."
+                                    if (isEn) {
+                                        "This page requires verification on the source site. You can open it directly via the in-app site page."
+                                    } else {
+                                        "Halaman ini memerlukan verifikasi di situs sumber. Kamu bisa langsung membukanya lewat halaman situs di dalam aplikasi."
+                                    }
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -537,7 +556,7 @@ fun ReaderScreen(
                                 ) {
                                     Icon(Icons.Rounded.Language, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(modifier = Modifier.width(8.dp))
-                                    Text("Buka Halaman Situs")
+                                    Text(if (isEn) "Open Site Page" else "Buka Halaman Situs")
                                 }
                             }
                             if (isPaywalled && (prevFree != null || nextFree != null)) {
@@ -556,7 +575,7 @@ fun ReaderScreen(
                                                 .testTag("reader_paywall_prev_free_button")
                                         ) {
                                             Text(
-                                                text = "Bab Gratis Sebelumnya",
+                                                text = if (isEn) "Prev Free Chapter" else "Bab Gratis Sebelumnya",
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis
                                             )
@@ -572,7 +591,7 @@ fun ReaderScreen(
                                                 .testTag("reader_paywall_next_free_button")
                                         ) {
                                             Text(
-                                                text = "Bab Gratis Berikutnya",
+                                                text = if (isEn) "Next Free Chapter" else "Bab Gratis Berikutnya",
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis
                                             )
@@ -594,7 +613,7 @@ fun ReaderScreen(
                                     ) {
                                         Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                                         Spacer(modifier = Modifier.width(6.dp))
-                                        Text("Coba Lagi")
+                                        Text(if (isEn) "Retry" else "Coba Lagi")
                                     }
                                 }
                                 if (externalLink.isNotBlank()) {
@@ -637,7 +656,7 @@ fun ReaderScreen(
                     ) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                            contentDescription = "Kembali",
+                            contentDescription = if (isEn) "Back" else "Kembali",
                             tint = MaterialTheme.colorScheme.onSurface
                         )
                     }
@@ -700,7 +719,9 @@ fun ReaderScreen(
                     ).newBuilder()
                         .listener(
                             onSuccess = { _, _ -> pageTracker.markLoaded(pKey, reqId) },
-                            onError = { _, _ -> pageTracker.markFailed(pKey, reqId, "Prefetch gagal") }
+                            onError = { _, _ ->
+                                pageTracker.markFailed(pKey, reqId, if (isEn) "Prefetch failed" else "Prefetch gagal")
+                            }
                         )
                         .build()
                     prefetchDisposables[pKey]?.dispose()
@@ -803,13 +824,16 @@ fun ReaderScreen(
                                         baseReq
                                     }
                                 }
-                                val flaggedTiny = failedPageReasons[idx]?.contains("kosong", true) == true
+                                val flaggedTiny = failedPageReasons[idx]?.let {
+                                    it.contains("kosong", true) || it.contains("blank", true) || it.contains("empty", true)
+                                } == true
                                 if (flaggedTiny) {
                                     ReaderPageErrorCard(
                                         pageNumber = idx + 1,
                                         reason = failedPageReasons[idx].orEmpty(),
                                         externalLink = externalLink,
                                         testTagSuffix = "h_$idx",
+                                        isEn = isEn,
                                         onRetry = {
                                             failedPageReasons.remove(idx)
                                             pageReloadNonces[idx] = (pageReloadNonces[idx] ?: 0) + 1
@@ -819,7 +843,7 @@ fun ReaderScreen(
                                 } else {
                                     SubcomposeAsyncImage(
                                         model = request,
-                                        contentDescription = "Halaman ${idx + 1}",
+                                        contentDescription = if (isEn) "Page ${idx + 1}" else "Halaman ${idx + 1}",
                                         contentScale = ContentScale.FillWidth,
                                         onLoading = { failedPageReasons.remove(idx) },
                                         onSuccess = { state ->
@@ -830,7 +854,11 @@ fun ReaderScreen(
                                                 (w in 1..20 || h in 1..20) ||
                                                 (w.toFloat() / h.toFloat() > 25f)
                                             if (isSpacer) {
-                                                val msg = "Server mengirim gambar kosong/spacer (${w}×${h}px)."
+                                                val msg = if (isEn) {
+                                                    "Server returned a blank/spacer image (${w}×${h}px)."
+                                                } else {
+                                                    "Server mengirim gambar kosong/spacer (${w}×${h}px)."
+                                                }
                                                 if (pageTracker.markFailed(pageKey, pageRequestId, msg)) {
                                                     failedPageReasons[idx] = msg
                                                 }
@@ -851,7 +879,8 @@ fun ReaderScreen(
                                         onError = { errorState ->
                                             val msg = formatReaderImageError(
                                                 throwable = errorState.result.throwable,
-                                                imageUrl = imageUrl
+                                                imageUrl = imageUrl,
+                                                isEn = isEn
                                             )
                                             if (pageTracker.markFailed(pageKey, pageRequestId, msg)) {
                                                 failedPageReasons[idx] = msg
@@ -880,7 +909,7 @@ fun ReaderScreen(
                                                     )
                                                     Spacer(modifier = Modifier.height(10.dp))
                                                     Text(
-                                                        text = "Memuat halaman ${idx + 1}...",
+                                                        text = if (isEn) "Loading page ${idx + 1}..." else "Memuat halaman ${idx + 1}...",
                                                         style = MaterialTheme.typography.labelMedium,
                                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                                     )
@@ -890,9 +919,10 @@ fun ReaderScreen(
                                         error = { errorState ->
                                             ReaderPageErrorCard(
                                                 pageNumber = idx + 1,
-                                                reason = formatReaderImageError(errorState.result.throwable, imageUrl),
+                                                reason = formatReaderImageError(errorState.result.throwable, imageUrl, isEn = isEn),
                                                 externalLink = externalLink,
                                                 testTagSuffix = "h_$idx",
+                                                isEn = isEn,
                                                 onRetry = {
                                                     failedPageReasons.remove(idx)
                                                     pageReloadNonces[idx] = (pageReloadNonces[idx] ?: 0) + 1
@@ -931,7 +961,7 @@ fun ReaderScreen(
                                     verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
                                     Text(
-                                        text = "Halaman ${idx + 1}",
+                                        text = if (isEn) "Page ${idx + 1}" else "Halaman ${idx + 1}",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = fgColor.copy(alpha = 0.5f)
                                     )
@@ -964,9 +994,9 @@ fun ReaderScreen(
                                 ) {
                                     Text(
                                         text = if (nextChapter != null) {
-                                            "Lanjut ke ${nextChapter.title}"
+                                            if (isEn) "Continue to ${nextChapter.title}" else "Lanjut ke ${nextChapter.title}"
                                         } else {
-                                            "Selesai & Simpan Progres"
+                                            if (isEn) "Finish & Save Progress" else "Selesai & Simpan Progres"
                                         }
                                     )
                                 }
@@ -1054,7 +1084,11 @@ fun ReaderScreen(
                                     verticalArrangement = Arrangement.spacedBy(10.dp)
                                 ) {
                                     Text(
-                                        text = "Hanya ${readerState.pages.size} panel terdeteksi. Jika isi bab belum lengkap, coba buka halaman situs di dalam aplikasi.",
+                                        text = if (isEn) {
+                                            "Only ${readerState.pages.size} panels detected. If chapter content is incomplete, try opening the site page inside the app."
+                                        } else {
+                                            "Hanya ${readerState.pages.size} panel terdeteksi. Jika isi bab belum lengkap, coba buka halaman situs di dalam aplikasi."
+                                        },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSecondaryContainer
                                     )
@@ -1072,7 +1106,7 @@ fun ReaderScreen(
                                             ) {
                                                 Icon(Icons.Rounded.Language, contentDescription = null, modifier = Modifier.size(18.dp))
                                                 Spacer(modifier = Modifier.width(6.dp))
-                                                Text("Buka Situs")
+                                                Text(if (isEn) "Open Site" else "Buka Situs")
                                             }
                                         }
                                         readerState.activeChapter?.let { active ->
@@ -1085,7 +1119,7 @@ fun ReaderScreen(
                                             ) {
                                                 Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                                                 Spacer(modifier = Modifier.width(6.dp))
-                                                Text("Coba Lagi")
+                                                Text(if (isEn) "Retry" else "Coba Lagi")
                                             }
                                         }
                                     }
@@ -1116,7 +1150,11 @@ fun ReaderScreen(
                                     verticalArrangement = Arrangement.spacedBy(10.dp)
                                 ) {
                                     Text(
-                                        text = "${failedPageReasons.size} dari ${readerState.pages.size} panel gagal dimuat. Coba muat ulang atau buka halaman situs.",
+                                        text = if (isEn) {
+                                            "${failedPageReasons.size} of ${readerState.pages.size} panels failed to load. Try reloading or opening the site page."
+                                        } else {
+                                            "${failedPageReasons.size} dari ${readerState.pages.size} panel gagal dimuat. Coba muat ulang atau buka halaman situs."
+                                        },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onErrorContainer
                                     )
@@ -1136,7 +1174,7 @@ fun ReaderScreen(
                                         ) {
                                             Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                                             Spacer(modifier = Modifier.width(6.dp))
-                                            Text("Muat Ulang")
+                                            Text(if (isEn) "Reload" else "Muat Ulang")
                                         }
                                         if (externalLink.isNotBlank()) {
                                             OutlinedButton(
@@ -1148,7 +1186,7 @@ fun ReaderScreen(
                                             ) {
                                                 Icon(Icons.Rounded.Language, contentDescription = null, modifier = Modifier.size(18.dp))
                                                 Spacer(modifier = Modifier.width(6.dp))
-                                                Text("Buka Situs")
+                                                Text(if (isEn) "Open Site" else "Buka Situs")
                                             }
                                         }
                                     }
@@ -1187,13 +1225,16 @@ fun ReaderScreen(
                                     baseReq
                                 }
                             }
-                            val flaggedTiny = failedPageReasons[idx] != null && failedPageReasons[idx]?.contains("kosong", true) == true
+                            val flaggedTiny = failedPageReasons[idx]?.let {
+                                it.contains("kosong", true) || it.contains("blank", true) || it.contains("empty", true)
+                            } == true
                             if (flaggedTiny) {
                                 ReaderPageErrorCard(
                                     pageNumber = idx + 1,
                                     reason = failedPageReasons[idx].orEmpty(),
                                     externalLink = externalLink,
                                     testTagSuffix = "$idx",
+                                    isEn = isEn,
                                     onRetry = {
                                         failedPageReasons.remove(idx)
                                         pageReloadNonces[idx] = (pageReloadNonces[idx] ?: 0) + 1
@@ -1203,7 +1244,7 @@ fun ReaderScreen(
                             } else {
                                 SubcomposeAsyncImage(
                                     model = request,
-                                    contentDescription = "Halaman ${idx + 1}",
+                                    contentDescription = if (isEn) "Page ${idx + 1}" else "Halaman ${idx + 1}",
                                     contentScale = ContentScale.FillWidth,
                                     onLoading = {
                                         failedPageReasons.remove(idx)
@@ -1216,7 +1257,11 @@ fun ReaderScreen(
                                             (w in 1..20 || h in 1..20) ||
                                             (w.toFloat() / h.toFloat() > 25f)
                                         if (isSpacer) {
-                                            val msg = "Server mengirim gambar kosong/spacer (${w}×${h}px)."
+                                            val msg = if (isEn) {
+                                                "Server returned a blank/spacer image (${w}×${h}px)."
+                                            } else {
+                                                "Server mengirim gambar kosong/spacer (${w}×${h}px)."
+                                            }
                                             if (pageTracker.markFailed(pageKey, pageRequestId, msg)) {
                                                 failedPageReasons[idx] = msg
                                             }
@@ -1237,7 +1282,8 @@ fun ReaderScreen(
                                     onError = { errorState ->
                                         val msg = formatReaderImageError(
                                             throwable = errorState.result.throwable,
-                                            imageUrl = imageUrl
+                                            imageUrl = imageUrl,
+                                            isEn = isEn
                                         )
                                         if (pageTracker.markFailed(pageKey, pageRequestId, msg)) {
                                             failedPageReasons[idx] = msg
@@ -1267,7 +1313,7 @@ fun ReaderScreen(
                                                 )
                                                 Spacer(modifier = Modifier.height(10.dp))
                                                 Text(
-                                                    text = "Memuat halaman ${idx + 1}...",
+                                                    text = if (isEn) "Loading page ${idx + 1}..." else "Memuat halaman ${idx + 1}...",
                                                     style = MaterialTheme.typography.labelMedium,
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                                 )
@@ -1277,13 +1323,15 @@ fun ReaderScreen(
                                     error = { errorState ->
                                         val reason = formatReaderImageError(
                                             throwable = errorState.result.throwable,
-                                            imageUrl = imageUrl
+                                            imageUrl = imageUrl,
+                                            isEn = isEn
                                         )
                                         ReaderPageErrorCard(
                                             pageNumber = idx + 1,
                                             reason = reason,
                                             externalLink = externalLink,
                                             testTagSuffix = "$idx",
+                                            isEn = isEn,
                                             onRetry = {
                                                 failedPageReasons.remove(idx)
                                                 pageReloadNonces[idx] = (pageReloadNonces[idx] ?: 0) + 1
@@ -1323,7 +1371,7 @@ fun ReaderScreen(
                             ) {
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Text(
-                                        text = "Halaman ${idx + 1}",
+                                        text = if (isEn) "Page ${idx + 1}" else "Halaman ${idx + 1}",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = fgColor.copy(alpha = 0.5f)
                                     )
@@ -1368,12 +1416,12 @@ fun ReaderScreen(
                             Text(
                                 text = if (nextChapter != null) {
                                     if (readerState.nextChapterPreloaded) {
-                                        "Lanjut ke ${nextChapter.title} (Siap)"
+                                        if (isEn) "Continue to ${nextChapter.title} (Ready)" else "Lanjut ke ${nextChapter.title} (Siap)"
                                     } else {
-                                        "Lanjut ke ${nextChapter.title}"
+                                        if (isEn) "Continue to ${nextChapter.title}" else "Lanjut ke ${nextChapter.title}"
                                     }
                                 } else {
-                                    "Selesai & Simpan Progres"
+                                    if (isEn) "Finish & Save Progress" else "Selesai & Simpan Progres"
                                 }
                             )
                         }
@@ -1416,12 +1464,16 @@ fun ReaderScreen(
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Pause,
-                        contentDescription = "Jeda auto-scroll",
+                        contentDescription = if (isEn) "Pause auto-scroll" else "Jeda auto-scroll",
                         tint = MaterialTheme.colorScheme.onPrimaryContainer,
                         modifier = Modifier.size(18.dp)
                     )
                     Text(
-                        text = "Auto-scroll ${prefs.autoScrollSpeedPxPerSec} px/s · Ketuk jeda",
+                        text = if (isEn) {
+                            "Auto-scroll ${prefs.autoScrollSpeedPxPerSec} px/s · Tap to pause"
+                        } else {
+                            "Auto-scroll ${prefs.autoScrollSpeedPxPerSec} px/s · Ketuk jeda"
+                        },
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onPrimaryContainer
                     )
@@ -1507,7 +1559,7 @@ fun ReaderScreen(
                     )
                     Icon(
                         Icons.Rounded.MoreHoriz,
-                        contentDescription = "Tampilkan kontrol baca",
+                        contentDescription = if (isEn) "Show reader controls" else "Tampilkan kontrol baca",
                         tint = MaterialTheme.colorScheme.onSurface,
                         modifier = Modifier.size(16.dp)
                     )
@@ -1557,7 +1609,10 @@ fun ReaderScreen(
                             .pressScale(readerBackInteraction, pressedScale = 0.9f)
                             .testTag("reader_back_button")
                     ) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Kembali")
+                        Icon(
+                            Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = if (isEn) "Back" else "Kembali"
+                        )
                     }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
@@ -1585,7 +1640,7 @@ fun ReaderScreen(
                                 modifier = Modifier.size(12.dp)
                             )
                             Text(
-                                text = formatDurationIndonesian(readerState.elapsedSessionSeconds),
+                                text = formatDurationIndonesian(readerState.elapsedSessionSeconds, isEn = isEn),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.primary
                             )
@@ -1603,7 +1658,7 @@ fun ReaderScreen(
                     ) {
                         Icon(
                             Icons.Rounded.BookmarkAdd,
-                            contentDescription = "Bookmark halaman ini",
+                            contentDescription = if (isEn) "Bookmark this page" else "Bookmark halaman ini",
                             tint = MaterialTheme.colorScheme.primary
                         )
                     }
@@ -1640,7 +1695,7 @@ fun ReaderScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Text(
-                            text = "Hal ${readerState.currentPageIndex + 1}",
+                            text = "${if (isEn) "Pg" else "Hal"} ${readerState.currentPageIndex + 1}",
                             style = MaterialTheme.typography.labelMedium,
                             maxLines = 1,
                             modifier = Modifier.widthIn(min = 50.dp)
@@ -1697,7 +1752,7 @@ fun ReaderScreen(
                             ) {
                                 Icon(
                                     Icons.Rounded.ChevronLeft,
-                                    contentDescription = "Bab sebelumnya",
+                                    contentDescription = if (isEn) "Previous chapter" else "Bab sebelumnya",
                                     tint = if (prevChapter != null) {
                                         MaterialTheme.colorScheme.onSurface
                                     } else {
@@ -1726,7 +1781,7 @@ fun ReaderScreen(
                             ) {
                                 Icon(
                                     Icons.Rounded.ChevronRight,
-                                    contentDescription = "Bab berikutnya",
+                                    contentDescription = if (isEn) "Next chapter" else "Bab berikutnya",
                                     tint = if (nextChapter != null) {
                                         MaterialTheme.colorScheme.onSurface
                                     } else {
@@ -1750,7 +1805,7 @@ fun ReaderScreen(
                             ) {
                                 Icon(
                                     Icons.AutoMirrored.Rounded.FormatListBulleted,
-                                    contentDescription = "Daftar bab",
+                                    contentDescription = if (isEn) "Chapter list" else "Daftar bab",
                                     tint = MaterialTheme.colorScheme.onSurface
                                 )
                             }
@@ -1773,11 +1828,11 @@ fun ReaderScreen(
                                 Icon(
                                     imageVector = if (isAutoScrolling) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                                     contentDescription = if (isHorizontalMode) {
-                                        "Auto-scroll hanya tersedia di mode vertikal"
+                                        if (isEn) "Auto-scroll is only available in vertical mode" else "Auto-scroll hanya tersedia di mode vertikal"
                                     } else if (isAutoScrolling) {
-                                        "Jeda auto-scroll"
+                                        if (isEn) "Pause auto-scroll" else "Jeda auto-scroll"
                                     } else {
-                                        "Mulai auto-scroll"
+                                        if (isEn) "Start auto-scroll" else "Mulai auto-scroll"
                                     },
                                     tint = when {
                                         isHorizontalMode -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)
@@ -1797,7 +1852,7 @@ fun ReaderScreen(
                             ) {
                                 Icon(
                                     Icons.Rounded.Tune,
-                                    contentDescription = "Pengaturan baca",
+                                    contentDescription = if (isEn) "Reading settings" else "Pengaturan baca",
                                     tint = MaterialTheme.colorScheme.onPrimaryContainer
                                 )
                             }
@@ -1848,13 +1903,18 @@ fun ReaderScreen(
         var note by remember { mutableStateOf("") }
         AlertDialog(
             onDismissRequest = { showBookmarkDialog = false },
-            title = { Text("Tandai Halaman ${readerState.currentPageIndex + 1}") },
+            title = {
+                Text(
+                    if (isEn) "Bookmark Page ${readerState.currentPageIndex + 1}"
+                    else "Tandai Halaman ${readerState.currentPageIndex + 1}"
+                )
+            },
             text = {
                 OutlinedTextField(
                     value = note,
                     onValueChange = { note = it },
-                    label = { Text("Catatan singkat (opsional)") },
-                    placeholder = { Text("Dialog favorit / adegan klimaks") },
+                    label = { Text(if (isEn) "Short note (optional)" else "Catatan singkat (opsional)") },
+                    placeholder = { Text(if (isEn) "Favorite dialogue / climax scene" else "Dialog favorit / adegan klimaks") },
                     modifier = Modifier.fillMaxWidth()
                 )
             },
@@ -1864,10 +1924,10 @@ fun ReaderScreen(
                         onBookmarkPage(note)
                         showBookmarkDialog = false
                     }
-                ) { Text("Simpan") }
+                ) { Text(if (isEn) "Save" else "Simpan") }
             },
             dismissButton = {
-                TextButton(onClick = { showBookmarkDialog = false }) { Text("Batal") }
+                TextButton(onClick = { showBookmarkDialog = false }) { Text(if (isEn) "Cancel" else "Batal") }
             }
         )
     }
@@ -1879,6 +1939,7 @@ private fun ReaderPageErrorCard(
     reason: String,
     externalLink: String,
     testTagSuffix: String,
+    isEn: Boolean = false,
     onRetry: () -> Unit,
     onOpenWebView: () -> Unit
 ) {
@@ -1903,7 +1964,7 @@ private fun ReaderPageErrorCard(
                 modifier = Modifier.size(30.dp)
             )
             Text(
-                text = "Halaman $pageNumber gagal dimuat",
+                text = if (isEn) "Page $pageNumber failed to load" else "Halaman $pageNumber gagal dimuat",
                 style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.onSurface,
                 textAlign = TextAlign.Center
@@ -1927,7 +1988,7 @@ private fun ReaderPageErrorCard(
                 ) {
                     Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Muat Ulang")
+                    Text(if (isEn) "Reload" else "Muat Ulang")
                 }
                 if (externalLink.isNotBlank()) {
                     Button(
@@ -1939,7 +2000,7 @@ private fun ReaderPageErrorCard(
                     ) {
                         Icon(Icons.Rounded.Language, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Buka Situs")
+                        Text(if (isEn) "Open Site" else "Buka Situs")
                     }
                 }
             }
@@ -1947,18 +2008,22 @@ private fun ReaderPageErrorCard(
     }
 }
 
-private fun formatReaderImageError(throwable: Throwable?, imageUrl: String): String {
+private fun formatReaderImageError(
+    throwable: Throwable?,
+    imageUrl: String,
+    isEn: Boolean = false
+): String {
     return when (throwable) {
         is HttpException -> when (throwable.response.code) {
-            403 -> "Akses gambar dibatasi sementara"
-            404 -> "Gambar tidak ditemukan"
-            429 -> "Sumber sedang sibuk, coba lagi sebentar"
-            503 -> "Situs sumber sedang sibuk"
-            else -> "Gagal memuat gambar"
+            403 -> if (isEn) "Image access temporarily restricted" else "Akses gambar dibatasi sementara"
+            404 -> if (isEn) "Image not found" else "Gambar tidak ditemukan"
+            429 -> if (isEn) "Source is busy, try again shortly" else "Sumber sedang sibuk, coba lagi sebentar"
+            503 -> if (isEn) "Source site is temporarily busy" else "Situs sumber sedang sibuk"
+            else -> if (isEn) "Failed to load image" else "Gagal memuat gambar"
         }
-        is SocketTimeoutException -> "Waktu muat gambar habis"
-        is UnknownHostException -> "Situs gambar tidak dapat dijangkau"
-        is SSLException -> "Koneksi aman gagal saat memuat gambar"
-        else -> "Gagal memuat gambar"
+        is SocketTimeoutException -> if (isEn) "Image load timed out" else "Waktu muat gambar habis"
+        is UnknownHostException -> if (isEn) "Image host unreachable" else "Situs gambar tidak dapat dijangkau"
+        is SSLException -> if (isEn) "Secure connection failed while loading image" else "Koneksi aman gagal saat memuat gambar"
+        else -> if (isEn) "Failed to load image" else "Gagal memuat gambar"
     }
 }

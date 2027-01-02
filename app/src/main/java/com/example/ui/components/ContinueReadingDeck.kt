@@ -227,7 +227,7 @@ private fun FullWidthContinueCard(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = formatDurationIndonesian(progress.readingSeconds),
+                        text = formatDurationIndonesian(progress.readingSeconds, isEn = langCode == "en"),
                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                         color = MaterialTheme.colorScheme.primary
                     )
@@ -687,7 +687,7 @@ private fun DeckCardFace(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Text(
-                        text = formatDurationIndonesian(progress.readingSeconds),
+                        text = formatDurationIndonesian(progress.readingSeconds, isEn = langCode == "en"),
                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                         color = MaterialTheme.colorScheme.primary
                     )

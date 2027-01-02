@@ -251,7 +251,7 @@ class GeminiAiService {
 
             val rawJson = runStreamingJson(primaryNormalizeModel, fallbackNormalizeModel, prompt)
             if (rawJson.isBlank()) {
-                return Result.failure(IllegalStateException("Model AI mengembalikan respons kosong."))
+                return Result.failure(IllegalStateException("AI model returned an empty response."))
             }
 
             val root = JSONObject(rawJson)
@@ -270,7 +270,7 @@ class GeminiAiService {
             Result.success(results)
         } catch (e: TimeoutCancellationException) {
             Log.e(TAG, "Genre normalization timed out", e)
-            Result.failure(IllegalStateException("Normalisasi AI habis waktu. Coba lagi sebentar."))
+            Result.failure(IllegalStateException("AI normalization timed out. Try again shortly."))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -285,7 +285,7 @@ class GeminiAiService {
         favoriteTitles: List<String>
     ): Result<List<AiRecommendationDraft>> {
         if (catalog.isEmpty()) {
-            return Result.failure(IllegalStateException("Tambahkan atau sinkronkan minimal 1 manhwa untuk rekomendasi AI."))
+            return Result.failure(IllegalStateException("Add or sync at least 1 manhwa for AI recommendations."))
         }
         return try {
             val historyLines = progressList
@@ -319,7 +319,7 @@ class GeminiAiService {
 
             val rawJson = runStreamingJson(primaryRecommendModel, fallbackRecommendModel, prompt)
             if (rawJson.isBlank()) {
-                return Result.failure(IllegalStateException("Model AI mengembalikan respons kosong."))
+                return Result.failure(IllegalStateException("AI model returned an empty response."))
             }
 
             val catalogById = catalog.associateBy { it.id }
@@ -352,7 +352,7 @@ class GeminiAiService {
             Result.success(drafts.sortedByDescending { it.matchScore }.take(5))
         } catch (e: TimeoutCancellationException) {
             Log.e(TAG, "AI recommendations timed out", e)
-            Result.failure(IllegalStateException("Rekomendasi AI habis waktu. Coba lagi sebentar."))
+            Result.failure(IllegalStateException("AI recommendations timed out. Try again shortly."))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -389,7 +389,7 @@ class GeminiAiService {
                 runStreamingJson(primarySearchExpandModel, fallbackSearchExpandModel, prompt)
             }
             if (rawJson.isBlank()) {
-                return Result.failure(IllegalStateException("Respons ekspansi pencarian kosong."))
+                return Result.failure(IllegalStateException("Search expansion response was empty."))
             }
             val root = JSONObject(rawJson)
             fun readArr(key: String): List<String> {
