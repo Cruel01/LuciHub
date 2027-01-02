@@ -1,5 +1,11 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -57,6 +63,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -64,11 +71,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
@@ -84,10 +93,13 @@ import com.example.data.model.AchievementCatalog
 import com.example.ui.components.EditorialTitleText
 import com.example.ui.components.FloatingTopBarSurface
 import com.example.ui.components.GlobeLanguageButton
+import com.example.ui.components.LocalReduceMotion
 import com.example.ui.components.LucielleBrandAvatar
+import com.example.ui.components.MotionTokens
 import com.example.ui.components.formatDurationIndonesian
 import com.example.ui.components.pressScale
 import com.example.ui.components.rememberIosHaptic
+import com.example.ui.components.rememberTogglePopScale
 import com.example.viewmodel.HalamanUiState
 
 private val genreChartPalette = listOf(
@@ -117,6 +129,8 @@ fun ProfileScreen(
 ) {
     val strings = LocalAppStrings.current
     val isEn = strings.langCode == "en"
+    val reduceMotion = LocalReduceMotion.current
+    val haptics = rememberIosHaptic()
     val profile = state.profile
     val currentDisplayName = profile?.displayName?.ifBlank {
         if (isEn) "LuciHub Reader" else "Pembaca LuciHub"
@@ -130,6 +144,11 @@ fun ProfileScreen(
     val xp = profile?.xpPoints ?: 0L
     val level = (xp / 250L) + 1L
     val levelProgress = ((xp % 250L).toFloat() / 250f).coerceIn(0f, 1f)
+    val animatedLevelProgress by animateFloatAsState(
+        targetValue = levelProgress,
+        animationSpec = MotionTokens.progressAnimationSpec(reduceMotion),
+        label = "profile_level_progress"
+    )
     val unlockedSet = profile?.unlockedBadges?.toSet() ?: emptySet()
 
     // Proportional genre distribution (share reading duration across each book's genres for fair weighting)
@@ -150,6 +169,21 @@ fun ProfileScreen(
     }
     val totalChartSeconds = remember(genreSlices) {
         genreSlices.sumOf { it.second }.coerceAtLeast(1.0)
+    }
+    val genreSignature = remember(genreSlices) {
+        genreSlices.joinToString("|") { "${it.first}:${it.second.toLong()}" }
+    }
+    val donutSweepProgress = remember { Animatable(if (reduceMotion) 1f else 0f) }
+    LaunchedEffect(genreSignature, reduceMotion) {
+        if (reduceMotion || genreSlices.isEmpty()) {
+            donutSweepProgress.snapTo(1f)
+        } else {
+            donutSweepProgress.snapTo(0f)
+            donutSweepProgress.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(durationMillis = 550, easing = FastOutSlowInEasing)
+            )
+        }
     }
 
     Box(
@@ -217,14 +251,18 @@ fun ProfileScreen(
                                             .weight(1f, fill = false)
                                             .testTag("profile_display_name")
                                     )
+                                    val editNameInteraction = remember { MutableInteractionSource() }
                                     IconButton(
                                         onClick = {
+                                            haptics.tick()
                                             nameDraft = currentDisplayName
                                             nameError = null
                                             showEditNameDialog = true
                                         },
+                                        interactionSource = editNameInteraction,
                                         modifier = Modifier
                                             .size(48.dp)
+                                            .pressScale(editNameInteraction, pressedScale = 0.90f)
                                             .testTag("profile_edit_name_button")
                                     ) {
                                         Icon(
@@ -260,7 +298,7 @@ fun ProfileScreen(
                                 )
                             }
                             LinearProgressIndicator(
-                                progress = { levelProgress },
+                                progress = { animatedLevelProgress },
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(8.dp)
@@ -353,7 +391,6 @@ fun ProfileScreen(
                             color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.88f)
                         )
 
-                        val haptics = rememberIosHaptic()
                         // Zero-permission local JSON backup export/import
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -474,21 +511,31 @@ fun ProfileScreen(
                                         )
                                     }
                                     val barProgress = (prog.percentComplete / 100.0).toFloat().coerceIn(0f, 1f)
+                                    val animatedBarProgress by animateFloatAsState(
+                                        targetValue = barProgress,
+                                        animationSpec = MotionTokens.progressAnimationSpec(reduceMotion),
+                                        label = "prog_bar_${prog.manhwaId}"
+                                    )
                                     val barG = LuciHubTheme.gradients
-                                    Box(
+                                    Canvas(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .height(6.dp)
                                             .clip(RoundedCornerShape(50.dp))
-                                            .background(barG.progressTrack)
                                     ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .fillMaxWidth(barProgress)
-                                                .height(6.dp)
-                                                .clip(RoundedCornerShape(50.dp))
-                                                .background(barG.progressFill)
+                                        val corner = CornerRadius(size.height / 2f, size.height / 2f)
+                                        drawRoundRect(
+                                            color = barG.progressTrack,
+                                            cornerRadius = corner
                                         )
+                                        val fillWidth = (size.width * animatedBarProgress).coerceIn(0f, size.width)
+                                        if (fillWidth > 0f) {
+                                            drawRoundRect(
+                                                brush = barG.progressFill,
+                                                size = Size(fillWidth, size.height),
+                                                cornerRadius = corner
+                                            )
+                                        }
                                     }
                                     Text(
                                         text = if (isEn) {
@@ -541,6 +588,7 @@ fun ProfileScreen(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     val trackColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)
+                                    val sweepFactor = donutSweepProgress.value
                                     Canvas(modifier = Modifier.fillMaxSize()) {
                                         val strokeWidthPx = 24.dp.toPx()
                                         val diameter = size.minDimension - strokeWidthPx
@@ -559,18 +607,21 @@ fun ProfileScreen(
 
                                         var startAngle = -90f
                                         genreSlices.forEachIndexed { idx, (_, secs) ->
-                                            val sweep = ((secs / totalChartSeconds) * 360.0).toFloat()
+                                            val fullSweep = ((secs / totalChartSeconds) * 360.0).toFloat()
                                             val gap = if (genreSlices.size > 1) 2.2f else 0f
-                                            drawArc(
-                                                color = genreChartPalette[idx % genreChartPalette.size],
-                                                startAngle = startAngle,
-                                                sweepAngle = (sweep - gap).coerceAtLeast(1f),
-                                                useCenter = false,
-                                                topLeft = topLeft,
-                                                size = arcSize,
-                                                style = Stroke(width = strokeWidthPx, cap = StrokeCap.Butt)
-                                            )
-                                            startAngle += sweep
+                                            val animatedSweep = ((fullSweep - gap).coerceAtLeast(1f)) * sweepFactor
+                                            if (animatedSweep > 0.5f) {
+                                                drawArc(
+                                                    color = genreChartPalette[idx % genreChartPalette.size],
+                                                    startAngle = startAngle,
+                                                    sweepAngle = animatedSweep,
+                                                    useCenter = false,
+                                                    topLeft = topLeft,
+                                                    size = arcSize,
+                                                    style = Stroke(width = strokeWidthPx, cap = StrokeCap.Butt)
+                                                )
+                                            }
+                                            startAngle += fullSweep
                                         }
                                     }
 
@@ -644,10 +695,27 @@ fun ProfileScreen(
                         ) {
                             rowBadges.forEach { badge ->
                                 val isUnlocked = badge.id in unlockedSet
+                                val badgePopScale = rememberTogglePopScale(active = isUnlocked, peakScale = 1.08f)
+                                val badgeBg by animateColorAsState(
+                                    targetValue = if (isUnlocked) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                                    animationSpec = if (reduceMotion) snap() else tween(MotionTokens.STANDARD_MS),
+                                    label = "badge_bg_${badge.id}"
+                                )
+                                val badgeIconTint by animateColorAsState(
+                                    targetValue = if (isUnlocked) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
+                                    animationSpec = if (reduceMotion) snap() else tween(MotionTokens.STANDARD_MS),
+                                    label = "badge_tint_${badge.id}"
+                                )
                                 Surface(
                                     shape = RoundedCornerShape(20.dp),
-                                    color = if (isUnlocked) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
-                                    modifier = Modifier.weight(1f)
+                                    color = badgeBg,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .graphicsLayer {
+                                            scaleX = badgePopScale
+                                            scaleY = badgePopScale
+                                        }
                                 ) {
                                     Column(
                                         modifier = Modifier.padding(12.dp),
@@ -657,8 +725,7 @@ fun ProfileScreen(
                                         Icon(
                                             imageVector = badgeIconForKey(badge.iconKey),
                                             contentDescription = badge.displayTitle(isEn),
-                                            tint = if (isUnlocked) MaterialTheme.colorScheme.primary
-                                            else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
+                                            tint = badgeIconTint,
                                             modifier = Modifier.size(26.dp)
                                         )
                                         Text(
@@ -706,9 +773,16 @@ fun ProfileScreen(
                         langCode = strings.langCode,
                         onClick = onToggleLanguage
                     )
+                    val settingsInteraction = remember { MutableInteractionSource() }
                     IconButton(
-                        onClick = onOpenSettings,
-                        modifier = Modifier.testTag("profile_settings_button")
+                        onClick = {
+                            haptics.tick()
+                            onOpenSettings()
+                        },
+                        interactionSource = settingsInteraction,
+                        modifier = Modifier
+                            .pressScale(settingsInteraction, pressedScale = 0.90f)
+                            .testTag("profile_settings_button")
                     ) {
                         Icon(
                             Icons.Rounded.Settings,
@@ -756,25 +830,34 @@ fun ProfileScreen(
                 }
             },
             confirmButton = {
+                val saveInteraction = remember { MutableInteractionSource() }
                 Button(
                     onClick = {
                         val cleaned = nameDraft.trim().replace(Regex("\\s+"), " ")
                         if (cleaned.isEmpty()) {
                             nameError = if (isEn) "Name cannot be empty." else "Nama tidak boleh kosong."
                         } else {
+                            haptics.tick()
                             onUpdateDisplayName(cleaned)
                             showEditNameDialog = false
                         }
                     },
-                    modifier = Modifier.testTag("profile_edit_name_save_button")
+                    interactionSource = saveInteraction,
+                    modifier = Modifier
+                        .pressScale(saveInteraction, pressedScale = 0.95f)
+                        .testTag("profile_edit_name_save_button")
                 ) {
                     Text(if (isEn) "Save" else "Simpan")
                 }
             },
             dismissButton = {
+                val cancelInteraction = remember { MutableInteractionSource() }
                 TextButton(
                     onClick = { showEditNameDialog = false },
-                    modifier = Modifier.testTag("profile_edit_name_cancel_button")
+                    interactionSource = cancelInteraction,
+                    modifier = Modifier
+                        .pressScale(cancelInteraction, pressedScale = 0.95f)
+                        .testTag("profile_edit_name_cancel_button")
                 ) {
                     Text(if (isEn) "Cancel" else "Batal")
                 }

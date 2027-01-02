@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.LocalIndication
@@ -77,7 +78,6 @@ import com.example.ui.components.UnreadChaptersBadge
 import com.example.ui.components.formatDurationIndonesian
 import com.example.ui.components.pressScale
 import com.example.ui.components.rememberIosHaptic
-import com.example.ui.components.staggeredEntrance
 import com.example.viewmodel.HalamanUiState
 
 private enum class LibraryTab {
@@ -202,9 +202,11 @@ fun LibraryScreen(
                     .padding(horizontal = 18.dp, vertical = 2.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                val allShelfInteraction = remember { MutableInteractionSource() }
                 FilterChip(
                     selected = selectedShelfFilter == null,
                     onClick = { selectedShelfFilter = null },
+                    interactionSource = allShelfInteraction,
                     shape = RoundedCornerShape(50.dp),
                     label = {
                         Text(
@@ -213,13 +215,17 @@ fun LibraryScreen(
                             maxLines = 1
                         )
                     },
-                    modifier = Modifier.testTag("library_shelf_all")
+                    modifier = Modifier
+                        .pressScale(allShelfInteraction, pressedScale = 0.95f)
+                        .testTag("library_shelf_all")
                 )
                 ReadingShelfStatus.SHELVES.forEach { shelf ->
                     val count = allShelvedBooks.count { it.readingShelfStatus() == shelf }
+                    val shelfInteraction = remember { MutableInteractionSource() }
                     FilterChip(
                         selected = selectedShelfFilter == shelf,
                         onClick = { selectedShelfFilter = shelf },
+                        interactionSource = shelfInteraction,
                         shape = RoundedCornerShape(50.dp),
                         label = {
                             Text(
@@ -232,7 +238,9 @@ fun LibraryScreen(
                             selectedContainerColor = MaterialTheme.colorScheme.primary,
                             selectedLabelColor = MaterialTheme.colorScheme.onPrimary
                         ),
-                        modifier = Modifier.testTag("library_shelf_${shelf.name.lowercase()}")
+                        modifier = Modifier
+                            .pressScale(shelfInteraction, pressedScale = 0.95f)
+                            .testTag("library_shelf_${shelf.name.lowercase()}")
                     )
                 }
             }
@@ -280,7 +288,7 @@ fun LibraryScreen(
                 } else {
                     when (currentTab) {
                         LibraryTab.FAVORITES -> {
-                            itemsIndexed(favoriteBooks, key = { _, it -> it.id }) { idx, item ->
+                            itemsIndexed(favoriteBooks, key = { _, it -> it.id }) { _, item ->
                                 val cardInteraction = remember { MutableInteractionSource() }
                                 val haptics = rememberIosHaptic()
                                 val g = LuciHubTheme.gradients
@@ -291,7 +299,11 @@ fun LibraryScreen(
                                     border = BorderStroke(1.dp, g.cardBorder),
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .staggeredEntrance(index = idx, key = "lib_fav_${item.id}")
+                                        .animateItem(
+                                            fadeInSpec = if (reduceMotion) null else tween(MotionTokens.INSTANT_MS),
+                                            placementSpec = if (reduceMotion) null else MotionTokens.iosSpring(),
+                                            fadeOutSpec = if (reduceMotion) null else tween(MotionTokens.INSTANT_MS)
+                                        )
                                         .pressScale(cardInteraction, pressedScale = 0.975f)
                                         .clip(RoundedCornerShape(18.dp))
                                         .background(g.cardSurface, RoundedCornerShape(18.dp))
@@ -376,6 +388,8 @@ fun LibraryScreen(
                     LibraryTab.PAGES -> {
                         items(pageBookmarks, key = { it.id }) { bm ->
                             val g = LuciHubTheme.gradients
+                            val bmInteraction = remember { MutableInteractionSource() }
+                            val delBmInteraction = remember { MutableInteractionSource() }
                             Surface(
                                 shape = RoundedCornerShape(18.dp),
                                 color = Color.Transparent,
@@ -383,9 +397,18 @@ fun LibraryScreen(
                                 border = BorderStroke(1.dp, g.cardBorder),
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .animateItem(
+                                        fadeInSpec = if (reduceMotion) null else tween(MotionTokens.INSTANT_MS),
+                                        placementSpec = if (reduceMotion) null else MotionTokens.iosSpring(),
+                                        fadeOutSpec = if (reduceMotion) null else tween(MotionTokens.INSTANT_MS)
+                                    )
+                                    .pressScale(bmInteraction, pressedScale = 0.975f)
                                     .clip(RoundedCornerShape(18.dp))
                                     .background(g.cardSurface, RoundedCornerShape(18.dp))
-                                    .clickable { onOpenReader(bm.manhwaId, bm.chapterId.ifBlank { null }) }
+                                    .clickable(
+                                        interactionSource = bmInteraction,
+                                        indication = LocalIndication.current
+                                    ) { onOpenReader(bm.manhwaId, bm.chapterId.ifBlank { null }) }
                             ) {
                                 Row(
                                     modifier = Modifier.padding(12.dp),
@@ -411,7 +434,11 @@ fun LibraryScreen(
                                             Text(bm.note, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2)
                                         }
                                     }
-                                    IconButton(onClick = { onDeleteBookmark(bm.id) }) {
+                                    IconButton(
+                                        onClick = { onDeleteBookmark(bm.id) },
+                                        interactionSource = delBmInteraction,
+                                        modifier = Modifier.pressScale(delBmInteraction, pressedScale = 0.9f)
+                                    ) {
                                         Icon(
                                             Icons.Rounded.DeleteOutline,
                                             contentDescription = if (isEn) "Delete bookmark" else "Hapus bookmark",
@@ -426,6 +453,8 @@ fun LibraryScreen(
                     LibraryTab.OFFLINE -> {
                         items(state.offlineChapters, key = { it.chapterKey }) { off ->
                             val g = LuciHubTheme.gradients
+                            val offInteraction = remember { MutableInteractionSource() }
+                            val delOffInteraction = remember { MutableInteractionSource() }
                             Surface(
                                 shape = RoundedCornerShape(18.dp),
                                 color = Color.Transparent,
@@ -433,9 +462,18 @@ fun LibraryScreen(
                                 border = BorderStroke(1.dp, g.cardBorder),
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .animateItem(
+                                        fadeInSpec = if (reduceMotion) null else tween(MotionTokens.INSTANT_MS),
+                                        placementSpec = if (reduceMotion) null else MotionTokens.iosSpring(),
+                                        fadeOutSpec = if (reduceMotion) null else tween(MotionTokens.INSTANT_MS)
+                                    )
+                                    .pressScale(offInteraction, pressedScale = 0.975f)
                                     .clip(RoundedCornerShape(18.dp))
                                     .background(g.cardSurface, RoundedCornerShape(18.dp))
-                                    .clickable { onOpenReader(off.manhwaId, off.chapterId) }
+                                    .clickable(
+                                        interactionSource = offInteraction,
+                                        indication = LocalIndication.current
+                                    ) { onOpenReader(off.manhwaId, off.chapterId) }
                             ) {
                                 Row(
                                     modifier = Modifier.padding(12.dp),
@@ -456,7 +494,11 @@ fun LibraryScreen(
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
                                     }
-                                    IconButton(onClick = { onDeleteOffline(off.chapterKey) }) {
+                                    IconButton(
+                                        onClick = { onDeleteOffline(off.chapterKey) },
+                                        interactionSource = delOffInteraction,
+                                        modifier = Modifier.pressScale(delOffInteraction, pressedScale = 0.9f)
+                                    ) {
                                         Icon(
                                             Icons.Rounded.DeleteOutline,
                                             contentDescription = if (isEn) "Delete download" else "Hapus unduhan",
@@ -471,6 +513,7 @@ fun LibraryScreen(
                     LibraryTab.HISTORY -> {
                         items(state.progressList, key = { it.manhwaId }) { prog ->
                             val g = LuciHubTheme.gradients
+                            val histInteraction = remember { MutableInteractionSource() }
                             Surface(
                                 shape = RoundedCornerShape(18.dp),
                                 color = Color.Transparent,
@@ -478,9 +521,18 @@ fun LibraryScreen(
                                 border = BorderStroke(1.dp, g.cardBorder),
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .animateItem(
+                                        fadeInSpec = if (reduceMotion) null else tween(MotionTokens.INSTANT_MS),
+                                        placementSpec = if (reduceMotion) null else MotionTokens.iosSpring(),
+                                        fadeOutSpec = if (reduceMotion) null else tween(MotionTokens.INSTANT_MS)
+                                    )
+                                    .pressScale(histInteraction, pressedScale = 0.975f)
                                     .clip(RoundedCornerShape(18.dp))
                                     .background(g.cardSurface, RoundedCornerShape(18.dp))
-                                    .clickable { onOpenReader(prog.manhwaId, prog.chapterId) }
+                                    .clickable(
+                                        interactionSource = histInteraction,
+                                        indication = LocalIndication.current
+                                    ) { onOpenReader(prog.manhwaId, prog.chapterId) }
                             ) {
                                 Row(
                                     modifier = Modifier.padding(12.dp),

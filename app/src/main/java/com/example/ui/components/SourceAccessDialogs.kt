@@ -13,7 +13,16 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.net.http.SslError
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -433,9 +442,14 @@ fun SourceVerificationWebViewDialog(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
+                    val reduceMotion = LocalReduceMotion.current
+                    val closeInteraction = remember { MutableInteractionSource() }
                     IconButton(
                         onClick = onDismiss,
-                        modifier = Modifier.testTag("source_webview_close_button")
+                        interactionSource = closeInteraction,
+                        modifier = Modifier
+                            .pressScale(closeInteraction, pressedScale = 0.90f)
+                            .testTag("source_webview_close_button")
                     ) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
@@ -449,65 +463,80 @@ fun SourceVerificationWebViewDialog(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            if (snapshot.hasCookie && snapshot.state != WebViewVerificationState.CHALLENGE_REQUIRED) {
-                                Icon(
-                                    imageVector = Icons.Rounded.CheckCircle,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.tertiary,
-                                    modifier = Modifier.size(13.dp)
+                        val statusText = when {
+                            snapshot.state == WebViewVerificationState.CHALLENGE_REQUIRED ->
+                                if (isEn) "Verification required — complete it on page" else "Verifikasi diperlukan — selesaikan di halaman"
+                            snapshot.hasCookie && snapshot.state == WebViewVerificationState.SUCCESS ->
+                                if (isEn) "Session active — tap Done" else "Sesi aktif — ketuk Selesai"
+                            snapshot.state == WebViewVerificationState.LOADING ->
+                                if (isEn) "Loading page..." else "Memuat halaman..."
+                            snapshot.isErrorState ->
+                                if (isEn) "Failed to load — try reloading" else "Gagal dimuat — coba muat ulang"
+                            else ->
+                                if (isEn) "Complete verification, then tap Done" else "Selesaikan verifikasi, lalu Selesai"
+                        }
+                        val statusColor = when {
+                            snapshot.state == WebViewVerificationState.CHALLENGE_REQUIRED ->
+                                MaterialTheme.colorScheme.primary
+                            snapshot.hasCookie && snapshot.state == WebViewVerificationState.SUCCESS ->
+                                MaterialTheme.colorScheme.tertiary
+                            snapshot.isErrorState ->
+                                MaterialTheme.colorScheme.error
+                            else ->
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                        AnimatedContent(
+                            targetState = statusText to (snapshot.hasCookie && snapshot.state != WebViewVerificationState.CHALLENGE_REQUIRED),
+                            transitionSpec = { MotionTokens.statusFadeTransition(reduceMotion) },
+                            label = "webview_status_line"
+                        ) { (text, showCheck) ->
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                if (showCheck) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.CheckCircle,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.tertiary,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                }
+                                Text(
+                                    text = text,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = statusColor,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
-                            Text(
-                                text = when {
-                                    snapshot.state == WebViewVerificationState.CHALLENGE_REQUIRED ->
-                                        if (isEn) "Verification required — complete it on page" else "Verifikasi diperlukan — selesaikan di halaman"
-                                    snapshot.hasCookie && snapshot.state == WebViewVerificationState.SUCCESS ->
-                                        if (isEn) "Session active — tap Done" else "Sesi aktif — ketuk Selesai"
-                                    snapshot.state == WebViewVerificationState.LOADING ->
-                                        if (isEn) "Loading page..." else "Memuat halaman..."
-                                    snapshot.isErrorState ->
-                                        if (isEn) "Failed to load — try reloading" else "Gagal dimuat — coba muat ulang"
-                                    else ->
-                                        if (isEn) "Complete verification, then tap Done" else "Selesaikan verifikasi, lalu Selesai"
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = when {
-                                    snapshot.state == WebViewVerificationState.CHALLENGE_REQUIRED ->
-                                        MaterialTheme.colorScheme.primary
-                                    snapshot.hasCookie && snapshot.state == WebViewVerificationState.SUCCESS ->
-                                        MaterialTheme.colorScheme.tertiary
-                                    snapshot.isErrorState ->
-                                        MaterialTheme.colorScheme.error
-                                    else ->
-                                        MaterialTheme.colorScheme.onSurfaceVariant
-                                },
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
                         }
                     }
+                    val reloadInteraction = remember { MutableInteractionSource() }
                     IconButton(
                         onClick = { restartNavigation() },
-                        modifier = Modifier.testTag("source_webview_reload_button")
+                        interactionSource = reloadInteraction,
+                        modifier = Modifier
+                            .pressScale(reloadInteraction, pressedScale = 0.90f)
+                            .testTag("source_webview_reload_button")
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Refresh,
                             contentDescription = if (isEn) "Reload page" else "Muat ulang halaman"
                         )
                     }
+                    val doneInteraction = remember { MutableInteractionSource() }
                     Button(
                         onClick = {
                             WebViewCookieBridge.flushCookies()
                             onVerifiedAndRetry()
                         },
+                        interactionSource = doneInteraction,
                         shape = RoundedCornerShape(50.dp),
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
                         modifier = Modifier
                             .heightIn(min = 48.dp)
+                            .pressScale(doneInteraction, pressedScale = 0.95f)
                             .testTag("source_webview_done_button")
                     ) {
                         Text(if (isEn) "Done" else "Selesai", style = MaterialTheme.typography.labelMedium)
@@ -515,9 +544,19 @@ fun SourceVerificationWebViewDialog(
                 }
             }
 
-            if (snapshot.state == WebViewVerificationState.LOADING) {
+            val topReduceMotion = LocalReduceMotion.current
+            val animatedLoadProgress by animateFloatAsState(
+                targetValue = (loadProgress.coerceIn(5, 95)) / 100f,
+                animationSpec = MotionTokens.progressAnimationSpec(topReduceMotion),
+                label = "source_webview_load_progress"
+            )
+            AnimatedVisibility(
+                visible = snapshot.state == WebViewVerificationState.LOADING,
+                enter = fadeIn(tween(if (topReduceMotion) MotionTokens.REDUCED_MS else MotionTokens.INSTANT_MS)),
+                exit = fadeOut(tween(if (topReduceMotion) MotionTokens.REDUCED_MS else MotionTokens.INSTANT_MS))
+            ) {
                 LinearProgressIndicator(
-                    progress = { (loadProgress.coerceIn(5, 95)) / 100f },
+                    progress = { animatedLoadProgress },
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("source_webview_progress")
@@ -847,36 +886,38 @@ fun SourceVerificationWebViewDialog(
                             modifier = Modifier.fillMaxSize()
                         )
                     }
-                    if (snapshot.state == WebViewVerificationState.LOADING && loadProgress < 80) {
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.BottomCenter)
-                                .padding(16.dp)
+                    val pillReduceMotion = LocalReduceMotion.current
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = snapshot.state == WebViewVerificationState.LOADING && loadProgress < 80,
+                        enter = fadeIn(tween(if (pillReduceMotion) MotionTokens.REDUCED_MS else MotionTokens.INSTANT_MS)),
+                        exit = fadeOut(tween(if (pillReduceMotion) MotionTokens.REDUCED_MS else MotionTokens.INSTANT_MS)),
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(16.dp)
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(50.dp),
+                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
+                            tonalElevation = 4.dp
                         ) {
-                            Surface(
-                                shape = RoundedCornerShape(50.dp),
-                                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
-                                tonalElevation = 4.dp
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(16.dp),
-                                        strokeWidth = 2.dp
-                                    )
-                                    Text(
-                                        text = if (isEn) {
-                                            "Loading ${sourceName.ifBlank { "site" }}..."
-                                        } else {
-                                            "Memuat ${sourceName.ifBlank { "situs" }}..."
-                                        },
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    )
-                                }
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp
+                                )
+                                Text(
+                                    text = if (isEn) {
+                                        "Loading ${sourceName.ifBlank { "site" }}..."
+                                    } else {
+                                        "Memuat ${sourceName.ifBlank { "situs" }}..."
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
                             }
                         }
                     }
@@ -956,7 +997,12 @@ fun ImportSeriesByUrlDialog(
                         .fillMaxWidth()
                         .testTag("import_url_input")
                 )
-                if (errorMessage != null) {
+                val importReduceMotion = LocalReduceMotion.current
+                AnimatedVisibility(
+                    visible = errorMessage != null,
+                    enter = if (importReduceMotion) fadeIn(tween(MotionTokens.REDUCED_MS)) else expandVertically(MotionTokens.iosSpring()) + fadeIn(tween(MotionTokens.INSTANT_MS)),
+                    exit = if (importReduceMotion) fadeOut(tween(MotionTokens.REDUCED_MS)) else shrinkVertically(MotionTokens.iosSpring()) + fadeOut(tween(MotionTokens.INSTANT_MS))
+                ) {
                     Surface(
                         shape = RoundedCornerShape(14.dp),
                         color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f),
@@ -972,11 +1018,14 @@ fun ImportSeriesByUrlDialog(
                                 color = MaterialTheme.colorScheme.onErrorContainer
                             )
                             if (canVerifyWithWebView) {
+                                val verifyBtnInteraction = remember { MutableInteractionSource() }
                                 OutlinedButton(
                                     onClick = { onOpenWebView(urlText.trim()) },
+                                    interactionSource = verifyBtnInteraction,
                                     shape = RoundedCornerShape(50.dp),
                                     modifier = Modifier
                                         .heightIn(min = 48.dp)
+                                        .pressScale(verifyBtnInteraction, pressedScale = 0.95f)
                                         .testTag("import_url_verify_webview_button")
                                 ) {
                                     Icon(
@@ -994,6 +1043,7 @@ fun ImportSeriesByUrlDialog(
             }
         },
         confirmButton = {
+            val importSubmitInteraction = remember { MutableInteractionSource() }
             Button(
                 onClick = {
                     val trimmed = urlText.trim()
@@ -1014,9 +1064,11 @@ fun ImportSeriesByUrlDialog(
                     }
                 },
                 enabled = urlText.isNotBlank() && !isImporting,
+                interactionSource = importSubmitInteraction,
                 shape = RoundedCornerShape(50.dp),
                 modifier = Modifier
                     .height(48.dp)
+                    .pressScale(importSubmitInteraction, pressedScale = 0.95f)
                     .testTag("import_url_submit_button")
             ) {
                 if (isImporting) {
@@ -1031,11 +1083,15 @@ fun ImportSeriesByUrlDialog(
             }
         },
         dismissButton = {
+            val importCancelInteraction = remember { MutableInteractionSource() }
             TextButton(
                 onClick = onDismiss,
                 enabled = !isImporting,
+                interactionSource = importCancelInteraction,
                 shape = RoundedCornerShape(50.dp),
-                modifier = Modifier.height(48.dp)
+                modifier = Modifier
+                    .height(48.dp)
+                    .pressScale(importCancelInteraction, pressedScale = 0.95f)
             ) {
                 Text(if (isEn) "Cancel" else "Batal")
             }

@@ -66,7 +66,7 @@ import com.example.ui.components.MotionTokens
 import com.example.ui.components.SettingsBottomSheet
 import com.example.ui.components.SourceVerificationWebViewDialog
 import com.example.ui.components.UpdateAvailableDialog
-import com.example.ui.components.isSystemReduceMotionEnabled
+import com.example.ui.components.rememberSystemReduceMotion
 import com.example.ui.screens.CatalogBrowseScreen
 import com.example.ui.screens.DetailScreen
 import com.example.ui.screens.ExplorerScreen
@@ -144,7 +144,7 @@ private fun HalamanAuthenticatedApp(
     val browseState by vm.browseState.collectAsStateWithLifecycle()
 
     val isDarkNow = shouldUseDarkTheme(state.preferences, systemDark)
-    val systemReduceMotion = remember(context) { isSystemReduceMotionEnabled(context) }
+    val systemReduceMotion = rememberSystemReduceMotion(context)
     val reduceMotion = systemReduceMotion || state.preferences.reducedMotionMode
 
     var showOpeningOverlay by rememberSaveable { mutableStateOf(true) }

@@ -2,11 +2,13 @@ package com.example.ui.components
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -89,11 +91,12 @@ fun TrendingHeroBanner(
         return
     }
 
+    val reduceMotion = LocalReduceMotion.current
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { slides.size })
     val isDragged by pagerState.interactionSource.collectIsDraggedAsState()
 
-    LaunchedEffect(slides.size, autoSlideIntervalMs) {
-        if (slides.size <= 1) return@LaunchedEffect
+    LaunchedEffect(slides.size, autoSlideIntervalMs, reduceMotion) {
+        if (slides.size <= 1 || reduceMotion) return@LaunchedEffect
         while (isActive) {
             delay(autoSlideIntervalMs)
             if (!isDragged && !pagerState.isScrollInProgress) {
@@ -182,12 +185,12 @@ fun TrendingHeroBanner(
                     val active = pagerState.currentPage == idx
                     val dotWidth by animateDpAsState(
                         targetValue = if (active) 18.dp else 6.dp,
-                        animationSpec = tween(220),
+                        animationSpec = if (reduceMotion) snap() else tween(200),
                         label = "hero_dot_w"
                     )
                     val dotColor by animateColorAsState(
                         targetValue = if (active) MaterialTheme.colorScheme.primary else Color(0x80FFFFFF),
-                        animationSpec = tween(220),
+                        animationSpec = if (reduceMotion) snap() else tween(200),
                         label = "hero_dot_c"
                     )
                     Box(
@@ -295,14 +298,22 @@ private fun TrendingBannerSlide(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    val readInteraction = remember { MutableInteractionSource() }
+                    val exploreInteraction = remember { MutableInteractionSource() }
+                    val haptics = rememberIosHaptic()
                     Button(
-                        onClick = onOpenDetail,
+                        onClick = {
+                            haptics.tick()
+                            onOpenDetail()
+                        },
+                        interactionSource = readInteraction,
                         shape = RoundedCornerShape(50.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
                             .height(40.dp)
+                            .pressScale(readInteraction, pressedScale = 0.95f)
                             .testTag("home_trending_read_button")
                     ) {
                         Icon(
@@ -326,8 +337,16 @@ private fun TrendingBannerSlide(
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
                             .height(40.dp)
+                            .pressScale(exploreInteraction, pressedScale = 0.95f)
                             .clip(RoundedCornerShape(50.dp))
-                            .clickable(onClick = onOpenExplorer)
+                            .clickable(
+                                interactionSource = exploreInteraction,
+                                indication = androidx.compose.foundation.LocalIndication.current,
+                                onClick = {
+                                    haptics.tick()
+                                    onOpenExplorer()
+                                }
+                            )
                             .testTag("home_explore_chip")
                     ) {
                         Row(
@@ -429,13 +448,20 @@ private fun EmptyLibraryHeroBanner(
                     color = Color.White
                 )
             }
+            val emptyExploreInteraction = remember { MutableInteractionSource() }
+            val emptyHaptics = rememberIosHaptic()
             Button(
-                onClick = onOpenExplorer,
+                onClick = {
+                    emptyHaptics.tick()
+                    onOpenExplorer()
+                },
+                interactionSource = emptyExploreInteraction,
                 shape = RoundedCornerShape(50.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
                 contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp),
                 modifier = Modifier
                     .height(44.dp)
+                    .pressScale(emptyExploreInteraction, pressedScale = 0.95f)
                     .testTag("home_explore_chip")
             ) {
                 Icon(

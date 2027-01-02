@@ -2,14 +2,20 @@ package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.LocalIndication
@@ -182,6 +188,8 @@ fun DetailScreen(
 
     val strings = LocalAppStrings.current
     val isEn = strings.langCode == "en"
+    val reduceMotion = LocalReduceMotion.current
+    val detailHaptics = rememberIosHaptic()
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val uriHandler = LocalUriHandler.current
@@ -616,17 +624,28 @@ fun DetailScreen(
                             )
                         }
                         if (chapters.isNotEmpty() && !(batchDownload.active && batchDownload.manhwaId == manhwa.id)) {
+                            val batchToggleInteraction = remember { MutableInteractionSource() }
+                            val batchToggleBg by animateColorAsState(
+                                targetValue = if (batchSelectMode) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                                animationSpec = if (reduceMotion) snap() else tween(MotionTokens.INSTANT_MS),
+                                label = "batch_toggle_bg"
+                            )
                             Surface(
                                 shape = RoundedCornerShape(50.dp),
-                                color = if (batchSelectMode) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                                color = batchToggleBg,
                                 border = BorderStroke(
                                     1.dp,
                                     if (batchSelectMode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
                                 ),
                                 modifier = Modifier
                                     .minimumInteractiveComponentSize()
+                                    .pressScale(batchToggleInteraction, pressedScale = 0.95f)
                                     .clip(RoundedCornerShape(50.dp))
-                                    .clickable {
+                                    .clickable(
+                                        interactionSource = batchToggleInteraction,
+                                        indication = LocalIndication.current
+                                    ) {
+                                        detailHaptics.tick()
                                         batchSelectMode = !batchSelectMode
                                         if (!batchSelectMode) selectedChapterIds = emptySet()
                                     }
@@ -637,31 +656,52 @@ fun DetailScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    Icon(
-                                        imageVector = if (batchSelectMode) Icons.Rounded.Close else Icons.Rounded.LibraryAddCheck,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                    Text(
-                                        text = if (batchSelectMode) {
-                                            if (isEn) "Cancel" else "Batal"
-                                        } else {
-                                            if (isEn) "Batch" else "Unduh Massal"
-                                        },
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    )
+                                    AnimatedContent(
+                                        targetState = batchSelectMode,
+                                        transitionSpec = { MotionTokens.statusFadeTransition(reduceMotion) },
+                                        label = "batch_toggle_label"
+                                    ) { selecting ->
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = if (selecting) Icons.Rounded.Close else Icons.Rounded.LibraryAddCheck,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                            Text(
+                                                text = if (selecting) {
+                                                    if (isEn) "Cancel" else "Batal"
+                                                } else {
+                                                    if (isEn) "Batch" else "Unduh Massal"
+                                                },
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
 
                     // Active Batch Download Progress Card
-                    if (batchDownload.active && batchDownload.manhwaId == manhwa.id) {
+                    val showBatchCard = batchDownload.active && batchDownload.manhwaId == manhwa.id
+                    AnimatedVisibility(
+                        visible = showBatchCard,
+                        enter = if (reduceMotion) fadeIn(tween(MotionTokens.REDUCED_MS)) else expandVertically(MotionTokens.iosSpring()) + fadeIn(tween(MotionTokens.INSTANT_MS)),
+                        exit = if (reduceMotion) fadeOut(tween(MotionTokens.REDUCED_MS)) else shrinkVertically(MotionTokens.iosSpring()) + fadeOut(tween(MotionTokens.INSTANT_MS))
+                    ) {
                         val frac = if (batchDownload.total > 0) {
                             (batchDownload.completed + batchDownload.failed).toFloat() / batchDownload.total.toFloat()
                         } else 0f
+                        val animatedBatchFrac by animateFloatAsState(
+                            targetValue = frac.coerceIn(0f, 1f),
+                            animationSpec = MotionTokens.progressAnimationSpec(reduceMotion),
+                            label = "batch_progress_frac"
+                        )
                         Surface(
                             shape = RoundedCornerShape(18.dp),
                             color = MaterialTheme.colorScheme.primaryContainer,
@@ -698,7 +738,7 @@ fun DetailScreen(
                                     }
                                 }
                                 LinearProgressIndicator(
-                                    progress = { frac.coerceIn(0f, 1f) },
+                                    progress = { animatedBatchFrac },
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .height(6.dp)
@@ -903,6 +943,12 @@ fun DetailScreen(
                                 .testTag("detail_chapter_search")
                         )
 
+                        val sortInteraction = remember { MutableInteractionSource() }
+                        val sortRotation by animateFloatAsState(
+                            targetValue = if (sortNewest) 0f else 180f,
+                            animationSpec = MotionTokens.adaptiveSpring(reduceMotion),
+                            label = "sort_icon_rot"
+                        )
                         Surface(
                             shape = RoundedCornerShape(50.dp),
                             color = Color.Transparent,
@@ -910,9 +956,16 @@ fun DetailScreen(
                             border = BorderStroke(1.dp, detailGradients.cardBorder),
                             modifier = Modifier
                                 .height(52.dp)
+                                .pressScale(sortInteraction, pressedScale = 0.95f)
                                 .clip(RoundedCornerShape(50.dp))
                                 .background(detailGradients.chipSurface, RoundedCornerShape(50.dp))
-                                .clickable { sortNewest = !sortNewest }
+                                .clickable(
+                                    interactionSource = sortInteraction,
+                                    indication = LocalIndication.current
+                                ) {
+                                    detailHaptics.tick()
+                                    sortNewest = !sortNewest
+                                }
                                 .testTag("detail_chapter_sort")
                         ) {
                             Row(
@@ -924,13 +977,21 @@ fun DetailScreen(
                                     Icons.Rounded.SwapVert,
                                     contentDescription = null,
                                     tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(18.dp)
+                                    modifier = Modifier
+                                        .size(18.dp)
+                                        .graphicsLayer { rotationZ = sortRotation }
                                 )
-                                Text(
-                                    text = if (sortNewest) strings.sortNewest else strings.sortOldest,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
+                                AnimatedContent(
+                                    targetState = if (sortNewest) strings.sortNewest else strings.sortOldest,
+                                    transitionSpec = { MotionTokens.statusFadeTransition(reduceMotion) },
+                                    label = "sort_label"
+                                ) { label ->
+                                    Text(
+                                        text = label,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
                             }
                         }
                     }
@@ -1106,7 +1167,13 @@ fun DetailScreen(
                             }
                         },
                         onDownload = { onDownloadChapter(manhwa, ch) },
-                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 5.dp)
+                        modifier = Modifier
+                            .animateItem(
+                                fadeInSpec = if (reduceMotion) null else tween(MotionTokens.INSTANT_MS),
+                                placementSpec = if (reduceMotion) null else MotionTokens.iosSpring(),
+                                fadeOutSpec = if (reduceMotion) null else tween(MotionTokens.INSTANT_MS)
+                            )
+                            .padding(horizontal = 20.dp, vertical = 5.dp)
                     )
                 }
             }
@@ -1505,6 +1572,9 @@ private fun LuaComicChapterRow(
     val externalBadgeText = if (isEn) "Official" else "Resmi"
     val unverifiedBadgeText = if (isEn) "Unverified" else "Belum dicek"
 
+    val reduceMotion = LocalReduceMotion.current
+    val rowInteraction = remember { MutableInteractionSource() }
+    val downloadInteraction = remember { MutableInteractionSource() }
     Surface(
         shape = RoundedCornerShape(18.dp),
         color = if (isPaid || isUpcoming) {
@@ -1517,8 +1587,12 @@ private fun LuaComicChapterRow(
         } else null,
         modifier = modifier
             .fillMaxWidth()
+            .pressScale(rowInteraction, pressedScale = 0.98f)
             .clip(RoundedCornerShape(18.dp))
-            .clickable { onOpen() }
+            .clickable(
+                interactionSource = rowInteraction,
+                indication = LocalIndication.current
+            ) { onOpen() }
             .testTag("chapter_row_${chapter.id}")
     ) {
         Row(
@@ -1617,115 +1691,133 @@ private fun LuaComicChapterRow(
                 }
             }
 
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
-                if (selectionMode) {
-                    Checkbox(
-                        checked = !isDownloadBlocked && (chapter.offlineSaved || selected),
-                        enabled = !chapter.offlineSaved && !isDownloadBlocked,
-                        onCheckedChange = { onOpen() },
-                        modifier = Modifier.testTag("batch_check_${chapter.id}")
-                    )
-                } else if (isPaid || isUpcoming || isExternal) {
-                    val badgeIcon = when {
-                        isExternal -> Icons.Rounded.OpenInBrowser
-                        isUpcoming -> Icons.Rounded.Schedule
-                        else -> Icons.Rounded.Lock
-                    }
-                    val badgeText = when {
-                        isExternal -> externalBadgeText
-                        isUpcoming -> upcomingBadgeText
-                        else -> paidBadgeText
-                    }
-                    val badgeTint = when {
-                        isExternal -> MaterialTheme.colorScheme.secondary
-                        isUpcoming -> MaterialTheme.colorScheme.tertiary
-                        else -> MaterialTheme.colorScheme.primary
-                    }
-                    Surface(
-                        shape = RoundedCornerShape(50.dp),
-                        color = MaterialTheme.colorScheme.surface,
-                        border = BorderStroke(1.dp, badgeTint.copy(alpha = 0.42f)),
-                        modifier = Modifier.testTag("chapter_locked_badge_${chapter.id}")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Icon(
-                                imageVector = badgeIcon,
-                                contentDescription = badgeText,
-                                tint = badgeTint,
-                                modifier = Modifier.size(13.dp)
-                            )
-                            Text(
-                                text = badgeText,
-                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                color = badgeTint,
-                                maxLines = 1
-                            )
+            AnimatedContent(
+                targetState = selectionMode,
+                transitionSpec = { MotionTokens.statusFadeTransition(reduceMotion) },
+                label = "chapter_trailing_mode"
+            ) { inSelectionMode ->
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    if (inSelectionMode) {
+                        Checkbox(
+                            checked = !isDownloadBlocked && (chapter.offlineSaved || selected),
+                            enabled = !chapter.offlineSaved && !isDownloadBlocked,
+                            onCheckedChange = { onOpen() },
+                            modifier = Modifier.testTag("batch_check_${chapter.id}")
+                        )
+                    } else if (isPaid || isUpcoming || isExternal) {
+                        val badgeIcon = when {
+                            isExternal -> Icons.Rounded.OpenInBrowser
+                            isUpcoming -> Icons.Rounded.Schedule
+                            else -> Icons.Rounded.Lock
                         }
-                    }
-                } else {
-                    IconButton(
-                        onClick = onDownload,
-                        modifier = Modifier.testTag("download_chapter_${chapter.id}")
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(30.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    if (chapter.offlineSaved) MaterialTheme.colorScheme.tertiary
-                                    else MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
-                                ),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = if (chapter.offlineSaved) Icons.Rounded.DownloadDone else Icons.Rounded.Download,
-                                contentDescription = if (isEn) "Download offline $mainLabel" else "Unduh offline $mainLabel",
-                                tint = if (chapter.offlineSaved) Color.White else MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(16.dp)
-                            )
+                        val badgeText = when {
+                            isExternal -> externalBadgeText
+                            isUpcoming -> upcomingBadgeText
+                            else -> paidBadgeText
                         }
-                    }
-                    Surface(
-                        shape = RoundedCornerShape(50.dp),
-                        color = MaterialTheme.colorScheme.surface,
-                        border = if (isUnverified) {
-                            BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
-                        } else null
-                    ) {
-                        if (isUnverified) {
+                        val badgeTint = when {
+                            isExternal -> MaterialTheme.colorScheme.secondary
+                            isUpcoming -> MaterialTheme.colorScheme.tertiary
+                            else -> MaterialTheme.colorScheme.primary
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(50.dp),
+                            color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(1.dp, badgeTint.copy(alpha = 0.42f)),
+                            modifier = Modifier.testTag("chapter_locked_badge_${chapter.id}")
+                        ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.HelpOutline,
-                                    contentDescription = unverifiedBadgeText,
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(12.dp)
+                                    imageVector = badgeIcon,
+                                    contentDescription = badgeText,
+                                    tint = badgeTint,
+                                    modifier = Modifier.size(13.dp)
                                 )
                                 Text(
-                                    text = if (isEn) "Check" else "Cek",
+                                    text = badgeText,
                                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    color = badgeTint,
                                     maxLines = 1
                                 )
                             }
-                        } else {
-                            Text(
-                                text = freeLabel,
-                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                color = MaterialTheme.colorScheme.primary,
-                                maxLines = 1,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                            )
+                        }
+                    } else {
+                        val dlCircleBg by animateColorAsState(
+                            targetValue = if (chapter.offlineSaved) MaterialTheme.colorScheme.tertiary
+                            else MaterialTheme.colorScheme.primary.copy(alpha = 0.16f),
+                            animationSpec = if (reduceMotion) snap() else tween(MotionTokens.INSTANT_MS),
+                            label = "chapter_dl_bg"
+                        )
+                        IconButton(
+                            onClick = onDownload,
+                            interactionSource = downloadInteraction,
+                            modifier = Modifier
+                                .pressScale(downloadInteraction, pressedScale = 0.90f)
+                                .testTag("download_chapter_${chapter.id}")
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(30.dp)
+                                    .clip(CircleShape)
+                                    .background(dlCircleBg),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                AnimatedContent(
+                                    targetState = chapter.offlineSaved,
+                                    transitionSpec = { MotionTokens.statusFadeTransition(reduceMotion) },
+                                    label = "chapter_dl_icon"
+                                ) { saved ->
+                                    Icon(
+                                        imageVector = if (saved) Icons.Rounded.DownloadDone else Icons.Rounded.Download,
+                                        contentDescription = if (isEn) "Download offline $mainLabel" else "Unduh offline $mainLabel",
+                                        tint = if (saved) Color.White else MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(50.dp),
+                            color = MaterialTheme.colorScheme.surface,
+                            border = if (isUnverified) {
+                                BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
+                            } else null
+                        ) {
+                            if (isUnverified) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.HelpOutline,
+                                        contentDescription = unverifiedBadgeText,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(12.dp)
+                                    )
+                                    Text(
+                                        text = if (isEn) "Check" else "Cek",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1
+                                    )
+                                }
+                            } else {
+                                Text(
+                                    text = freeLabel,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -1757,6 +1849,8 @@ private fun SmartPaginationBar(
     onJumpSubmit: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val reduceMotion = LocalReduceMotion.current
+    val haptics = rememberIosHaptic()
     val tokens = remember(currentPage, totalPages) {
         buildPaginationTokens(currentPage, totalPages)
     }
@@ -1783,10 +1877,20 @@ private fun SmartPaginationBar(
                 horizontalArrangement = Arrangement.Center,
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                val prevInteraction = remember { MutableInteractionSource() }
                 IconButton(
-                    onClick = { if (currentPage > 1) onPageSelect(currentPage - 1) },
+                    onClick = {
+                        if (currentPage > 1) {
+                            haptics.tick()
+                            onPageSelect(currentPage - 1)
+                        }
+                    },
                     enabled = currentPage > 1,
-                    modifier = Modifier.testTag("pagination_prev")
+                    interactionSource = prevInteraction,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .pressScale(prevInteraction, pressedScale = 0.90f)
+                        .testTag("pagination_prev")
                 ) {
                     Box(
                         modifier = Modifier
@@ -1813,36 +1917,68 @@ private fun SmartPaginationBar(
                         )
                     } else {
                         val isActive = token == currentPage
+                        val pageInteraction = remember(token) { MutableInteractionSource() }
+                        val pageBg by animateColorAsState(
+                            targetValue = if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface,
+                            animationSpec = if (reduceMotion) snap() else tween(MotionTokens.INSTANT_MS),
+                            label = "page_bg_$token"
+                        )
+                        val pageTextColor by animateColorAsState(
+                            targetValue = if (isActive) Color.White else MaterialTheme.colorScheme.onSurface,
+                            animationSpec = if (reduceMotion) snap() else tween(MotionTokens.INSTANT_MS),
+                            label = "page_fg_$token"
+                        )
                         Box(
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()
-                                .padding(horizontal = 2.dp)
-                                .size(38.dp)
+                                .padding(horizontal = 1.dp)
+                                .size(48.dp)
+                                .pressScale(pageInteraction, pressedScale = 0.92f)
                                 .clip(RoundedCornerShape(14.dp))
-                                .background(
-                                    if (isActive) MaterialTheme.colorScheme.primary
-                                    else MaterialTheme.colorScheme.surface
-                                )
-                                .clickable { onPageSelect(token) }
+                                .clickable(
+                                    interactionSource = pageInteraction,
+                                    indication = LocalIndication.current
+                                ) {
+                                    haptics.tick()
+                                    onPageSelect(token)
+                                }
                                 .testTag("pagination_page_$token"),
                             contentAlignment = Alignment.Center
                         ) {
-                            Text(
-                                text = "$token",
-                                style = MaterialTheme.typography.labelLarge.copy(
-                                    fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium
-                                ),
-                                color = if (isActive) Color.White else MaterialTheme.colorScheme.onSurface,
-                                textAlign = TextAlign.Center
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(pageBg),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "$token",
+                                    style = MaterialTheme.typography.labelLarge.copy(
+                                        fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium
+                                    ),
+                                    color = pageTextColor,
+                                    textAlign = TextAlign.Center
+                                )
+                            }
                         }
                     }
                 }
 
+                val nextInteraction = remember { MutableInteractionSource() }
                 IconButton(
-                    onClick = { if (currentPage < totalPages) onPageSelect(currentPage + 1) },
+                    onClick = {
+                        if (currentPage < totalPages) {
+                            haptics.tick()
+                            onPageSelect(currentPage + 1)
+                        }
+                    },
                     enabled = currentPage < totalPages,
-                    modifier = Modifier.testTag("pagination_next")
+                    interactionSource = nextInteraction,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .pressScale(nextInteraction, pressedScale = 0.90f)
+                        .testTag("pagination_next")
                 ) {
                     Box(
                         modifier = Modifier
@@ -1863,6 +1999,7 @@ private fun SmartPaginationBar(
             // Direct page jump box
             val jumpKeyboardController = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
             val jumpFocusManager = androidx.compose.ui.platform.LocalFocusManager.current
+            val jumpBtnInteraction = remember { MutableInteractionSource() }
             val submitJumpAndHideKeyboard: () -> Unit = {
                 jumpFocusManager.clearFocus()
                 jumpKeyboardController?.hide()
@@ -1890,19 +2027,28 @@ private fun SmartPaginationBar(
                         .testTag("pagination_jump_input")
                 )
                 Button(
-                    onClick = submitJumpAndHideKeyboard,
+                    onClick = {
+                        haptics.tick()
+                        submitJumpAndHideKeyboard()
+                    },
+                    interactionSource = jumpBtnInteraction,
                     shape = RoundedCornerShape(50.dp),
                     modifier = Modifier
                         .height(48.dp)
+                        .pressScale(jumpBtnInteraction, pressedScale = 0.95f)
                         .testTag("pagination_jump_button")
                 ) {
                     Text(goLabel)
                 }
             }
 
-            if (jumpError != null) {
+            AnimatedVisibility(
+                visible = jumpError != null,
+                enter = if (reduceMotion) fadeIn(tween(MotionTokens.REDUCED_MS)) else expandVertically(MotionTokens.iosSpring()) + fadeIn(tween(MotionTokens.INSTANT_MS)),
+                exit = if (reduceMotion) fadeOut(tween(MotionTokens.REDUCED_MS)) else shrinkVertically(MotionTokens.iosSpring()) + fadeOut(tween(MotionTokens.INSTANT_MS))
+            ) {
                 Text(
-                    text = jumpError,
+                    text = jumpError.orEmpty(),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.error
                 )

@@ -11,8 +11,16 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import com.example.core.WebViewRequestFilter
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -110,6 +118,8 @@ import com.example.data.model.ReaderPreferences
 import com.example.data.model.ReaderReadingMode
 import com.example.ui.components.IosSlider
 import com.example.ui.components.IosSwitch
+import com.example.ui.components.LocalReduceMotion
+import com.example.ui.components.MotionTokens
 import com.example.ui.components.pressScale
 import com.example.ui.components.rememberIosHaptic
 
@@ -226,13 +236,20 @@ internal fun ReaderChapterPickerSheet(
                                     .format(Date(chapter.unlockAtMillis))
                             } else ""
                         }
-                        Surface(
-                            shape = RoundedCornerShape(16.dp),
-                            color = when {
+                        val sheetReduceMotion = LocalReduceMotion.current
+                        val chapterItemInteraction = remember(chapter.id) { MutableInteractionSource() }
+                        val chapterItemBg by animateColorAsState(
+                            targetValue = when {
                                 isActive -> MaterialTheme.colorScheme.primaryContainer
                                 isDimmed -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f)
                                 else -> MaterialTheme.colorScheme.surfaceVariant
                             },
+                            animationSpec = if (sheetReduceMotion) snap() else tween(MotionTokens.INSTANT_MS),
+                            label = "reader_ch_bg_${chapter.id}"
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = chapterItemBg,
                             border = when {
                                 isActive -> BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.6f))
                                 isDimmed -> BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
@@ -241,8 +258,12 @@ internal fun ReaderChapterPickerSheet(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(min = 52.dp)
+                                .pressScale(chapterItemInteraction, pressedScale = 0.98f)
                                 .clip(RoundedCornerShape(16.dp))
-                                .clickable { onSelectChapter(chapter) }
+                                .clickable(
+                                    interactionSource = chapterItemInteraction,
+                                    indication = LocalIndication.current
+                                ) { onSelectChapter(chapter) }
                                 .testTag("reader_chapter_item_${chapter.id}")
                         ) {
                             Row(
@@ -958,9 +979,13 @@ internal fun ReaderWebViewFallback(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
+                val webBackInteraction = remember { MutableInteractionSource() }
                 IconButton(
                     onClick = onBack,
-                    modifier = Modifier.testTag("reader_webview_back_button")
+                    interactionSource = webBackInteraction,
+                    modifier = Modifier
+                        .pressScale(webBackInteraction, pressedScale = 0.90f)
+                        .testTag("reader_webview_back_button")
                 ) {
                     Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = if (isEn) "Back" else "Kembali")
                 }
@@ -977,6 +1002,7 @@ internal fun ReaderWebViewFallback(
                         color = MaterialTheme.colorScheme.primary
                     )
                 }
+                val webReloadInteraction = remember { MutableInteractionSource() }
                 IconButton(
                     onClick = {
                         if (renderProcessGone || webViewRef == null) {
@@ -989,22 +1015,32 @@ internal fun ReaderWebViewFallback(
                             webViewRef?.reload()
                         }
                     },
-                    modifier = Modifier.testTag("reader_webview_reload_button")
+                    interactionSource = webReloadInteraction,
+                    modifier = Modifier
+                        .pressScale(webReloadInteraction, pressedScale = 0.90f)
+                        .testTag("reader_webview_reload_button")
                 ) {
                     Icon(Icons.Rounded.Refresh, contentDescription = if (isEn) "Reload page" else "Muat ulang halaman")
                 }
+                val webExtInteraction = remember { MutableInteractionSource() }
                 IconButton(
                     onClick = { runCatching { uriHandler.openUri(chapterUrl) } },
-                    modifier = Modifier.testTag("reader_webview_external_button")
+                    interactionSource = webExtInteraction,
+                    modifier = Modifier
+                        .pressScale(webExtInteraction, pressedScale = 0.90f)
+                        .testTag("reader_webview_external_button")
                 ) {
                     Icon(Icons.Rounded.OpenInBrowser, contentDescription = if (isEn) "Open in external browser" else "Buka di browser luar")
                 }
+                val webExitInteraction = remember { MutableInteractionSource() }
                 OutlinedButton(
                     onClick = onExitWebView,
+                    interactionSource = webExitInteraction,
                     shape = RoundedCornerShape(50.dp),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
                     modifier = Modifier
                         .heightIn(min = 48.dp)
+                        .pressScale(webExitInteraction, pressedScale = 0.95f)
                         .testTag("reader_webview_exit_button")
                 ) {
                     Text(if (isEn) "Panels" else "Panel", style = MaterialTheme.typography.labelMedium)
@@ -1012,9 +1048,19 @@ internal fun ReaderWebViewFallback(
             }
         }
 
-        if (loadProgress in 1..99) {
+        val webReduceMotion = LocalReduceMotion.current
+        val animatedWebProgress by animateFloatAsState(
+            targetValue = (loadProgress / 100f).coerceIn(0f, 1f),
+            animationSpec = MotionTokens.progressAnimationSpec(webReduceMotion),
+            label = "reader_webview_progress"
+        )
+        AnimatedVisibility(
+            visible = loadProgress in 1..99,
+            enter = fadeIn(tween(if (webReduceMotion) MotionTokens.REDUCED_MS else MotionTokens.INSTANT_MS)),
+            exit = fadeOut(tween(if (webReduceMotion) MotionTokens.REDUCED_MS else MotionTokens.INSTANT_MS))
+        ) {
             LinearProgressIndicator(
-                progress = { loadProgress / 100f },
+                progress = { animatedWebProgress },
                 modifier = Modifier.fillMaxWidth()
             )
         }

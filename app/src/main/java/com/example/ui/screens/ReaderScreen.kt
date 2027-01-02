@@ -2,7 +2,7 @@ package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -1437,24 +1437,45 @@ fun ReaderScreen(
             progress = readProgress
         )
 
+        val reduceMotion = LocalReduceMotion.current
+        val readerHaptics = rememberIosHaptic()
+        val pillEnter = if (reduceMotion) {
+            fadeIn(tween(MotionTokens.REDUCED_MS))
+        } else {
+            fadeIn(MotionTokens.iosSpring())
+        }
+        val pillExit = if (reduceMotion) {
+            fadeOut(tween(MotionTokens.REDUCED_MS))
+        } else {
+            fadeOut(tween(MotionTokens.INSTANT_MS))
+        }
+
         // Floating auto-scroll active pill (tap to pause)
         AnimatedVisibility(
             visible = isAutoScrolling && !controlsVisible,
-            enter = fadeIn(spring()),
-            exit = fadeOut(spring()),
+            enter = pillEnter,
+            exit = pillExit,
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .windowInsetsPadding(WindowInsets.statusBars)
                 .padding(top = 14.dp)
         ) {
+            val autoScrollPillInteraction = remember { MutableInteractionSource() }
             Surface(
                 shape = RoundedCornerShape(50.dp),
                 color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.94f),
                 shadowElevation = 6.dp,
                 modifier = Modifier
                     .heightIn(min = 48.dp)
+                    .pressScale(autoScrollPillInteraction, pressedScale = 0.94f)
                     .clip(RoundedCornerShape(50.dp))
-                    .clickable { isAutoScrolling = false }
+                    .clickable(
+                        interactionSource = autoScrollPillInteraction,
+                        indication = androidx.compose.foundation.LocalIndication.current
+                    ) {
+                        readerHaptics.tick()
+                        isAutoScrolling = false
+                    }
                     .testTag("reader_autoscroll_active_pill")
             ) {
                 Row(
@@ -1484,21 +1505,27 @@ fun ReaderScreen(
         // Floating zoom indicator/reset pill while zoomed in
         AnimatedVisibility(
             visible = zoomScale > 1.05f && !controlsVisible && !isAutoScrolling,
-            enter = fadeIn(spring()),
-            exit = fadeOut(spring()),
+            enter = pillEnter,
+            exit = pillExit,
             modifier = Modifier
                 .align(Alignment.TopStart)
                 .windowInsetsPadding(WindowInsets.statusBars)
                 .padding(14.dp)
         ) {
+            val zoomPillInteraction = remember { MutableInteractionSource() }
             Surface(
                 shape = RoundedCornerShape(50.dp),
                 color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.92f),
                 shadowElevation = 4.dp,
                 modifier = Modifier
                     .heightIn(min = 48.dp)
+                    .pressScale(zoomPillInteraction, pressedScale = 0.94f)
                     .clip(RoundedCornerShape(50.dp))
-                    .clickable {
+                    .clickable(
+                        interactionSource = zoomPillInteraction,
+                        indication = androidx.compose.foundation.LocalIndication.current
+                    ) {
+                        readerHaptics.tick()
                         zoomScale = 1f
                         panX = 0f
                     }
@@ -1527,21 +1554,27 @@ fun ReaderScreen(
         // Subtle always-discoverable top-right pill when floating controls are hidden
         AnimatedVisibility(
             visible = !controlsVisible,
-            enter = fadeIn(spring()),
-            exit = fadeOut(spring()),
+            enter = pillEnter,
+            exit = pillExit,
             modifier = Modifier
                 .align(Alignment.TopEnd)
                 .windowInsetsPadding(WindowInsets.statusBars)
                 .padding(14.dp)
         ) {
+            val showControlsInteraction = remember { MutableInteractionSource() }
             Surface(
                 shape = RoundedCornerShape(50.dp),
                 color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
                 shadowElevation = 4.dp,
                 modifier = Modifier
                     .heightIn(min = 48.dp)
+                    .pressScale(showControlsInteraction, pressedScale = 0.94f)
                     .clip(RoundedCornerShape(50.dp))
-                    .clickable {
+                    .clickable(
+                        interactionSource = showControlsInteraction,
+                        indication = androidx.compose.foundation.LocalIndication.current
+                    ) {
+                        readerHaptics.tick()
                         isAutoScrolling = false
                         controlsVisible = true
                     }
@@ -1568,8 +1601,6 @@ fun ReaderScreen(
         }
 
         // Floating Top Capsule
-        val reduceMotion = LocalReduceMotion.current
-        val readerHaptics = rememberIosHaptic()
         val readerBackInteraction = remember { MutableInteractionSource() }
         val readerBookmarkInteraction = remember { MutableInteractionSource() }
         AnimatedVisibility(

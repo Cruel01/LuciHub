@@ -1,9 +1,13 @@
 package com.example.ui.components
 
 import android.content.Context
+import android.database.ContentObserver
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
@@ -21,11 +25,13 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.interaction.InteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.graphics.graphicsLayer
@@ -34,6 +40,9 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.delay
 
 /**
@@ -49,6 +58,55 @@ fun isSystemReduceMotionEnabled(context: Context): Boolean = runCatching {
         1.0f
     ) == 0f
 }.getOrDefault(false)
+
+/**
+ * Tracks system ANIMATOR_DURATION_SCALE == 0f using lifecycle ON_RESUME refresh
+ * and a ContentObserver cleaned up on dispose. Drives only LocalReduceMotion state
+ * without introducing a second Compose animation duration scaler.
+ */
+@Composable
+fun rememberSystemReduceMotion(context: Context): Boolean {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val appContext = remember(context) { context.applicationContext ?: context }
+    var reduceMotion by remember(appContext) {
+        mutableStateOf(isSystemReduceMotionEnabled(appContext))
+    }
+
+    DisposableEffect(appContext, lifecycleOwner) {
+        val resolver = appContext.contentResolver
+        val refresh: () -> Unit = {
+            val latest = isSystemReduceMotionEnabled(appContext)
+            if (latest != reduceMotion) {
+                reduceMotion = latest
+            }
+        }
+        val uri = runCatching {
+            Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE)
+        }.getOrNull()
+        val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) {
+                refresh()
+            }
+        }
+        if (uri != null) {
+            runCatching { resolver.registerContentObserver(uri, false, observer) }
+        }
+        val lifecycleObserver = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                refresh()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(lifecycleObserver)
+        refresh()
+
+        onDispose {
+            runCatching { resolver.unregisterContentObserver(observer) }
+            lifecycleOwner.lifecycle.removeObserver(lifecycleObserver)
+        }
+    }
+
+    return reduceMotion
+}
 
 /**
  * Centralized, lightweight iOS-inspired motion tokens for LuciHub.
@@ -92,6 +150,17 @@ object MotionTokens {
     fun <T> popSpring() = iosPopSpring<T>()
 
     fun <T> adaptiveSpring(reduceMotion: Boolean) = if (reduceMotion) snap<T>() else iosSpring<T>()
+
+    fun progressAnimationSpec(reduceMotion: Boolean): AnimationSpec<Float> =
+        if (reduceMotion) snap() else tween(durationMillis = QUICK_MS, easing = FastOutSlowInEasing)
+
+    fun statusFadeTransition(reduceMotion: Boolean): ContentTransform =
+        if (reduceMotion) {
+            fadeIn(tween(REDUCED_MS)) togetherWith fadeOut(tween(REDUCED_MS))
+        } else {
+            fadeIn(tween(INSTANT_MS, easing = FastOutSlowInEasing)) togetherWith
+                fadeOut(tween(INSTANT_MS, easing = FastOutSlowInEasing))
+        }
 
     fun tabTransition(forward: Boolean, reduceMotion: Boolean = false): ContentTransform {
         if (reduceMotion) {

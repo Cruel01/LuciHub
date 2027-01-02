@@ -2,6 +2,8 @@ package com.example.ui.screens
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -138,6 +140,7 @@ import com.example.ui.components.DeleteAllReadingsDialog
 import com.example.ui.components.EditorialTitleText
 import com.example.ui.components.FloatingTopBarSurface
 import com.example.ui.components.GlobeLanguageButton
+import com.example.ui.components.LocalReduceMotion
 import com.example.ui.components.ManhwaCoverImage
 import com.example.ui.components.MotionTokens
 import com.example.ui.components.ReloadExistingDialog
@@ -404,12 +407,17 @@ fun ExplorerScreen(
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 state.preferences.recentSearches.forEach { term ->
+                                    val recentInteraction = remember { MutableInteractionSource() }
                                     Surface(
                                         shape = RoundedCornerShape(50.dp),
                                         color = MaterialTheme.colorScheme.surfaceVariant,
                                         modifier = Modifier
+                                            .pressScale(recentInteraction, pressedScale = 0.95f)
                                             .clip(RoundedCornerShape(50.dp))
-                                            .clickable {
+                                            .clickable(
+                                                interactionSource = recentInteraction,
+                                                indication = LocalIndication.current
+                                            ) {
                                                 hideKeyboardAndFocus()
                                                 onSearchChange(term)
                                                 onTriggerSmartSearch(term)
@@ -474,8 +482,10 @@ fun ExplorerScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             items(CanonicalGenres.QUICK_DISCOVERY_THEMES) { theme ->
+                                val themeInteraction = remember { MutableInteractionSource() }
                                 FilterChip(
                                     selected = false,
+                                    interactionSource = themeInteraction,
                                     onClick = {
                                         hideKeyboardAndFocus()
                                         onSearchChange(theme)
@@ -487,7 +497,9 @@ fun ExplorerScreen(
                                         containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
                                         labelColor = MaterialTheme.colorScheme.onPrimaryContainer
                                     ),
-                                    modifier = Modifier.testTag("explorer_theme_${theme.lowercase()}")
+                                    modifier = Modifier
+                                        .pressScale(themeInteraction, pressedScale = 0.95f)
+                                        .testTag("explorer_theme_${theme.lowercase()}")
                                 )
                             }
                         }
@@ -918,12 +930,15 @@ fun ExplorerScreen(
                                 textAlign = TextAlign.Center
                             )
                             if (hasActiveSearchQuery) {
+                                val smartSearchInteraction = remember { MutableInteractionSource() }
                                 Button(
                                     onClick = { onTriggerSmartSearch(state.searchQuery) },
                                     enabled = !state.isSearchingGlobal,
+                                    interactionSource = smartSearchInteraction,
                                     shape = RoundedCornerShape(50.dp),
                                     modifier = Modifier
                                         .height(50.dp)
+                                        .pressScale(smartSearchInteraction, pressedScale = 0.96f)
                                         .testTag("smart_search_global_button")
                                 ) {
                                     if (state.isSearchingGlobal) {
@@ -1681,6 +1696,7 @@ private fun ExplorerManhwaRow(
 ) {
     val srcName = item.sourceNames.firstOrNull() ?: "Manual"
     val g = LuciHubTheme.gradients
+    val rowInteraction = remember { MutableInteractionSource() }
     Surface(
         shape = RoundedCornerShape(22.dp),
         color = Color.Transparent,
@@ -1688,9 +1704,13 @@ private fun ExplorerManhwaRow(
         border = BorderStroke(1.dp, g.cardBorder),
         modifier = modifier
             .fillMaxWidth()
+            .pressScale(rowInteraction, pressedScale = 0.975f)
             .clip(RoundedCornerShape(22.dp))
             .background(g.cardSurface, RoundedCornerShape(22.dp))
-            .clickable { onOpen() }
+            .clickable(
+                interactionSource = rowInteraction,
+                indication = LocalIndication.current
+            ) { onOpen() }
             .testTag("explorer_row_${item.id}")
     ) {
         Row(
@@ -2968,19 +2988,37 @@ private fun SmartSearchPerSiteStatusRow(
             }
             val unitSuffix = if (isEn) "s" else "d"
             val durationSuffix = if (st.durationMs >= 1000L) " ${(st.durationMs / 100) / 10.0}$unitSuffix" else ""
+            val reduceMotion = LocalReduceMotion.current
+            val colorSpec = if (reduceMotion) snap<Color>() else tween<Color>(MotionTokens.INSTANT_MS)
+            val animContainer by animateColorAsState(
+                targetValue = containerColor,
+                animationSpec = colorSpec,
+                label = "smartSearchStatusBg_${st.sourceId}"
+            )
+            val animContent by animateColorAsState(
+                targetValue = contentColor,
+                animationSpec = colorSpec,
+                label = "smartSearchStatusFg_${st.sourceId}"
+            )
             Surface(
                 shape = RoundedCornerShape(50.dp),
-                color = containerColor,
+                color = animContainer,
                 modifier = Modifier.testTag("smart_search_source_status_${st.sourceId}")
             ) {
-                Text(
-                    text = "$labelText$durationSuffix",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = contentColor,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                )
+                AnimatedContent(
+                    targetState = "$labelText$durationSuffix",
+                    transitionSpec = { MotionTokens.statusFadeTransition(reduceMotion) },
+                    label = "smartSearchStatusText_${st.sourceId}"
+                ) { rendered ->
+                    Text(
+                        text = rendered,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = animContent,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                    )
+                }
             }
         }
     }

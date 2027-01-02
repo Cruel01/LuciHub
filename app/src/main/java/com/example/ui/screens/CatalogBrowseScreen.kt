@@ -1,9 +1,15 @@
 package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import com.example.ui.theme.LuciHubTheme
 import com.example.ui.theme.luciHubScreenBackground
 import androidx.compose.foundation.layout.Arrangement
@@ -96,8 +102,12 @@ import com.example.data.model.CanonicalGenres
 import com.example.data.model.ManhwaStatus
 import com.example.ui.components.EditorialTitleText
 import com.example.ui.components.FloatingTopBarSurface
+import com.example.ui.components.LocalReduceMotion
 import com.example.ui.components.ManhwaCoverImage
+import com.example.ui.components.MotionTokens
 import com.example.ui.components.SourceBadgePill
+import com.example.ui.components.pressScale
+import com.example.ui.components.rememberIosHaptic
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -115,6 +125,8 @@ fun CatalogBrowseScreen(
 
     val strings = LocalAppStrings.current
     val isEn = strings.langCode == "en"
+    val reduceMotion = LocalReduceMotion.current
+    val haptics = rememberIosHaptic()
     val filter = browseState.filter
     val browseKeyboardController = LocalSoftwareKeyboardController.current
     val browseFocusManager = LocalFocusManager.current
@@ -234,15 +246,19 @@ fun CatalogBrowseScreen(
                                     .weight(1f)
                                     .testTag("browse_search_input")
                             )
+                            val searchBtnInteraction = remember { MutableInteractionSource() }
                             Button(
                                 onClick = {
+                                    haptics.tick()
                                     browseFocusManager.clearFocus()
                                     browseKeyboardController?.hide()
                                     onUpdateFilter(filter.copy(query = queryDraft.trim()))
                                 },
+                                interactionSource = searchBtnInteraction,
                                 shape = RoundedCornerShape(50.dp),
                                 modifier = Modifier
                                     .heightIn(min = 48.dp)
+                                    .pressScale(searchBtnInteraction, pressedScale = 0.95f)
                                     .testTag("browse_search_button")
                             ) {
                                 Text(if (isEn) "Go" else "Cari")
@@ -256,33 +272,41 @@ fun CatalogBrowseScreen(
                         ) {
                             item {
                                 val allSelected = filter.selectedSourceIds == null
+                                val allChipInteraction = remember { MutableInteractionSource() }
                                 FilterChip(
                                     selected = allSelected,
                                     onClick = {
+                                        haptics.tick()
                                         val nextIds: Set<String>? = if (allSelected) emptySet() else null
                                         onUpdateFilter(filter.copy(selectedSourceIds = nextIds))
                                     },
+                                    interactionSource = allChipInteraction,
                                     label = { Text(if (isEn) "All Sites" else "Semua Situs") },
                                     shape = RoundedCornerShape(50.dp),
                                     modifier = Modifier
                                         .heightIn(min = 48.dp)
+                                        .pressScale(allChipInteraction, pressedScale = 0.95f)
                                         .testTag("browse_source_all_chip")
                                 )
                             }
                             items(browseState.availableSources, key = { it.id }) { src ->
                                 val isSelected = filter.selectedSourceIds == null || src.id in filter.selectedSourceIds
+                                val srcChipInteraction = remember { MutableInteractionSource() }
                                 FilterChip(
                                     selected = isSelected,
                                     onClick = {
+                                        haptics.tick()
                                         val base = filter.selectedSourceIds
                                             ?: browseState.availableSources.map { it.id }.toSet()
                                         val next = if (src.id in base) base - src.id else base + src.id
                                         onUpdateFilter(filter.copy(selectedSourceIds = next))
                                     },
+                                    interactionSource = srcChipInteraction,
                                     label = { Text(src.name.removeSuffix(" API")) },
                                     shape = RoundedCornerShape(50.dp),
                                     modifier = Modifier
                                         .heightIn(min = 48.dp)
+                                        .pressScale(srcChipInteraction, pressedScale = 0.95f)
                                         .testTag("browse_source_chip_${src.id}")
                                 )
                             }
@@ -303,30 +327,48 @@ fun CatalogBrowseScreen(
                                 }
                                 items(categories, key = { it.name }) { cat ->
                                     val supported = supportedCategories.isEmpty() || cat in supportedCategories
+                                    val catInteraction = remember { MutableInteractionSource() }
                                     FilterChip(
                                         selected = filter.category == cat,
                                         enabled = supported,
-                                        onClick = { onUpdateFilter(filter.copy(category = cat)) },
+                                        onClick = {
+                                            haptics.tick()
+                                            onUpdateFilter(filter.copy(category = cat))
+                                        },
+                                        interactionSource = catInteraction,
                                         label = { Text(if (isEn) cat.labelEn else cat.labelId) },
                                         shape = RoundedCornerShape(50.dp),
                                         modifier = Modifier
                                             .heightIn(min = 48.dp)
+                                            .pressScale(catInteraction, pressedScale = 0.95f)
                                             .testTag("browse_category_${cat.name}")
                                     )
                                 }
                             }
                             val activeFilterCount = filter.genres.size + if (filter.status != null) 1 else 0
+                            val filterBtnInteraction = remember { MutableInteractionSource() }
                             OutlinedButton(
-                                onClick = { showFilterSheet = true },
+                                onClick = {
+                                    haptics.tick()
+                                    showFilterSheet = true
+                                },
+                                interactionSource = filterBtnInteraction,
                                 shape = RoundedCornerShape(50.dp),
                                 contentPadding = PaddingValues(horizontal = 12.dp),
                                 modifier = Modifier
                                     .heightIn(min = 48.dp)
+                                    .pressScale(filterBtnInteraction, pressedScale = 0.95f)
                                     .testTag("browse_open_filters_button")
                             ) {
                                 Icon(Icons.Rounded.FilterList, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(4.dp))
-                                Text(if (activeFilterCount > 0) "Filter ($activeFilterCount)" else "Filter")
+                                AnimatedContent(
+                                    targetState = if (activeFilterCount > 0) "Filter ($activeFilterCount)" else "Filter",
+                                    transitionSpec = { MotionTokens.statusFadeTransition(reduceMotion) },
+                                    label = "browseFilterCount"
+                                ) { label ->
+                                    Text(label)
+                                }
                             }
                         }
 
@@ -416,7 +458,12 @@ fun CatalogBrowseScreen(
                         BrowseWorkCard(
                             group = group,
                             isEn = isEn,
-                            onClick = { selectedGroup = group }
+                            onClick = { selectedGroup = group },
+                            modifier = Modifier.animateItem(
+                                fadeInSpec = if (reduceMotion) null else tween(MotionTokens.INSTANT_MS),
+                                placementSpec = if (reduceMotion) null else MotionTokens.iosSpring(),
+                                fadeOutSpec = if (reduceMotion) null else tween(MotionTokens.INSTANT_MS)
+                            )
                         )
                     }
                     if (browseState.isLoadingMore || hasAnyMoreCursor) {
@@ -460,9 +507,13 @@ fun CatalogBrowseScreen(
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                         modifier = Modifier.weight(1f)
                     ) {
+                        val backInteraction = remember { MutableInteractionSource() }
                         IconButton(
                             onClick = onBack,
-                            modifier = Modifier.testTag("browse_back_button")
+                            interactionSource = backInteraction,
+                            modifier = Modifier
+                                .pressScale(backInteraction, pressedScale = 0.9f)
+                                .testTag("browse_back_button")
                         ) {
                             Icon(
                                 Icons.AutoMirrored.Rounded.ArrowBack,
@@ -473,9 +524,16 @@ fun CatalogBrowseScreen(
                             primary = if (isEn) "Browse Catalog" else "Jelajah Katalog"
                         )
                     }
+                    val refreshInteraction = remember { MutableInteractionSource() }
                     IconButton(
-                        onClick = onRefresh,
-                        modifier = Modifier.testTag("browse_refresh_button")
+                        onClick = {
+                            haptics.tick()
+                            onRefresh()
+                        },
+                        interactionSource = refreshInteraction,
+                        modifier = Modifier
+                            .pressScale(refreshInteraction, pressedScale = 0.9f)
+                            .testTag("browse_refresh_button")
                     ) {
                         Icon(
                             Icons.Rounded.Refresh,
@@ -617,6 +675,8 @@ private fun BrowseSourceStatusStrip(
     isEn: Boolean,
     onRetrySource: (String) -> Unit
 ) {
+    val reduceMotion = LocalReduceMotion.current
+    val colorSpec = if (reduceMotion) snap<Color>() else tween<Color>(MotionTokens.INSTANT_MS)
     LazyRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         modifier = Modifier.fillMaxWidth()
@@ -636,15 +696,28 @@ private fun BrowseSourceStatusStrip(
                 BrowseSourceStatus.UNSUPPORTED -> (if (isEn) "Unavailable" else "Tidak tersedia") to false
                 BrowseSourceStatus.IDLE -> "" to false
             }
+            val bgColor by animateColorAsState(
+                targetValue = if (isError) MaterialTheme.colorScheme.errorContainer
+                else MaterialTheme.colorScheme.surfaceVariant,
+                animationSpec = colorSpec,
+                label = "browseStatusBg_${st.sourceId}"
+            )
+            val borderColor by animateColorAsState(
+                targetValue = if (isError) MaterialTheme.colorScheme.error.copy(alpha = 0.4f)
+                else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f),
+                animationSpec = colorSpec,
+                label = "browseStatusBorder_${st.sourceId}"
+            )
+            val textColor by animateColorAsState(
+                targetValue = if (isError) MaterialTheme.colorScheme.onErrorContainer
+                else MaterialTheme.colorScheme.onSurfaceVariant,
+                animationSpec = colorSpec,
+                label = "browseStatusText_${st.sourceId}"
+            )
             Surface(
                 shape = RoundedCornerShape(50.dp),
-                color = if (isError) MaterialTheme.colorScheme.errorContainer
-                else MaterialTheme.colorScheme.surfaceVariant,
-                border = BorderStroke(
-                    1.dp,
-                    if (isError) MaterialTheme.colorScheme.error.copy(alpha = 0.4f)
-                    else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
-                ),
+                color = bgColor,
+                border = BorderStroke(1.dp, borderColor),
                 modifier = Modifier.testTag("browse_source_status_${st.sourceId}")
             ) {
                 Row(
@@ -657,22 +730,35 @@ private fun BrowseSourceStatusStrip(
                         bottom = 4.dp
                     )
                 ) {
-                    if (st.status == BrowseSourceStatus.LOADING) {
-                        CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 1.5.dp)
+                    AnimatedContent(
+                        targetState = Pair(st.status == BrowseSourceStatus.LOADING, "$shortName · $statusLabel"),
+                        transitionSpec = { MotionTokens.statusFadeTransition(reduceMotion) },
+                        label = "browseStatusLabel_${st.sourceId}"
+                    ) { (loading, label) ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            if (loading) {
+                                CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 1.5.dp)
+                            }
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = textColor,
+                                maxLines = 1
+                            )
+                        }
                     }
-                    Text(
-                        text = "$shortName · $statusLabel",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (isError) MaterialTheme.colorScheme.onErrorContainer
-                        else MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1
-                    )
                     if (isError) {
+                        val retryInteraction = remember { MutableInteractionSource() }
                         TextButton(
                             onClick = { onRetrySource(st.sourceId) },
+                            interactionSource = retryInteraction,
                             contentPadding = PaddingValues(horizontal = 8.dp),
                             modifier = Modifier
                                 .heightIn(min = 48.dp)
+                                .pressScale(retryInteraction, pressedScale = 0.94f)
                                 .testTag("browse_retry_source_${st.sourceId}")
                         ) {
                             Text(
@@ -692,20 +778,27 @@ private fun BrowseSourceStatusStrip(
 private fun BrowseWorkCard(
     group: CatalogWorkGroup,
     isEn: Boolean,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val firstSourceName = group.variants.firstOrNull()?.sourceName.orEmpty()
     val multiSourceCount = group.variants.size
     val g = LuciHubTheme.gradients
+    val cardInteraction = remember { MutableInteractionSource() }
     Surface(
         shape = RoundedCornerShape(18.dp),
         color = Color.Transparent,
         contentColor = MaterialTheme.colorScheme.onSurface,
         border = BorderStroke(1.dp, g.cardBorder),
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
+            .pressScale(cardInteraction, pressedScale = 0.965f)
             .background(g.cardSurface, RoundedCornerShape(18.dp))
-            .clickable(onClick = onClick)
+            .clickable(
+                interactionSource = cardInteraction,
+                indication = LocalIndication.current,
+                onClick = onClick
+            )
             .testTag("browse_work_card_${group.groupKey}")
     ) {
         Column {
@@ -923,9 +1016,11 @@ private fun BrowseDetailSheet(
                 group.variants.forEach { variant ->
                     val active = variant.sourceId == selectedVariant.sourceId &&
                         variant.canonicalUrl == selectedVariant.canonicalUrl
+                    val chipInteraction = remember { MutableInteractionSource() }
                     FilterChip(
                         selected = active,
                         onClick = { selectedVariant = variant },
+                        interactionSource = chipInteraction,
                         label = {
                             val chSuffix = variant.latestChapter.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
                             Text("${variant.sourceName.removeSuffix(" API")}$chSuffix")
@@ -933,6 +1028,7 @@ private fun BrowseDetailSheet(
                         shape = RoundedCornerShape(50.dp),
                         modifier = Modifier
                             .heightIn(min = 48.dp)
+                            .pressScale(chipInteraction, pressedScale = 0.95f)
                             .testTag("browse_variant_chip_${variant.sourceId}")
                     )
                 }
@@ -952,13 +1048,17 @@ private fun BrowseDetailSheet(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
+                val saveInteraction = remember { MutableInteractionSource() }
+                val readInteraction = remember { MutableInteractionSource() }
                 OutlinedButton(
                     onClick = { onSave(selectedVariant) },
                     enabled = !isSaving,
+                    interactionSource = saveInteraction,
                     shape = RoundedCornerShape(50.dp),
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 48.dp)
+                        .pressScale(saveInteraction, pressedScale = 0.96f)
                         .testTag("browse_save_to_library_button")
                 ) {
                     if (isSaving) {
@@ -972,10 +1072,12 @@ private fun BrowseDetailSheet(
                 Button(
                     onClick = { onRead(selectedVariant) },
                     enabled = !isSaving,
+                    interactionSource = readInteraction,
                     shape = RoundedCornerShape(50.dp),
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 48.dp)
+                        .pressScale(readInteraction, pressedScale = 0.96f)
                         .testTag("browse_read_variant_button")
                 ) {
                     Icon(Icons.AutoMirrored.Rounded.MenuBook, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -1030,10 +1132,14 @@ private fun BrowseEmptyMessageCard(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center
             )
+            val actionInteraction = remember { MutableInteractionSource() }
             Button(
                 onClick = onAction,
+                interactionSource = actionInteraction,
                 shape = RoundedCornerShape(50.dp),
-                modifier = Modifier.heightIn(min = 48.dp)
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .pressScale(actionInteraction, pressedScale = 0.95f)
             ) {
                 Text(actionLabel)
             }
