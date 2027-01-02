@@ -337,7 +337,8 @@ jobs:
             - **Status Signing:** ${{ steps.signing.outputs.signing_mode }}
             - **Fingerprint SHA-1:** `${{ steps.apk_meta.outputs.sha1 }}`
             - **Fingerprint SHA-256:** `${{ steps.apk_meta.outputs.sha256 }}`
-            - **Catatan Update:** ${{ steps.signing.outputs.is_persistent == 'true' && 'Ditandatangani keystore tetap; aman dipasang langsung sebagai pembaruan.' || 'Jika muncul pesan paket bentrok saat update, uninstall versi lama sekali atau atur GitHub Secret RELEASE_KEYSTORE_BASE64 agar rilis berikutnya memakai kunci tetap.' }}
+            - **Catatan Update:** ${{ steps.signing.outputs.is_persistent == 'true' && 'Ditandatangani keystore tetap; aman dipasang langsung sebagai pembaruan (pastikan versionCode lebih tinggi).' || 'PERINGATAN: Ditandatangani debug key fallback (prerelease). Jangan dipakai sebagai update stabil. Atur RELEASE_KEYSTORE_BASE64 agar rilis berikutnya memakai kunci tetap.' }}
           files: LuciHub-${{ steps.meta.outputs.tag }}.apk
           generate_release_notes: true
-          make_latest: true
+          prerelease: ${{ steps.signing.outputs.is_persistent != 'true' }}
+          make_latest: ${{ steps.signing.outputs.is_persistent == 'true' }}

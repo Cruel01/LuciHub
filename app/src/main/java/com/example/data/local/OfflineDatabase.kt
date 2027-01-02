@@ -808,7 +808,7 @@ interface WaveStagingDao {
         SourceCandidateStateEntity::class
     ],
     version = 12,
-    exportSchema = false
+    exportSchema = true
 )
 abstract class HalamanDatabase : RoomDatabase() {
     abstract fun offlineDao(): OfflineDao
@@ -1101,6 +1101,21 @@ abstract class HalamanDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Flushes committed SQLite WAL frames into the main database file so Auto Backup
+         * and device-transfer snapshots include all committed transactions safely.
+         */
+        fun checkpointWalTruncate(db: HalamanDatabase) {
+            runCatching {
+                db.openHelper.writableDatabase.query("PRAGMA wal_checkpoint(TRUNCATE)").use { c ->
+                    while (c.moveToNext()) { /* drain checkpoint result row */ }
+                }
+            }
+        }
+
+        // Supported non-destructive upgrade path: v3 -> v12 (MIGRATION_3_4 .. MIGRATION_11_12).
+        // Legacy v1/v2 schemas are absent from this repository snapshot; no speculative SQL is added.
+        // Destructive migration fallback is intentionally disabled to protect user data.
         fun getInstance(context: Context): HalamanDatabase =
             INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -1118,7 +1133,6 @@ abstract class HalamanDatabase : RoomDatabase() {
                     MIGRATION_10_11,
                     MIGRATION_11_12
                 )
-                    .fallbackToDestructiveMigration(true)
                     .build()
                     .also { INSTANCE = it }
             }

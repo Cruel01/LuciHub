@@ -5,6 +5,8 @@ import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.core.localizedErrorMessage
+import com.example.core.suspendRunCatching
 import com.example.data.local.LocalResumeEntity
 import com.example.data.local.OfflineChapterEntity
 import com.example.data.model.AdapterType
@@ -288,19 +290,31 @@ class HalamanViewModel(
     private val isEn: Boolean
         get() = !uiState.value.preferences.appLanguage.equals("id", ignoreCase = true)
 
+    private fun userError(
+        error: Throwable?,
+        fallbackEn: String,
+        fallbackId: String,
+        langCode: String = uiState.value.preferences.appLanguage
+    ): String? = localizedErrorMessage(
+        error = error,
+        langCode = langCode,
+        fallbackEn = fallbackEn,
+        fallbackId = fallbackId
+    )
+
     private fun <T> FlowSafe(flow: kotlinx.coroutines.flow.Flow<T>, fallback: T): kotlinx.coroutines.flow.Flow<T> =
         flow.catch { error ->
             val fsErr = generateSequence(error) { it.cause }
                 .filterIsInstance<FirebaseFirestoreException>()
                 .firstOrNull()
             if (fsErr == null && error is CancellationException) throw error
-            val msg = (fsErr ?: error).message ?: if (isGuest) {
-                if (isEn) "Failed to load local data." else "Gagal memuat data lokal."
-            } else {
-                if (isEn) "Failed to load cloud data." else "Gagal memuat data cloud."
-            }
-            Log.e(TAG, "Stream error: $msg", error)
-            _dataError.value = msg
+            val friendly = userError(
+                error = fsErr ?: error,
+                fallbackEn = if (isGuest) "Failed to load local data." else "Failed to load cloud data.",
+                fallbackId = if (isGuest) "Gagal memuat data lokal." else "Gagal memuat data cloud."
+            )
+            Log.e(TAG, "Stream error: ${(fsErr ?: error).message}", error)
+            if (friendly != null) _dataError.value = friendly
             emit(fallback)
         }
 
@@ -465,12 +479,18 @@ class HalamanViewModel(
         viewModelScope.launch {
             val res = repository.ensureUserInitialized()
             if (res.isFailure) {
-                _dataError.value = res.exceptionOrNull()?.localizedMessage
+                val err = res.exceptionOrNull()
+                Log.w(TAG, "ensureUserInitialized failed: ${err?.message}")
+                _dataError.value = userError(
+                    error = err,
+                    fallbackEn = "Failed to initialize account.",
+                    fallbackId = "Gagal menyiapkan akun."
+                )
             } else {
                 val currentSources = repository.observeSources(uid).first()
                 repository.ensureDefaultSourcesPresent(currentSources)
                 val curated = curatedBuiltInSources(repository.observeSources(uid).first())
-                val freshPrefs = runCatching { prefsRepository.preferencesFlow.first() }.getOrNull()
+                val freshPrefs = suspendRunCatching { prefsRepository.preferencesFlow.first() }.getOrNull()
                 if (freshPrefs != null) {
                     val onlyEnabled = curated.filter { it.enabled }
                     val targetActiveId = if (
@@ -655,10 +675,12 @@ class HalamanViewModel(
                 }
                 _messages.tryEmit(msg)
             }.onFailure { err ->
-                val isEn = uiState.value.preferences.appLanguage == "en"
-                _messages.tryEmit(
-                    err.localizedMessage ?: if (isEn) "Failed to import backup file." else "Gagal mengimpor file cadangan."
-                )
+                Log.w(TAG, "Backup import failed: ${err.message}")
+                userError(
+                    error = err,
+                    fallbackEn = "Failed to import backup file.",
+                    fallbackId = "Gagal mengimpor file cadangan."
+                )?.let { _messages.tryEmit(it) }
             }
         }
     }
@@ -674,10 +696,12 @@ class HalamanViewModel(
                     )
                 }
                 .onFailure { err ->
-                    val isEn = uiState.value.preferences.appLanguage == "en"
-                    _messages.tryEmit(
-                        err.localizedMessage ?: if (isEn) "Cloud sync failed." else "Sinkronisasi cloud gagal."
-                    )
+                    Log.w(TAG, "Cloud sync failed: ${err.message}")
+                    userError(
+                        error = err,
+                        fallbackEn = "Cloud sync failed.",
+                        fallbackId = "Sinkronisasi cloud gagal."
+                    )?.let { _messages.tryEmit(it) }
                 }
         }
     }
@@ -772,8 +796,13 @@ class HalamanViewModel(
                     if (!silentIfCurrent) _messages.tryEmit(msg)
                 }
             }.onFailure { err ->
-                val msg = err.localizedMessage ?: if (isEn) "Failed to check for updates." else "Gagal memeriksa pembaruan."
-                if (!silentIfCurrent) {
+                Log.w(TAG, "Update check failed: ${err.message}")
+                val msg = userError(
+                    error = err,
+                    fallbackEn = "Failed to check for updates.",
+                    fallbackId = "Gagal memeriksa pembaruan."
+                )
+                if (!silentIfCurrent && msg != null) {
                     _updateStatusMessage.value = msg
                     _messages.tryEmit(msg)
                 }
@@ -800,8 +829,9 @@ class HalamanViewModel(
                         if (isEn) "Source updated." else "Sumber diperbarui."
                     }
                 )
-            }.onFailure {
-                _messages.tryEmit(it.localizedMessage ?: if (isEn) "Failed to save source." else "Gagal menyimpan sumber.")
+            }.onFailure { err ->
+                Log.w(TAG, "Save source failed: ${err.message}")
+                userError(err, "Failed to save source.", "Gagal menyimpan sumber.")?.let { _messages.tryEmit(it) }
             }
         }
     }
@@ -832,7 +862,10 @@ class HalamanViewModel(
         viewModelScope.launch {
             repository.deleteSource(sourceId)
                 .onSuccess { _messages.tryEmit(if (isEn) "Source deleted." else "Sumber dihapus.") }
-                .onFailure { _messages.tryEmit(it.localizedMessage ?: if (isEn) "Failed to delete source." else "Gagal menghapus sumber.") }
+                .onFailure { err ->
+                    Log.w(TAG, "Delete source failed: ${err.message}")
+                    userError(err, "Failed to delete source.", "Gagal menghapus sumber.")?.let { _messages.tryEmit(it) }
+                }
         }
     }
 
@@ -865,8 +898,9 @@ class HalamanViewModel(
                         if (isEn) "Manhwa updated." else "Manhwa diperbarui."
                     }
                 )
-            }.onFailure {
-                _messages.tryEmit(it.localizedMessage ?: if (isEn) "Failed to save manhwa." else "Gagal menyimpan manhwa.")
+            }.onFailure { err ->
+                Log.w(TAG, "Save manhwa failed: ${err.message}")
+                userError(err, "Failed to save manhwa.", "Gagal menyimpan manhwa.")?.let { _messages.tryEmit(it) }
             }
         }
     }
@@ -875,7 +909,10 @@ class HalamanViewModel(
         viewModelScope.launch {
             repository.deleteManhwa(manhwaId)
                 .onSuccess { _messages.tryEmit(if (isEn) "Manhwa removed from catalog." else "Manhwa dihapus dari katalog.") }
-                .onFailure { _messages.tryEmit(it.localizedMessage ?: if (isEn) "Failed to delete manhwa." else "Gagal menghapus manhwa.") }
+                .onFailure { err ->
+                    Log.w(TAG, "Delete manhwa failed: ${err.message}")
+                    userError(err, "Failed to delete manhwa.", "Gagal menghapus manhwa.")?.let { _messages.tryEmit(it) }
+                }
         }
     }
 
@@ -895,8 +932,9 @@ class HalamanViewModel(
                     repository.clearAllPendingCheckpoints()
                     _messages.tryEmit(if (isEn) "All readings deleted." else "Semua bacaan berhasil dihapus.")
                 }
-                .onFailure {
-                    _messages.tryEmit(it.localizedMessage ?: if (isEn) "Failed to delete all readings." else "Gagal menghapus semua bacaan.")
+                .onFailure { err ->
+                    Log.w(TAG, "Delete all readings failed: ${err.message}")
+                    userError(err, "Failed to delete all readings.", "Gagal menghapus semua bacaan.")?.let { _messages.tryEmit(it) }
                 }
         }
     }
@@ -913,8 +951,9 @@ class HalamanViewModel(
                         }
                     )
                 }
-                .onFailure {
-                    _messages.tryEmit(it.localizedMessage ?: if (isEn) "Failed to update favorite." else "Gagal memperbarui favorit.")
+                .onFailure { err ->
+                    Log.w(TAG, "Toggle favorite failed: ${err.message}")
+                    userError(err, "Failed to update favorite.", "Gagal memperbarui favorit.")?.let { _messages.tryEmit(it) }
                 }
         }
     }
@@ -932,8 +971,9 @@ class HalamanViewModel(
                     }
                     _messages.tryEmit(msg)
                 }
-                .onFailure {
-                    _messages.tryEmit(it.localizedMessage ?: if (isEn) "Failed to update reading status." else "Gagal memperbarui status baca.")
+                .onFailure { err ->
+                    Log.w(TAG, "Update status failed: ${err.message}")
+                    userError(err, "Failed to update reading status.", "Gagal memperbarui status baca.")?.let { _messages.tryEmit(it) }
                 }
         }
     }
@@ -942,7 +982,10 @@ class HalamanViewModel(
         viewModelScope.launch {
             repository.deleteBookmark(bookmarkId)
                 .onSuccess { _messages.tryEmit(if (isEn) "Bookmark deleted." else "Bookmark dihapus.") }
-                .onFailure { _messages.tryEmit(it.localizedMessage ?: if (isEn) "Failed to delete bookmark." else "Gagal menghapus bookmark.") }
+                .onFailure { err ->
+                    Log.w(TAG, "Delete bookmark failed: ${err.message}")
+                    userError(err, "Failed to delete bookmark.", "Gagal menghapus bookmark.")?.let { _messages.tryEmit(it) }
+                }
         }
     }
 
@@ -957,8 +1000,9 @@ class HalamanViewModel(
             val chosen = resolveSingleActiveSource(normalizedAll, sourceId) ?: return@launch
             prefsRepository.setActiveFetchSourceId(chosen.id)
             repository.setSingleActiveEnabledSource(chosen.id, normalizedAll)
-                .onFailure {
-                    _messages.tryEmit(it.localizedMessage ?: if (isEn) "Failed to save source status." else "Gagal menyimpan status sumber.")
+                .onFailure { err ->
+                    Log.w(TAG, "Save active source failed: ${err.message}")
+                    userError(err, "Failed to save source status.", "Gagal menyimpan status sumber.")?.let { _messages.tryEmit(it) }
                 }
             _pendingFetch.value?.let { req ->
                 requestFetchConfirmation(
@@ -966,7 +1010,7 @@ class HalamanViewModel(
                     targetGenre = req.targetGenre
                 )
             }
-            val freshPrefs = runCatching { prefsRepository.preferencesFlow.first() }
+            val freshPrefs = suspendRunCatching { prefsRepository.preferencesFlow.first() }
                 .getOrDefault(uiState.value.preferences)
             val isEn = freshPrefs.appLanguage == "en"
             val shortName = chosen.name.removeSuffix(" API")
@@ -987,7 +1031,7 @@ class HalamanViewModel(
     ) {
         if (_isSyncing.value) return
         viewModelScope.launch {
-            val freshPrefs = runCatching { prefsRepository.preferencesFlow.first() }
+            val freshPrefs = suspendRunCatching { prefsRepository.preferencesFlow.first() }
                 .getOrDefault(uiState.value.preferences)
             val normalizedAll = curatedBuiltInSources(uiState.value.sources)
             val activeSource = if (!selectedSourceIds.isNullOrEmpty() && selectedSourceIds.size > 1) {
@@ -1224,7 +1268,7 @@ class HalamanViewModel(
         viewModelScope.launch {
             try {
                 repository.ensureDefaultSourcesPresent(sessionSnapshot.sourcesSnapshot)
-                val freshPrefs = runCatching { prefsRepository.preferencesFlow.first() }
+                val freshPrefs = suspendRunCatching { prefsRepository.preferencesFlow.first() }
                     .getOrDefault(stateSnapshot.preferences)
                 val srcId = sessionSnapshot.activeSource.id
                 if (query.isBlank()) {
@@ -1401,10 +1445,12 @@ class HalamanViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _messages.tryEmit(
-                    if (isEn) "Refresh failed: ${e.localizedMessage ?: "check internet connection"}"
-                    else "Pembaruan gagal: ${e.localizedMessage ?: "periksa koneksi internet"}"
-                )
+                Log.w(TAG, "reloadSavedReadings failed: ${e.message}")
+                userError(
+                    error = e,
+                    fallbackEn = "Refresh failed. Check your internet connection.",
+                    fallbackId = "Pembaruan gagal. Periksa koneksi internet."
+                )?.let { _messages.tryEmit(it) }
             } finally {
                 _isSyncing.value = false
             }
@@ -1443,7 +1489,7 @@ class HalamanViewModel(
         smartSearchJob = viewModelScope.launch {
             var lastOutcome: SmartSearchOutcome? = null
             try {
-                runCatching { prefsRepository.addRecentSearch(clean) }
+                suspendRunCatching { prefsRepository.addRecentSearch(clean) }
                 repository.searchAcrossAllDefaultSourcesProgressive(
                     sources = sourcesSnapshot,
                     query = clean,
@@ -1478,11 +1524,14 @@ class HalamanViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                Log.w(TAG, "SmartSearch failed: ${e.message}")
                 if (searchGenerationId.get() == sessionId) {
-                    _messages.tryEmit(
-                        if (isEnSearch) "Search failed: ${e.localizedMessage ?: "network error"}"
-                        else "Pencarian gagal: ${e.localizedMessage ?: "error jaringan"}"
-                    )
+                    userError(
+                        error = e,
+                        fallbackEn = "Search failed. Check your connection and try again.",
+                        fallbackId = "Pencarian gagal. Periksa koneksi lalu coba lagi.",
+                        langCode = preferredLang
+                    )?.let { _messages.tryEmit(it) }
                 }
             } finally {
                 activeSearchGenerationId.compareAndSet(sessionId, 0L)
@@ -1647,9 +1696,8 @@ class HalamanViewModel(
                 )
                 onSaved(savedId)
             }.onFailure { err ->
-                _messages.tryEmit(
-                    err.localizedMessage ?: if (isEn) "Failed to save manhwa." else "Gagal menyimpan manhwa."
-                )
+                Log.w(TAG, "Save smart candidate failed: ${err.message}")
+                userError(err, "Failed to save manhwa.", "Gagal menyimpan manhwa.")?.let { _messages.tryEmit(it) }
             }
             _savingSmartCandidateId.value = null
         }
@@ -1734,9 +1782,8 @@ class HalamanViewModel(
                 )
                 onSaved(savedId)
             }.onFailure { err ->
-                _messages.tryEmit(
-                    err.localizedMessage ?: if (isEn) "Failed to save title from catalog." else "Gagal menyimpan judul dari katalog."
-                )
+                Log.w(TAG, "Save browse variant failed: ${err.message}")
+                userError(err, "Failed to save title from catalog.", "Gagal menyimpan judul dari katalog.")?.let { _messages.tryEmit(it) }
             }
             _browseSavingGroupKey.value = null
         }
@@ -1752,8 +1799,9 @@ class HalamanViewModel(
                 knownSources = uiState.value.sources
             )
             val draft = draftResult.getOrElse { err ->
-                val msg = err.localizedMessage ?: if (isEn) "Failed to read series link." else "Gagal membaca tautan seri."
-                _messages.tryEmit(msg)
+                Log.w(TAG, "Import series URL failed: ${err.message}")
+                val msg = userError(err, "Failed to read series link.", "Gagal membaca tautan seri.")
+                if (msg != null) _messages.tryEmit(msg)
                 onComplete(Result.failure(err))
                 return@launch
             }
@@ -1791,9 +1839,8 @@ class HalamanViewModel(
                     else "${draft.title} berhasil diimpor dari ${draft.sourceName}!"
                 )
             }.onFailure { err ->
-                _messages.tryEmit(
-                    err.localizedMessage ?: if (isEn) "Failed to save manhwa from link." else "Gagal menyimpan manhwa dari tautan."
-                )
+                Log.w(TAG, "Save imported manhwa failed: ${err.message}")
+                userError(err, "Failed to save manhwa from link.", "Gagal menyimpan manhwa dari tautan.")?.let { _messages.tryEmit(it) }
             }
             onComplete(saveRes)
         }
@@ -1834,9 +1881,10 @@ class HalamanViewModel(
                     else "Genre berhasil dirapikan untuk $count judul!"
                 )
             }.onFailure { err ->
-                val msg = err.localizedMessage ?: if (isEn) "Failed to tidy genres." else "Gagal merapikan genre."
+                Log.w(TAG, "AI normalize genres failed: ${err.message}")
+                val msg = userError(err, "Failed to tidy genres.", "Gagal merapikan genre.")
                 _aiError.value = msg
-                _messages.tryEmit(msg)
+                if (msg != null) _messages.tryEmit(msg)
             }
             _isNormalizing.value = false
         }
@@ -1857,9 +1905,10 @@ class HalamanViewModel(
                     else "${list.size} rekomendasi AI personal diperbarui!"
                 )
             }.onFailure { err ->
-                val msg = err.localizedMessage ?: if (isEn) "AI recommendations failed." else "Rekomendasi AI gagal."
+                Log.w(TAG, "AI recommendations failed: ${err.message}")
+                val msg = userError(err, "AI recommendations failed.", "Rekomendasi AI gagal.")
                 _aiError.value = msg
-                _messages.tryEmit(msg)
+                if (msg != null) _messages.tryEmit(msg)
             }
             _isRecommending.value = false
         }
@@ -1873,9 +1922,8 @@ class HalamanViewModel(
                     _messages.tryEmit(if (isEnNow) "Name updated to $saved." else "Nama diubah menjadi $saved.")
                 }
                 .onFailure { err ->
-                    _messages.tryEmit(
-                        err.localizedMessage ?: if (isEn) "Failed to save name." else "Gagal menyimpan nama."
-                    )
+                    Log.w(TAG, "Update display name failed: ${err.message}")
+                    userError(err, "Failed to save name.", "Gagal menyimpan nama.")?.let { _messages.tryEmit(it) }
                 }
         }
     }
@@ -2320,10 +2368,14 @@ class HalamanViewModel(
                         else "${chapter.title} siap dibaca offline!"
                     )
                 }
-                .onFailure {
-                    _messages.tryEmit(
-                        it.localizedMessage ?: if (isEnNow) "Failed to download chapter." else "Gagal mengunduh bab."
-                    )
+                .onFailure { err ->
+                    Log.w(TAG, "Chapter download failed: ${err.message}")
+                    userError(
+                        error = err,
+                        fallbackEn = "Failed to download chapter.",
+                        fallbackId = "Gagal mengunduh bab.",
+                        langCode = if (isEnNow) "en" else "id"
+                    )?.let { _messages.tryEmit(it) }
                 }
         }
     }
@@ -2401,11 +2453,13 @@ class HalamanViewModel(
 
     // --- Reader Session (Auto-Resume, Real-Time Timer, Page Bookmark) ---
     private var chapterSwitchSeq: Long = 0L
+    private var readerLoadJob: Job? = null
 
     fun openReader(manhwa: ManhwaItem, requestedChapterId: String? = null) {
         stopReaderTimer()
+        readerLoadJob?.cancel()
         val token = ++chapterSwitchSeq
-        viewModelScope.launch {
+        readerLoadJob = viewModelScope.launch {
             val lang = uiState.value.preferences.appLanguage
             val isEnNow = !lang.equals("id", ignoreCase = true)
             _readerState.value = ReaderSessionState(
@@ -2504,6 +2558,7 @@ class HalamanViewModel(
         val currentState = _readerState.value
         val manhwa = currentState.manhwa ?: return
         saveCurrentProgressNow(completed = false)
+        readerLoadJob?.cancel()
         val token = ++chapterSwitchSeq
         val cacheKey = "${manhwa.id}__${chapter.id}"
         val cachedPages = preloadedChapterPages[cacheKey]
@@ -2527,7 +2582,7 @@ class HalamanViewModel(
             preloadNextChapter(manhwa, currentState.chapters, chapter)
             return
         }
-        viewModelScope.launch {
+        readerLoadJob = viewModelScope.launch {
             _readerState.value = _readerState.value.copy(
                 activeChapter = chapter,
                 pages = emptyList(),
@@ -2721,10 +2776,14 @@ class HalamanViewModel(
                     if (isEnNow) "Page ${state.currentPageIndex + 1} bookmarked!"
                     else "Halaman ${state.currentPageIndex + 1} ditandai di Bookmark!"
                 )
-            }.onFailure {
-                _messages.tryEmit(
-                    it.localizedMessage ?: if (isEnNow) "Failed to save page bookmark." else "Gagal menyimpan bookmark halaman."
-                )
+            }.onFailure { err ->
+                Log.w(TAG, "Save page bookmark failed: ${err.message}")
+                userError(
+                    error = err,
+                    fallbackEn = "Failed to save page bookmark.",
+                    fallbackId = "Gagal menyimpan bookmark halaman.",
+                    langCode = if (isEnNow) "en" else "id"
+                )?.let { _messages.tryEmit(it) }
             }
         }
     }
@@ -2751,6 +2810,8 @@ class HalamanViewModel(
     fun stopReaderTimerAndSave(markCompleted: Boolean = false) {
         val elapsed = _readerState.value.elapsedSessionSeconds.coerceAtMost(30L)
         stopReaderTimer()
+        readerLoadJob?.cancel()
+        readerLoadJob = null
         preloadJob?.cancel()
         preloadedChapterPages.clear()
         persistProgress(deltaSeconds = elapsed, completed = markCompleted)
@@ -2812,15 +2873,17 @@ class HalamanViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                Log.w(TAG, "Live diagnostic failed: ${e.message}")
                 _liveProbeResult.value = SourceDiagnosticProbeResult(
                     sourceId = source.id,
                     sourceName = source.name,
                     inProgress = false,
-                    catalogNote = if (isEnNow) {
-                        "Source check failed: ${e.localizedMessage ?: "try again"}"
-                    } else {
-                        "Gagal memeriksa sumber: ${e.localizedMessage ?: "coba lagi"}"
-                    },
+                    catalogNote = userError(
+                        error = e,
+                        fallbackEn = "Source check failed. Please try again.",
+                        fallbackId = "Gagal memeriksa sumber. Silakan coba lagi.",
+                        langCode = lang
+                    ).orEmpty(),
                     pagesNote = if (isEnNow) "Try again or open the site page." else "Coba lagi atau buka halaman situs."
                 )
             }
@@ -2829,6 +2892,7 @@ class HalamanViewModel(
 
     override fun onCleared() {
         stopReaderTimer()
+        readerLoadJob?.cancel()
         preloadJob?.cancel()
         batchDownloadJob?.cancel()
         liveProbeJob?.cancel()

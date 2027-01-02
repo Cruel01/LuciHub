@@ -28,6 +28,8 @@ import com.example.data.model.cleanSynopsisText
 import com.example.data.model.decodeHtmlEntities
 import com.example.data.model.isGenericSiteSlogan
 import com.example.data.model.normalizeTitleKey
+import com.example.core.executeInScope
+import com.example.core.withCancellableIo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -257,10 +259,10 @@ class MultiSourceFetcher(
     }
 
     private fun formatExceptionDetail(e: Exception): String = when (e) {
-        is UnknownHostException -> "Domain tidak dapat dijangkau (cek DNS / koneksi / URL berubah)."
-        is SocketTimeoutException -> "Koneksi timeout — server terlalu lambat merespons."
-        is SSLException -> "Gagal verifikasi SSL/TLS (${e.localizedMessage?.take(90) ?: "mungkin diblokir ISP"})."
-        else -> "${e::class.java.simpleName}: ${e.localizedMessage?.take(140) ?: "error jaringan"}"
+        is UnknownHostException -> "Host unreachable (DNS / connection / domain changed)."
+        is SocketTimeoutException -> "Connection timed out — server took too long to respond."
+        is SSLException -> "SSL/TLS verification failed (${e.localizedMessage?.take(90) ?: "certificate or network block"})."
+        else -> "${e::class.java.simpleName}: ${e.localizedMessage?.take(140) ?: "network error"}"
     }
 
     private fun parseIsoTimestamp(raw: String): Long = parseFlexibleTimestamp(raw)
@@ -320,7 +322,7 @@ class MultiSourceFetcher(
                 throw CancellationException("Smart search generation $smartSearchGenerationId dibatalkan")
             }
             return try {
-                call.execute().use { response ->
+                call.executeInScope { response ->
                     recordMangaDex429IfNeeded(url, response.code, response)
                     val contentType = response.header("Content-Type").orEmpty()
                     val cfMitigated = response.header("cf-mitigated").orEmpty()
@@ -384,7 +386,7 @@ class MultiSourceFetcher(
                 throw CancellationException("Smart search generation $smartSearchGenerationId dibatalkan")
             }
             try {
-                call.execute().use { response ->
+                val snapshot = call.executeInScope { response ->
                     recordMangaDex429IfNeeded(currentUrl, response.code, response)
                     val location = response.header("Location")?.trim().orEmpty()
                     if (response.isRedirect && location.isNotBlank()) {
@@ -399,13 +401,14 @@ class MultiSourceFetcher(
                             throw SecurityException("Redirect ditolak: ${redirectCheck.reason}")
                         }
                         currentUrl = (redirectCheck as ValidatedPaginationUrl.Valid).normalizedUrl
+                        null
                     } else {
                         val contentType = response.header("Content-Type").orEmpty()
                         val cfMitigated = response.header("cf-mitigated").orEmpty()
                         val totalPages = response.header("X-WP-TotalPages")?.toIntOrNull()
                         val reqId = response.header("X-Request-ID").orEmpty().take(64)
                         val body = response.body?.string().orEmpty()
-                        return HttpResponseSnapshot(
+                        HttpResponseSnapshot(
                             code = response.code,
                             contentType = contentType,
                             body = body,
@@ -418,6 +421,7 @@ class MultiSourceFetcher(
                         )
                     }
                 }
+                if (snapshot != null) return snapshot
             } finally {
                 if (trackAsSmartSearch) smartSearchCallRegistry.unregister(smartSearchGenerationId, call)
             }
@@ -446,11 +450,11 @@ class MultiSourceFetcher(
                 builder.header("Cookie", cookieHeader)
             }
         }
-        client.newCall(builder.build()).execute().use { response ->
+        return client.newCall(builder.build()).executeInScope { response ->
             val contentType = response.header("Content-Type").orEmpty()
             val cfMitigated = response.header("cf-mitigated").orEmpty()
             val body = response.body?.string().orEmpty()
-            return HttpResponseSnapshot(
+            HttpResponseSnapshot(
                 code = response.code,
                 contentType = contentType,
                 body = body,
@@ -681,9 +685,9 @@ class MultiSourceFetcher(
     suspend fun validateDraftHasReadableChapter(
         draft: FetchedManhwaDraft,
         preferredLang: String = "en"
-    ): Boolean = withContext(Dispatchers.IO) {
+    ): Boolean = withCancellableIo(Dispatchers.IO) {
         val tempId = "probe_${draft.normalizedKey.ifBlank { normalizeTitleKey(draft.title) }.take(24)}"
-        val sampleChapters = runCatching {
+        val sampleChapters = com.example.core.suspendRunCatching {
             withTimeoutOrNull(5_500L) {
                 when {
                     draft.sourceName.contains("mangadex", ignoreCase = true) && draft.externalId.isNotBlank() ->
@@ -711,9 +715,9 @@ class MultiSourceFetcher(
 
         val probeChapter = sampleChapters.firstOrNull { it.externalUrl.startsWith("http", ignoreCase = true) }
             ?: sampleChapters.firstOrNull()
-            ?: return@withContext false
+            ?: return@withCancellableIo false
 
-        val pages = runCatching {
+        val pages = com.example.core.suspendRunCatching {
             withTimeoutOrNull(5_500L) {
                 if (draft.sourceName.contains("mangadex", ignoreCase = true) ||
                     probeChapter.externalUrl.contains("mangadex.org", ignoreCase = true)
@@ -1089,7 +1093,7 @@ class MultiSourceFetcher(
         remainingAttemptBudget: Int = SiteCatalogHandlerRegistry.MAX_ATTEMPTS_PER_LOGICAL_PAGE,
         fallbackPolicy: CatalogFallbackPolicy = CatalogFallbackPolicy.NETWORK_WITH_WEBVIEW,
         smartSearchGenerationId: Long = 0L
-    ): CatalogPageResult = withContext(Dispatchers.IO) {
+    ): CatalogPageResult = withCancellableIo(Dispatchers.IO) {
         val handler = SiteCatalogHandlerRegistry.handlerFor(source)
         val request = CatalogPageRequest(
             source = source,
@@ -1122,7 +1126,7 @@ class MultiSourceFetcher(
                         logicalPageIndex = request.logicalPageIndex
                     )
                 )
-                return@withContext CatalogPageResult(
+                return@withCancellableIo CatalogPageResult(
                     sourceId = source.id,
                     sourceName = source.name,
                     items = emptyList(),
@@ -2446,12 +2450,12 @@ class MultiSourceFetcher(
         startPage: Int = 1,
         fallbackPolicy: CatalogFallbackPolicy = CatalogFallbackPolicy.NETWORK_WITH_WEBVIEW,
         smartSearchGenerationId: Long = 0L
-    ): SourceFetchResult = withContext(Dispatchers.IO) {
+    ): SourceFetchResult = withCancellableIo(Dispatchers.IO) {
         if (source.adapter() == AdapterType.CUSTOM_JSON) {
-            return@withContext fetchCustomJson(source, query, targetGenre, maxItemsPerSource)
+            return@withCancellableIo fetchCustomJson(source, query, targetGenre, maxItemsPerSource)
         }
         if (source.adapter() == AdapterType.MANUAL) {
-            return@withContext SourceFetchResult(
+            return@withCancellableIo SourceFetchResult(
                 sourceId = source.id,
                 sourceName = source.name,
                 items = emptyList(),
@@ -2511,7 +2515,7 @@ class MultiSourceFetcher(
             if (pageRes.status == PageStatus.TRANSIENT_FAILURE || pageRes.status == PageStatus.UNSUPPORTED) {
                 totalRejected += pageRes.rejectedJunkCount
                 if (collected.isEmpty()) {
-                    return@withContext SourceFetchResult(
+                    return@withCancellableIo SourceFetchResult(
                         sourceId = source.id,
                         sourceName = source.name,
                         items = emptyList(),
@@ -2570,7 +2574,7 @@ class MultiSourceFetcher(
         } else {
             cursor?.approxPageNumber()?.coerceAtLeast(safeStartPage + 1) ?: (safeStartPage + pagesFetched.coerceAtLeast(1))
         }
-        return@withContext SourceFetchResult(
+        return@withCancellableIo SourceFetchResult(
             sourceId = source.id,
             sourceName = source.name,
             items = itemsList,
@@ -4205,6 +4209,8 @@ class MultiSourceFetcher(
                 }
                 emptyList()
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             emptyList()
         }
@@ -5081,8 +5087,8 @@ class MultiSourceFetcher(
         sourceName: String,
         preferredLanguage: String = "en",
         seriesCoverUrl: String = ""
-    ): List<ChapterSummary> = withContext(Dispatchers.IO) {
-        if (externalId.isBlank()) return@withContext emptyList()
+    ): List<ChapterSummary> = withCancellableIo(Dispatchers.IO) {
+        if (externalId.isBlank()) return@withCancellableIo emptyList()
         try {
             val allChapters = mutableListOf<ChapterSummary>()
             val langQuery = if (preferredLanguage.equals("id", ignoreCase = true)) {
@@ -5179,13 +5185,15 @@ class MultiSourceFetcher(
                     compareByDescending<ChapterSummary> { it.number }
                         .thenBy { if (it.languageCode == preferredLanguage) 0 else 1 }
                 )
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             emptyList()
         }
     }
 
-    suspend fun fetchMangaDexChapterPages(chapterId: String): List<ChapterPage> = withContext(Dispatchers.IO) {
-        if (chapterId.isBlank()) return@withContext emptyList()
+    suspend fun fetchMangaDexChapterPages(chapterId: String): List<ChapterPage> = withCancellableIo(Dispatchers.IO) {
+        if (chapterId.isBlank()) return@withCancellableIo emptyList()
         try {
             MangaDexRateLimiter.awaitPermit(MangaDexEndpoint.AT_HOME)
             val resp = executeGet("https://api.mangadex.org/at-home/server/$chapterId", preferJson = true)
@@ -5195,11 +5203,11 @@ class MultiSourceFetcher(
                 resp.contentType.contains("text/html", ignoreCase = true) ||
                 !trimmed.startsWith("{")
             ) {
-                return@withContext emptyList()
+                return@withCancellableIo emptyList()
             }
             val root = JSONObject(trimmed)
             val baseUrl = optCleanString(root, "baseUrl")
-            val chapterObj = root.optJSONObject("chapter") ?: return@withContext emptyList()
+            val chapterObj = root.optJSONObject("chapter") ?: return@withCancellableIo emptyList()
             val hash = optCleanString(chapterObj, "hash")
             val dataArr = chapterObj.optJSONArray("dataSaver") ?: chapterObj.optJSONArray("data") ?: JSONArray()
             val folder = if (chapterObj.has("dataSaver")) "data-saver" else "data"
@@ -5211,6 +5219,8 @@ class MultiSourceFetcher(
                 }
             }
             pages
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             emptyList()
         }
@@ -5249,10 +5259,10 @@ class MultiSourceFetcher(
         seriesCoverUrl: String = "",
         externalId: String = "",
         expectedTotalChapters: Long = 0L
-    ): ChapterFetchOutcome = withContext(Dispatchers.IO) {
+    ): ChapterFetchOutcome = withCancellableIo(Dispatchers.IO) {
         val cleanUrl = normalizeBaseUrl(seriesUrl)
         if (cleanUrl.isBlank()) {
-            return@withContext ChapterFetchOutcome(
+            return@withCancellableIo ChapterFetchOutcome(
                 chapters = emptyList(),
                 fetchState = SourceFetchState.FAILED,
                 failureCategory = FetchFailureCategory.NETWORK_ERROR,
@@ -5264,7 +5274,7 @@ class MultiSourceFetcher(
             val uri = URI(cleanUrl)
             val host = parsedRoute.normalizedHost.ifBlank { uri.host.orEmpty().lowercase().removePrefix("www.") }
             if (host.isBlank()) {
-                return@withContext ChapterFetchOutcome(
+                return@withCancellableIo ChapterFetchOutcome(
                     chapters = emptyList(),
                     fetchState = SourceFetchState.FAILED,
                     failureCategory = FetchFailureCategory.NETWORK_ERROR,
@@ -5754,7 +5764,7 @@ class MultiSourceFetcher(
                                 }
                                 if (found.isNotEmpty()) {
                                     val sorted = found.values.sortedByDescending { it.number }.take(2000)
-                                    return@withContext ChapterFetchOutcome(
+                                    return@withCancellableIo ChapterFetchOutcome(
                                         chapters = sorted,
                                         fetchState = SourceFetchState.SUCCESS,
                                         failureCategory = FetchFailureCategory.NONE,
@@ -5767,6 +5777,8 @@ class MultiSourceFetcher(
                                 }
                             }
                         }
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (_: Exception) {
                     }
                 }
@@ -5824,7 +5836,7 @@ class MultiSourceFetcher(
                                 if (firstObj != null) inspectSeriesJsonObject(firstObj) else false
                             }
                             if (discoveredAsNovel) {
-                                return@withContext ChapterFetchOutcome(
+                                return@withCancellableIo ChapterFetchOutcome(
                                     chapters = emptyList(),
                                     fetchState = SourceFetchState.EMPTY,
                                     failureCategory = FetchFailureCategory.NONE,
@@ -5838,6 +5850,8 @@ class MultiSourceFetcher(
                                 break
                             }
                         }
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (_: Exception) {
                     }
                 }
@@ -5898,7 +5912,7 @@ class MultiSourceFetcher(
 
                     // Reject series if page explicitly marks it as a novel
                     if (Regex(""""(?:isNovel|is_novel)"\s*:\s*true|"(?:series_type|seriesType)"\s*:\s*"[^"]*novel[^"]*"""", RegexOption.IGNORE_CASE).containsMatchIn(unescaped)) {
-                        return@withContext ChapterFetchOutcome(
+                        return@withCancellableIo ChapterFetchOutcome(
                             chapters = emptyList(),
                             fetchState = SourceFetchState.EMPTY,
                             httpCode = resp.code,
@@ -6097,14 +6111,14 @@ class MultiSourceFetcher(
     suspend fun fetchGenericChapterPagesDetailed(
         chapterUrl: String,
         seriesCoverUrl: String = ""
-    ): ChapterPagesResult = withContext(Dispatchers.IO) {
+    ): ChapterPagesResult = withCancellableIo(Dispatchers.IO) {
         val cleanUrl = normalizeBaseUrl(chapterUrl)
         if (cleanUrl.isBlank()) {
-            return@withContext ChapterPagesResult(status = ChapterAccessStatus.EMPTY)
+            return@withCancellableIo ChapterPagesResult(status = ChapterAccessStatus.EMPTY)
         }
         try {
             val uri = URI(cleanUrl)
-            val host = uri.host ?: return@withContext ChapterPagesResult(status = ChapterAccessStatus.EMPTY)
+            val host = uri.host ?: return@withCancellableIo ChapterPagesResult(status = ChapterAccessStatus.EMPTY)
             val origin = "${uri.scheme ?: "https"}://$host"
             val mediaBase = when {
                 host.contains("vortexscans", ignoreCase = true) -> "https://storage.vortexscans.org"
@@ -6388,7 +6402,7 @@ class MultiSourceFetcher(
                     if (Regex(""""(?:isNovel|is_novel)"\s*:\s*true""", RegexOption.IGNORE_CASE).containsMatchIn(unescaped) &&
                         !unescaped.contains("chapter_data", ignoreCase = true)
                     ) {
-                        return@withContext ChapterPagesResult(status = ChapterAccessStatus.EMPTY, message = "Bab ini berupa teks novel.")
+                        return@withCancellableIo ChapterPagesResult(status = ChapterAccessStatus.EMPTY, message = "Bab ini berupa teks novel.")
                     }
 
                     // 2a. Parse __NEXT_DATA__ JSON for chapter images
@@ -6655,13 +6669,13 @@ class MultiSourceFetcher(
     suspend fun fetchSeriesDraftByUrl(
         rawUrl: String,
         knownSources: List<ManhwaSource>
-    ): Result<FetchedManhwaDraft> = withContext(Dispatchers.IO) {
+    ): Result<FetchedManhwaDraft> = withCancellableIo(Dispatchers.IO) {
         val cleanUrl = rawUrl.trim().substringBefore('#')
         val uri = runCatching { URI(cleanUrl) }.getOrNull()
         val scheme = uri?.scheme?.lowercase().orEmpty()
         val host = uri?.host?.lowercase().orEmpty()
         if (scheme !in setOf("https", "http") || host.isBlank() || !host.contains('.')) {
-            return@withContext Result.failure(
+            return@withCancellableIo Result.failure(
                 IllegalArgumentException("URL tidak valid. Masukkan tautan lengkap diawali https://")
             )
         }
@@ -6684,14 +6698,14 @@ class MultiSourceFetcher(
         val seriesSlug = parsedRoute.rawSeriesSlug
         val canonicalSeriesUrl = parsedRoute.canonicalSeriesUrl.ifBlank { cleanUrl }
         if (seriesSlug.isBlank()) {
-            return@withContext Result.failure(
+            return@withCancellableIo Result.failure(
                 IllegalArgumentException("URL harus mengarah ke halaman judul/seri, bukan halaman utama.")
             )
         }
 
         // 1. MangaDex direct UUID endpoint
         if (normalizedHost.contains("mangadex.org") && parsedRoute.routeType == RouteType.SERIES) {
-            return@withContext runCatching {
+            return@withCancellableIo com.example.core.suspendRunCatching {
                 val resp = executeGet(
                     "https://api.mangadex.org/manga/$seriesSlug?includes[]=cover_art&includes[]=author&includes[]=tag",
                     preferJson = true,
@@ -6785,7 +6799,7 @@ class MultiSourceFetcher(
                             val rating = bestObj.optDouble("rating", 0.0).takeIf { !it.isNaN() } ?: 0.0
                             val status = ManhwaStatus.parseFromText(optCleanString(bestObj, "status"))
                             if (title.isNotBlank()) {
-                                return@withContext Result.success(
+                                return@withCancellableIo Result.success(
                                     FetchedManhwaDraft(
                                         externalId = rawApiSlug,
                                         title = title,
@@ -6860,7 +6874,7 @@ class MultiSourceFetcher(
                         if (cleanSynopsisText(normalizedPicked.synopsis).isNotBlank() &&
                             normalizedPicked.coverUrl.isNotBlank()
                         ) {
-                            return@withContext Result.success(normalizedPicked)
+                            return@withCancellableIo Result.success(normalizedPicked)
                         }
                         if (bestApiDraft == null || (bestApiDraft.coverUrl.isBlank() && normalizedPicked.coverUrl.isNotBlank())) {
                             bestApiDraft = normalizedPicked
@@ -6888,14 +6902,14 @@ class MultiSourceFetcher(
                             totalChapters = if (bestApiDraft.totalChapters > 0L) bestApiDraft.totalChapters else draft.totalChapters,
                             chapterCountKind = if (bestApiDraft.totalChapters > 0L) bestApiDraft.chapterCountKind else draft.chapterCountKind
                         ) ?: draft.copy(coverRefererUrl = draft.coverRefererUrl.ifBlank { "$origin/" })
-                        return@withContext Result.success(merged)
+                        return@withCancellableIo Result.success(merged)
                     }
                 }
             }
         }
 
         if (bestApiDraft != null) {
-            return@withContext Result.success(bestApiDraft)
+            return@withCancellableIo Result.success(bestApiDraft)
         }
 
         if (cfDetected) {
@@ -7167,16 +7181,16 @@ class MultiSourceFetcher(
     suspend fun enrichSeriesMetadata(
         source: ManhwaSource,
         seriesUrl: String
-    ): SeriesMetadataEnrichment = withContext(Dispatchers.IO) {
+    ): SeriesMetadataEnrichment = withCancellableIo(Dispatchers.IO) {
         val parsedRoute = MangaRouteParser.parse(seriesUrl)
         val canonicalUrl = parsedRoute.canonicalSeriesUrl.ifBlank { seriesUrl.trim() }
         if (!canonicalUrl.startsWith("http", ignoreCase = true) ||
             source.id.equals("src_mangadex", ignoreCase = true)
         ) {
-            return@withContext SeriesMetadataEnrichment(source.id, canonicalUrl)
+            return@withCancellableIo SeriesMetadataEnrichment(source.id, canonicalUrl)
         }
         val draft = fetchSeriesDraftByUrl(canonicalUrl, listOf(source)).getOrNull()
-            ?: return@withContext SeriesMetadataEnrichment(source.id, canonicalUrl)
+            ?: return@withCancellableIo SeriesMetadataEnrichment(source.id, canonicalUrl)
         SeriesMetadataEnrichment(
             sourceId = source.id,
             canonicalSeriesUrl = canonicalUrl,

@@ -16,6 +16,7 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -670,6 +671,8 @@ class AndroidHeadlessWebViewProvider(
                             }
                         }
                     }
+                } catch (ce: CancellationException) {
+                    throw ce
                 } catch (_: Throwable) {
                     sawException = true
                     // Return whatever queued items succeeded so far
@@ -743,6 +746,9 @@ class AndroidHeadlessWebViewProvider(
                 val parsed = parseEvaluatedSnapshot(rawJson)
                 cont.resume(parsed)
             }
+        } catch (ce: CancellationException) {
+            handler.removeCallbacks(timeoutRunnable)
+            throw ce
         } catch (_: Throwable) {
             handler.removeCallbacks(timeoutRunnable)
             if (cont.isActive) cont.resume(null)

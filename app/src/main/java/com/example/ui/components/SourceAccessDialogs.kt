@@ -710,12 +710,17 @@ fun SourceVerificationWebViewDialog(
                                                 finalHost = WebViewDiagnostics.hostOf(failedUrl),
                                                 errorCode = code,
                                                 durationMs = elapsed,
-                                                message = error?.description?.toString()?.takeIf { it.isNotBlank() }
-                                                    ?: if (isEn) {
-                                                        "Network or DNS connection failed while loading the page."
-                                                    } else {
-                                                        "Koneksi jaringan atau DNS gagal saat memuat halaman."
-                                                    }
+                                                message = when (code) {
+                                                    android.webkit.WebViewClient.ERROR_TIMEOUT ->
+                                                        if (isEn) "Connection timed out while loading the page."
+                                                        else "Waktu koneksi habis saat memuat halaman."
+                                                    android.webkit.WebViewClient.ERROR_HOST_LOOKUP ->
+                                                        if (isEn) "Could not reach the site address. Check your DNS or connection."
+                                                        else "Alamat situs tidak dapat dijangkau. Periksa DNS atau koneksi."
+                                                    else ->
+                                                        if (isEn) "Network or DNS connection failed while loading the page."
+                                                        else "Koneksi jaringan atau DNS gagal saat memuat halaman."
+                                                }
                                             )
                                         }
 

@@ -232,3 +232,121 @@ fun timeBasedGreeting(
         else -> if (isEn) "Good Evening" else "Selamat Malam"
     }
 }
+
+enum class ErrorCategory {
+    CANCELLED,
+    NETWORK,
+    TIMEOUT,
+    DNS,
+    SSL,
+    HTTP_429,
+    HTTP_5XX,
+    CLOUDFLARE,
+    PARSER,
+    STORAGE,
+    AUTH_REQUIRED,
+    UNKNOWN
+}
+
+fun classifyError(error: Throwable?): ErrorCategory {
+    if (error == null) return ErrorCategory.UNKNOWN
+    var cur: Throwable? = error
+    var depth = 0
+    while (cur != null && depth < 8) {
+        val name = cur::class.java.simpleName.lowercase()
+        val msg = cur.message.orEmpty().lowercase()
+        when {
+            cur is kotlinx.coroutines.CancellationException -> return ErrorCategory.CANCELLED
+            cur is java.net.SocketTimeoutException || name.contains("timeout") || msg.contains("timeout") || msg.contains("timed out") ->
+                return ErrorCategory.TIMEOUT
+            cur is java.net.UnknownHostException || msg.contains("unable to resolve host") || msg.contains("err_name_not_resolved") || msg.contains("dns") ->
+                return ErrorCategory.DNS
+            cur is javax.net.ssl.SSLException || msg.contains("ssl") || msg.contains("handshake") || msg.contains("certificate") ->
+                return ErrorCategory.SSL
+            msg.contains("429") || msg.contains("too many requests") || msg.contains("rate limit") ->
+                return ErrorCategory.HTTP_429
+            msg.contains("cloudflare") || msg.contains("cf-mitigated") || msg.contains("challenge") ->
+                return ErrorCategory.CLOUDFLARE
+            msg.contains("http 5") || msg.contains("500") || msg.contains("502") || msg.contains("503") || msg.contains("504") ->
+                return ErrorCategory.HTTP_5XX
+            msg.contains("not signed in") || msg.contains("belum login") || msg.contains("unauthenticated") || msg.contains("permission_denied") ->
+                return ErrorCategory.AUTH_REQUIRED
+            cur is org.json.JSONException || name.contains("json") || name.contains("moshi") || msg.contains("parse") ->
+                return ErrorCategory.PARSER
+            msg.contains("enospc") || msg.contains("no space") || msg.contains("disk") || msg.contains("storage") ->
+                return ErrorCategory.STORAGE
+            cur is java.io.IOException || msg.contains("failed to connect") || msg.contains("network") || msg.contains("connection reset") || msg.contains("err_internet_disconnected") ->
+                return ErrorCategory.NETWORK
+        }
+        cur = cur.cause
+        depth++
+    }
+    return ErrorCategory.UNKNOWN
+}
+
+fun localizedErrorMessage(
+    category: ErrorCategory,
+    langCode: String = "en",
+    fallbackEn: String = "Something went wrong. Please try again.",
+    fallbackId: String = "Terjadi kesalahan. Silakan coba lagi."
+): String? {
+    val isEn = !langCode.equals("id", ignoreCase = true)
+    return when (category) {
+        ErrorCategory.CANCELLED -> null
+        ErrorCategory.NETWORK ->
+            if (isEn) "Connection failed. Check your internet and try again."
+            else "Koneksi gagal. Periksa internet lalu coba lagi."
+        ErrorCategory.TIMEOUT ->
+            if (isEn) "Connection timed out. The server took too long to respond."
+            else "Waktu koneksi habis. Server terlalu lama merespons."
+        ErrorCategory.DNS ->
+            if (isEn) "Could not reach the site address. Check your DNS or connection."
+            else "Alamat situs tidak dapat dijangkau. Periksa DNS atau koneksi."
+        ErrorCategory.SSL ->
+            if (isEn) "Secure connection (SSL/TLS) failed. The site certificate could not be verified."
+            else "Koneksi aman (SSL/TLS) gagal. Sertifikat situs tidak dapat diverifikasi."
+        ErrorCategory.HTTP_429 ->
+            if (isEn) "Too many requests (HTTP 429). Please wait a moment and try again."
+            else "Terlalu banyak permintaan (HTTP 429). Tunggu sebentar lalu coba lagi."
+        ErrorCategory.HTTP_5XX ->
+            if (isEn) "The server is temporarily unavailable. Please try again shortly."
+            else "Server sedang bermasalah sementara. Silakan coba lagi sebentar lagi."
+        ErrorCategory.CLOUDFLARE ->
+            if (isEn) "Browser verification is required before loading this site."
+            else "Verifikasi peramban diperlukan sebelum memuat situs ini."
+        ErrorCategory.PARSER ->
+            if (isEn) "Received an unexpected response format from the source."
+            else "Format respons dari sumber tidak sesuai yang diharapkan."
+        ErrorCategory.STORAGE ->
+            if (isEn) "Could not save files. Check available device storage."
+            else "Gagal menyimpan file. Periksa ruang penyimpanan perangkat."
+        ErrorCategory.AUTH_REQUIRED ->
+            if (isEn) "Please sign in with Google to continue."
+            else "Silakan masuk dengan akun Google untuk melanjutkan."
+        ErrorCategory.UNKNOWN -> if (isEn) fallbackEn else fallbackId
+    }
+}
+
+fun localizedErrorMessage(
+    error: Throwable?,
+    langCode: String = "en",
+    fallbackEn: String = "Something went wrong. Please try again.",
+    fallbackId: String = "Terjadi kesalahan. Silakan coba lagi."
+): String? = localizedErrorMessage(classifyError(error), langCode, fallbackEn, fallbackId)
+
+fun localizedHttpErrorMessage(httpCode: Int, langCode: String = "en"): String {
+    val isEn = !langCode.equals("id", ignoreCase = true)
+    return when {
+        httpCode == 429 -> localizedErrorMessage(ErrorCategory.HTTP_429, langCode).orEmpty()
+        httpCode == 403 -> localizedErrorMessage(ErrorCategory.CLOUDFLARE, langCode).orEmpty()
+        httpCode == 404 ->
+            if (isEn) "The requested page was not found (HTTP 404)."
+            else "Halaman yang diminta tidak ditemukan (HTTP 404)."
+        httpCode in 500..599 ->
+            if (isEn) "Server error (HTTP $httpCode). Please try again shortly."
+            else "Gangguan server (HTTP $httpCode). Silakan coba lagi sebentar lagi."
+        else ->
+            if (isEn) "Site returned HTTP $httpCode."
+            else "Situs mengembalikan respons HTTP $httpCode."
+    }
+}

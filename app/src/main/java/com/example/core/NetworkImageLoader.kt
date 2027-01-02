@@ -696,6 +696,22 @@ object NetworkImageLoader {
         requestGeneration: Int = 0,
         bypassCache: Boolean = false
     ): ImageRequest {
+        if (imageUrl.startsWith("file://", ignoreCase = true)) {
+            val localPath = runCatching { android.net.Uri.parse(imageUrl).path }.getOrNull()
+                ?: imageUrl.removePrefix("file://")
+            val localBuilder = ImageRequest.Builder(context)
+                .data(java.io.File(localPath))
+                .diskCachePolicy(CachePolicy.DISABLED)
+                .allowRgb565(preferCompactRgb565)
+                .setParameter("lu_gen", requestGeneration)
+            if (maxWidthPx != null || maxHeightPx != null) {
+                val wDim = maxWidthPx?.takeIf { it > 0 }?.let { coil.size.Dimension(it) } ?: coil.size.Dimension.Undefined
+                val hDim = maxHeightPx?.takeIf { it > 0 }?.let { coil.size.Dimension(it) } ?: coil.size.Dimension.Undefined
+                localBuilder.size(coil.size.Size(wDim, hDim))
+                localBuilder.precision(coil.size.Precision.INEXACT)
+            }
+            return localBuilder.build()
+        }
         val normalizedUrl = normalizeImageUrl(imageUrl, sourceOrChapterUrl)
         val cacheKey = normalizedUrl.ifBlank { imageUrl }
         val effectivePolicy = policyOverride ?: if (isExactMangaDexCoverUrl(cacheKey)) {

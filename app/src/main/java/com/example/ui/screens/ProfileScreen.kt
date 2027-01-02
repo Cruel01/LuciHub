@@ -383,9 +383,9 @@ fun ProfileScreen(
 
                         Text(
                             text = if (isEn) {
-                                "Reading history, bookmarks, and chapters stay safely on your device. Export a backup anytime to move data across phones."
+                                "JSON backup saves your library, progress, bookmarks, and preferences. Downloaded offline chapter images are not included and need re-downloading after restore."
                             } else {
-                                "Riwayat baca, bookmark, dan progres tersimpan aman langsung di perangkat ini. Ekspor atau impor cadangan kapan saja untuk pindah perangkat."
+                                "Cadangan JSON menyimpan pustaka, progres, bookmark, dan preferensi. Gambar chapter offline tidak ikut tersimpan dan perlu diunduh ulang setelah pemulihan."
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.88f)

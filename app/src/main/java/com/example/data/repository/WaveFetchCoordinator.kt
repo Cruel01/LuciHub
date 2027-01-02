@@ -1,5 +1,6 @@
 package com.example.data.repository
 
+import com.example.core.suspendRunCatching
 import com.example.data.model.BulkGetSummary
 import com.example.data.model.CandidateProcessingState
 import com.example.data.model.CatalogPageResult
@@ -523,13 +524,14 @@ object WaveFetchCoordinator {
                 } catch (e: Exception) {
                     // Flush only prior completed state records; keep checkpoint index at committedIdx for safe replay
                     if (pendingCandidateStates.isNotEmpty()) {
-                        runCatching { commitProgressAtomically(committedIdx) }
+                        suspendRunCatching { commitProgressAtomically(committedIdx) }
                     }
-                    return e.localizedMessage ?: if (isEn) {
-                        "Failed to save titles to storage."
-                    } else {
-                        "Gagal menyimpan judul ke penyimpanan."
-                    }
+                    return com.example.core.localizedErrorMessage(
+                        error = e,
+                        langCode = if (isEn) "en" else "id",
+                        fallbackEn = "Failed to save titles to storage.",
+                        fallbackId = "Gagal menyimpan judul ke penyimpanan."
+                    ).orEmpty()
                 }
                 stagedNewDrafts.forEachIndexed { batchIdx, staged ->
                     val savedItem = savedItems.getOrNull(batchIdx) ?: return@forEachIndexed
@@ -1203,7 +1205,7 @@ object WaveFetchCoordinator {
         val duplicateGroups = buildDuplicateGroups(duplicateDraftsByKey, existingByKey, isEn)
 
         val statusMsg = finalMessage.ifBlank { if (isEn) "Ready" else "Siap digunakan" }
-        runCatching { libraryPort.updateSourceSyncStatus(activeSource, statusMsg) }
+        suspendRunCatching { libraryPort.updateSourceSyncStatus(activeSource, statusMsg) }
 
         val ok = anyPageSucceeded || finalStorageState == SourceCursorStorageState.EXHAUSTED
         val fetchState = when {

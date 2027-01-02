@@ -2,9 +2,12 @@ package com.example.ui.screens
 
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
+import android.net.http.SslError
 import android.webkit.CookieManager
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -58,7 +61,7 @@ import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDone
-import androidx.compose.material.icons.rounded.HelpOutline
+import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.OpenInBrowser
@@ -381,7 +384,7 @@ internal fun ReaderChapterPickerSheet(
                                                 horizontalArrangement = Arrangement.spacedBy(3.dp)
                                             ) {
                                                 Icon(
-                                                    imageVector = Icons.Rounded.HelpOutline,
+                                                    imageVector = Icons.AutoMirrored.Rounded.HelpOutline,
                                                     contentDescription = if (isEn) "Not checked" else "Belum dicek",
                                                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                                     modifier = Modifier.size(12.dp)
@@ -948,8 +951,46 @@ internal fun ReaderWebViewFallback(
     var renderGoneDidCrash by remember(chapterUrl) { mutableStateOf<Boolean?>(null) }
     var renderGonePriority by remember(chapterUrl) { mutableStateOf<Int?>(null) }
     var renderGoneMessage by remember(chapterUrl) { mutableStateOf("") }
+    var webErrorTitle by remember(chapterUrl) { mutableStateOf<String?>(null) }
+    var webErrorDetail by remember(chapterUrl) { mutableStateOf<String?>(null) }
+    var loadGeneration by remember(chapterUrl) { mutableIntStateOf(0) }
+    var isPageLoading by remember(chapterUrl) { mutableStateOf(true) }
     var reloadNonce by remember(chapterUrl) { mutableIntStateOf(0) }
     var lastLoadedUrl by remember(chapterUrl, reloadNonce) { mutableStateOf("") }
+
+    fun resetErrorAndReload(recreateWebView: Boolean = false) {
+        webErrorTitle = null
+        webErrorDetail = null
+        renderProcessGone = false
+        renderGoneDidCrash = null
+        renderGonePriority = null
+        renderGoneMessage = ""
+        isPageLoading = true
+        loadProgress = 5
+        loadGeneration++
+        if (recreateWebView || webViewRef == null) {
+            reloadNonce++
+        } else {
+            webViewRef?.reload()
+        }
+    }
+
+    // Single 15s main-frame load timeout for ReaderWebViewFallback
+    LaunchedEffect(chapterUrl, reloadNonce, loadGeneration, isPageLoading) {
+        if (!isPageLoading || webErrorTitle != null || renderProcessGone) return@LaunchedEffect
+        val expectedGen = loadGeneration
+        kotlinx.coroutines.delay(15_000L)
+        if (isPageLoading && loadGeneration == expectedGen && webErrorTitle == null && !renderProcessGone) {
+            isPageLoading = false
+            loadProgress = 0
+            webErrorTitle = if (isEn) "Page timed out" else "Waktu muat habis"
+            webErrorDetail = if (isEn) {
+                "The site took too long to respond. Retry or open it in your browser."
+            } else {
+                "Situs terlalu lama merespons. Muat ulang atau buka di browser luar."
+            }
+        }
+    }
 
     DisposableEffect(reloadNonce) {
         onDispose {
@@ -1004,17 +1045,7 @@ internal fun ReaderWebViewFallback(
                 }
                 val webReloadInteraction = remember { MutableInteractionSource() }
                 IconButton(
-                    onClick = {
-                        if (renderProcessGone || webViewRef == null) {
-                            renderProcessGone = false
-                            renderGoneDidCrash = null
-                            renderGonePriority = null
-                            renderGoneMessage = ""
-                            reloadNonce++
-                        } else {
-                            webViewRef?.reload()
-                        }
-                    },
+                    onClick = { resetErrorAndReload(recreateWebView = renderProcessGone) },
                     interactionSource = webReloadInteraction,
                     modifier = Modifier
                         .pressScale(webReloadInteraction, pressedScale = 0.90f)
@@ -1065,46 +1096,64 @@ internal fun ReaderWebViewFallback(
             )
         }
 
-        if (renderProcessGone) {
+        if (renderProcessGone || webErrorTitle != null) {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(24.dp),
+                    .padding(24.dp)
+                    .testTag("reader_webview_error_state"),
                 verticalArrangement = Arrangement.Center,
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Text(
-                    text = renderGoneMessage.ifBlank {
-                        WebViewDiagnostics.formatRendererGoneMessage(renderGoneDidCrash, renderGonePriority, isEn = isEn)
+                    text = if (renderProcessGone) {
+                        renderGoneMessage.ifBlank {
+                            WebViewDiagnostics.formatRendererGoneMessage(renderGoneDidCrash, renderGonePriority, isEn = isEn)
+                        }
+                    } else {
+                        webErrorTitle.orEmpty()
                     },
                     style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.onBackground,
                     textAlign = TextAlign.Center
                 )
-                Spacer(modifier = Modifier.height(12.dp))
+                if (!renderProcessGone && !webErrorDetail.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = webErrorDetail.orEmpty(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
+                    )
+                }
+                Spacer(modifier = Modifier.height(14.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Button(
-                        onClick = {
-                            renderProcessGone = false
-                            renderGoneDidCrash = null
-                            renderGonePriority = null
-                            renderGoneMessage = ""
-                            reloadNonce++
-                        },
+                        onClick = { resetErrorAndReload(recreateWebView = true) },
                         shape = RoundedCornerShape(50.dp),
                         modifier = Modifier
                             .heightIn(min = 48.dp)
                             .testTag("reader_webview_recover_button")
                     ) {
-                        Text(if (isEn) "Reload" else "Muat Ulang")
+                        Text(if (isEn) "Retry" else "Muat Ulang")
                     }
                     OutlinedButton(
-                        onClick = onExitWebView,
+                        onClick = { runCatching { uriHandler.openUri(chapterUrl) } },
                         shape = RoundedCornerShape(50.dp),
-                        modifier = Modifier.heightIn(min = 48.dp)
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("reader_webview_error_open_browser")
                     ) {
-                        Text(if (isEn) "Back to Panels" else "Kembali ke Panel")
+                        Text(if (isEn) "Browser" else "Browser")
                     }
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                OutlinedButton(
+                    onClick = onExitWebView,
+                    shape = RoundedCornerShape(50.dp),
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
+                    Text(if (isEn) "Back to Panels" else "Kembali ke Panel")
                 }
             }
         } else {
@@ -1145,7 +1194,10 @@ internal fun ReaderWebViewFallback(
                                 }
 
                                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                                    isPageLoading = true
                                     loadProgress = 10
+                                    webErrorTitle = null
+                                    webErrorDetail = null
                                 }
 
                                 override fun onPageCommitVisible(view: WebView?, url: String?) {
@@ -1153,9 +1205,68 @@ internal fun ReaderWebViewFallback(
                                 }
 
                                 override fun onPageFinished(view: WebView?, url: String?) {
+                                    isPageLoading = false
                                     loadProgress = 100
                                     view?.evaluateJavascript(WebViewRequestFilter.READER_CLEANUP_CSS_JS, null)
                                     WebViewCookieBridge.flushCookies()
+                                }
+
+                                override fun onReceivedError(
+                                    view: WebView?,
+                                    request: WebResourceRequest?,
+                                    error: WebResourceError?
+                                ) {
+                                    if (request?.isForMainFrame != true) return
+                                    isPageLoading = false
+                                    loadProgress = 0
+                                    webErrorTitle = if (isEn) "Connection failed" else "Koneksi gagal"
+                                    webErrorDetail = when (error?.errorCode) {
+                                        WebViewClient.ERROR_TIMEOUT ->
+                                            if (isEn) "Connection timed out. Please retry or open in browser."
+                                            else "Waktu koneksi habis. Muat ulang atau buka di browser."
+                                        WebViewClient.ERROR_HOST_LOOKUP ->
+                                            if (isEn) "Could not reach the site address. Check DNS or connection."
+                                            else "Alamat situs tidak dapat dijangkau. Periksa DNS atau koneksi."
+                                        else ->
+                                            if (isEn) "Unable to load this chapter page. Check your internet and retry."
+                                            else "Tidak dapat memuat halaman bab ini. Periksa internet lalu coba lagi."
+                                    }
+                                }
+
+                                override fun onReceivedHttpError(
+                                    view: WebView?,
+                                    request: WebResourceRequest?,
+                                    errorResponse: WebResourceResponse?
+                                ) {
+                                    if (request?.isForMainFrame != true) return
+                                    val statusCode = errorResponse?.statusCode ?: return
+                                    if (statusCode < 400) return
+                                    isPageLoading = false
+                                    loadProgress = 0
+                                    webErrorTitle = when {
+                                        statusCode == 429 -> if (isEn) "Too many requests (HTTP 429)" else "Terlalu banyak permintaan (HTTP 429)"
+                                        statusCode in 500..599 -> if (isEn) "Server unavailable (HTTP $statusCode)" else "Gangguan server (HTTP $statusCode)"
+                                        statusCode == 403 -> if (isEn) "Verification required (HTTP 403)" else "Verifikasi diperlukan (HTTP 403)"
+                                        else -> if (isEn) "Page error (HTTP $statusCode)" else "Gagal memuat (HTTP $statusCode)"
+                                    }
+                                    webErrorDetail = com.example.core.localizedHttpErrorMessage(statusCode, if (isEn) "en" else "id")
+                                }
+
+                                override fun onReceivedSslError(
+                                    view: WebView?,
+                                    handler: SslErrorHandler?,
+                                    error: SslError?
+                                ) {
+                                    // Never bypass invalid TLS certificates
+                                    handler?.cancel()
+                                    isPageLoading = false
+                                    loadProgress = 0
+                                    webErrorTitle = if (isEn) "Insecure connection blocked" else "Koneksi tidak aman diblokir"
+                                    webErrorDetail = if (isEn) {
+                                        "The site's SSL/TLS certificate could not be verified."
+                                    } else {
+                                        "Sertifikat SSL/TLS situs tidak dapat diverifikasi."
+                                    }
                                 }
 
                                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {

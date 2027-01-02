@@ -1,9 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <full-backup-content>
-    <!-- Preserve guest database and reader preferences -->
+    <!-- Preserve guest database, shared preferences, and DataStore reader preferences -->
     <include domain="database" path="halaman_offline.db" />
     <include domain="sharedpref" path="." />
-    <!-- Exclude transient caches & App Check debug tokens -->
+    <include domain="file" path="datastore/halaman_reader_prefs.preferences_pb" />
+    <!-- Exclude transient WAL/SHM journals and App Check tokens (offline_chapters/ is outside include allowlist) -->
     <exclude domain="database" path="halaman_offline.db-wal" />
     <exclude domain="database" path="halaman_offline.db-shm" />
     <exclude domain="sharedpref" path="com.google.firebase.appcheck.debug.store.xml" />

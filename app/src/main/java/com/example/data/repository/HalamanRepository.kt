@@ -6,6 +6,7 @@ import com.example.core.AndroidHeadlessWebViewProvider
 import com.example.core.OperationType
 import com.example.core.handleFirestoreError
 import com.example.core.isFirebaseInitialized
+import com.example.core.suspendRunCatching
 import com.example.data.ai.AiRecommendationDraft
 import com.example.data.ai.GeminiAiService
 import com.example.data.ai.GenreNormalizationInput
@@ -18,6 +19,7 @@ import com.example.data.local.ChapterCacheMetaEntity
 import com.example.data.local.HalamanDatabase
 import com.example.data.local.LocalResumeEntity
 import com.example.data.local.OfflineChapterEntity
+import com.example.data.local.OfflineMediaStore
 import com.example.data.local.PendingUnlockChapterEntity
 import com.example.data.model.AchievementCatalog
 import com.example.data.model.AdapterType
@@ -114,7 +116,8 @@ class HalamanRepository(
     val fetcher: MultiSourceFetcher = MultiSourceFetcher(),
     val aiService: GeminiAiService = GeminiAiService(),
     private val dbProvider: (() -> FirebaseFirestore)? = null,
-    val paginationStore: WavePaginationStore = InMemoryWavePaginationStore()
+    val paginationStore: WavePaginationStore = InMemoryWavePaginationStore(),
+    private val offlineMediaStore: OfflineMediaStore? = null
 ) {
     constructor(
         context: Context,
@@ -141,7 +144,11 @@ class HalamanRepository(
                 context.applicationContext.getString(R.string.firestore_database_id)
             )
         },
-        paginationStore = paginationStore
+        paginationStore = paginationStore,
+        offlineMediaStore = OfflineMediaStore(
+            context = context.applicationContext,
+            httpClient = com.example.core.NetworkImageLoader.buildSharedOkHttpClient()
+        )
     )
 
     companion object {
@@ -339,8 +346,8 @@ class HalamanRepository(
 
     suspend fun ensureUserInitialized(): Result<Unit> {
         if (isGuest) return guestLocal.ensureInitialized()
-        val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Belum login."))
-        val user = auth.currentUser!!
+        val user = auth.currentUser ?: return Result.failure(IllegalStateException("Not signed in."))
+        val uid = user.uid
         val profileRef = db.collection("users").document(uid)
         return try {
             val snap = profileRef.get().await()
@@ -636,9 +643,11 @@ class HalamanRepository(
                 }
             }
             offlineDao.clearAllOfflineChapters()
+            offlineMediaStore?.deleteAllFiles()
             offlineDao.clearAllCachedChapters()
             offlineDao.clearAllCachedChapterPages()
             offlineDao.clearAllResumePositions()
+            HalamanDatabase.checkpointWalTruncate(offlineDb)
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -784,7 +793,7 @@ class HalamanRepository(
 
             if (cleanCover != null) {
                 // Propagate non-destructively to local resume positions
-                runCatching {
+                suspendRunCatching {
                     val curResume = offlineDao.getResumePosition(manhwaId)
                     if (curResume != null &&
                         shouldAllowCoverOverwrite(curResume.coverUrl, expectedOldCoverUrl, allowReplaceCover) &&
@@ -796,7 +805,7 @@ class HalamanRepository(
                 // Propagate non-destructively to Firestore progress & bookmarks
                 val targetCollections = listOf("progress", "bookmarks")
                 for (colName in targetCollections) {
-                    runCatching {
+                    suspendRunCatching {
                         val docs = userRef.collection(colName)
                             .whereEqualTo("manhwaId", manhwaId)
                             .get()
@@ -865,7 +874,7 @@ class HalamanRepository(
                 adapterType = AdapterType.AUTO_GENERAL.name,
                 enabled = true
             )
-        return runCatching {
+        return suspendRunCatching {
             fetcher.enrichSeriesMetadata(source, canonicalUrl)
         }.getOrNull()
     }
@@ -876,7 +885,7 @@ class HalamanRepository(
                 "https://mangadex.org/title/${manhwa.externalId}"
             } else ""
         if (candidateUrl.isBlank()) return ""
-        val result = runCatching {
+        val result = suspendRunCatching {
             fetcher.fetchSeriesDraftByUrl(candidateUrl, sources).getOrNull()
         }.getOrNull()
         return cleanSynopsisText(result?.synopsis.orEmpty())
@@ -1188,7 +1197,7 @@ class HalamanRepository(
         var failed = 0
         for (item in items.take(DEFAULT_WAVE_CAPACITY)) {
             val primarySourceUrl = item.sourceUrls.firstOrNull().orEmpty()
-            val chapters = runCatching {
+            val chapters = suspendRunCatching {
                 when {
                     item.sourceNames.any { it.contains("MangaDex", ignoreCase = true) } && item.externalId.isNotBlank() ->
                         fetcher.fetchMangaDexChapters(
@@ -1220,7 +1229,7 @@ class HalamanRepository(
             val recentSummary = chapters.take(3).joinToString("||") { ch ->
                 "${ch.title}::${ch.publishedAtMillis}"
             }
-            runCatching {
+            suspendRunCatching {
                 db.collection("users").document(uid).collection("library").document(item.id).update(
                     mapOf(
                         "totalChapters" to maxOf(item.totalChapters, chapters.size.toLong()),
@@ -1545,7 +1554,7 @@ class HalamanRepository(
         lockReason: String = chapter.lockReason
     ) {
         val effectiveLocked = accessState == ChapterAccessState.PAID || accessState == ChapterAccessState.UPCOMING
-        runCatching {
+        suspendRunCatching {
             offlineDao.updateChapterAccessState(
                 manhwaId = manhwaId,
                 chapterId = chapter.id,
@@ -1737,17 +1746,17 @@ class HalamanRepository(
     }
 
     suspend fun getCachedChaptersSnapshot(manhwa: ManhwaItem): CachedChapterSnapshot {
-        val offlineKeys = runCatching {
+        val offlineKeys = suspendRunCatching {
             offlineDao.observeOfflineForManhwa(manhwa.id).first().map { it.chapterId }.toSet()
         }.getOrDefault(emptySet())
         val (sourceId, canonicalSeriesUrl) = resolveSourceIdentity(manhwa)
-        val scopedRows = runCatching {
+        val scopedRows = suspendRunCatching {
             offlineDao.getCachedChaptersForSource(manhwa.id, sourceId, canonicalSeriesUrl)
         }.getOrDefault(emptyList())
         val cachedRows = scopedRows.ifEmpty {
-            runCatching { offlineDao.getCachedChaptersForManhwa(manhwa.id) }.getOrDefault(emptyList())
+            suspendRunCatching { offlineDao.getCachedChaptersForManhwa(manhwa.id) }.getOrDefault(emptyList())
         }
-        val meta = runCatching {
+        val meta = suspendRunCatching {
             offlineDao.getChapterCacheMeta(manhwa.id, sourceId, canonicalSeriesUrl)
         }.getOrNull()
         if (cachedRows.isEmpty()) return CachedChapterSnapshot(emptyList(), 0L, meta)
@@ -1763,23 +1772,23 @@ class HalamanRepository(
 
     suspend fun isCachedChaptersFresh(manhwa: ManhwaItem): Boolean {
         val (sourceId, canonicalSeriesUrl) = resolveSourceIdentity(manhwa)
-        val scopedRows = runCatching {
+        val scopedRows = suspendRunCatching {
             offlineDao.getCachedChaptersForSource(manhwa.id, sourceId, canonicalSeriesUrl)
         }.getOrDefault(emptyList())
         val cachedRows = scopedRows.ifEmpty {
-            runCatching { offlineDao.getCachedChaptersForManhwa(manhwa.id) }.getOrDefault(emptyList())
+            suspendRunCatching { offlineDao.getCachedChaptersForManhwa(manhwa.id) }.getOrDefault(emptyList())
         }
-        val meta = runCatching {
+        val meta = suspendRunCatching {
             offlineDao.getChapterCacheMeta(manhwa.id, sourceId, canonicalSeriesUrl)
         }.getOrNull()
         return !shouldRefreshCachedChapters(meta, cachedRows)
     }
 
     suspend fun getCachedChaptersForManhwa(manhwaId: String): Pair<List<ChapterSummary>, Long> {
-        val offlineKeys = runCatching {
+        val offlineKeys = suspendRunCatching {
             offlineDao.observeOfflineForManhwa(manhwaId).first().map { it.chapterId }.toSet()
         }.getOrDefault(emptySet())
-        val cachedRows = runCatching {
+        val cachedRows = suspendRunCatching {
             offlineDao.getCachedChaptersForManhwa(manhwaId)
         }.getOrDefault(emptyList())
         if (cachedRows.isEmpty()) return emptyList<ChapterSummary>() to 0L
@@ -1805,18 +1814,18 @@ class HalamanRepository(
     ): ChapterFetchOutcome {
         val isEn = !preferredLanguage.equals("id", ignoreCase = true)
         val nowMs = System.currentTimeMillis()
-        val offlineKeys = runCatching {
+        val offlineKeys = suspendRunCatching {
             offlineDao.observeOfflineForManhwa(manhwa.id).first().map { it.chapterId }.toSet()
         }.getOrDefault(emptySet())
 
         val (sourceId, canonicalSeriesUrl) = resolveSourceIdentity(manhwa)
-        val scopedCachedRows = runCatching {
+        val scopedCachedRows = suspendRunCatching {
             offlineDao.getCachedChaptersForSource(manhwa.id, sourceId, canonicalSeriesUrl)
         }.getOrDefault(emptyList())
         val existingCachedRows = scopedCachedRows.ifEmpty {
-            runCatching { offlineDao.getCachedChaptersForManhwa(manhwa.id) }.getOrDefault(emptyList())
+            suspendRunCatching { offlineDao.getCachedChaptersForManhwa(manhwa.id) }.getOrDefault(emptyList())
         }
-        val existingMeta = runCatching {
+        val existingMeta = suspendRunCatching {
             offlineDao.getChapterCacheMeta(manhwa.id, sourceId, canonicalSeriesUrl)
         }.getOrNull()
 
@@ -1898,15 +1907,15 @@ class HalamanRepository(
                 )
             }
             if (pendingToSave.isNotEmpty()) {
-                runCatching { offlineDao.upsertPendingUnlockChapters(pendingToSave) }
+                suspendRunCatching { offlineDao.upsertPendingUnlockChapters(pendingToSave) }
             }
 
             // Re-verify any previously paid chapters that are now free on the source or due for unlock
-            val storedPending = runCatching { offlineDao.getPendingUnlockChapters(manhwa.id) }.getOrDefault(emptyList())
+            val storedPending = suspendRunCatching { offlineDao.getPendingUnlockChapters(manhwa.id) }.getOrDefault(emptyList())
             for (pending in storedPending) {
                 val alreadyListedFree = freeChapters.any { kotlin.math.abs(it.number - pending.chapterNumber) < 0.001 }
                 if (alreadyListedFree) {
-                    runCatching { offlineDao.deletePendingUnlockChapter(pending.chapterKey) }
+                    suspendRunCatching { offlineDao.deletePendingUnlockChapter(pending.chapterKey) }
                     continue
                 }
                 val isDueBySchedule = pending.unlockAtMillis > 0L && nowMs >= pending.unlockAtMillis
@@ -1914,11 +1923,11 @@ class HalamanRepository(
                 if (!isStillLockedThisFetch || isDueBySchedule) {
                     val verifyUrl = pending.externalUrl.takeIf { it.startsWith("http", ignoreCase = true) }
                     if (verifyUrl != null) {
-                        val verifyRes = runCatching {
+                        val verifyRes = suspendRunCatching {
                             fetcher.fetchGenericChapterPagesDetailed(verifyUrl, seriesCoverUrl = manhwa.coverUrl)
                         }.getOrNull()
                         if (verifyRes != null && verifyRes.status == ChapterAccessStatus.OK && verifyRes.pages.isNotEmpty()) {
-                            runCatching { offlineDao.deletePendingUnlockChapter(pending.chapterKey) }
+                            suspendRunCatching { offlineDao.deletePendingUnlockChapter(pending.chapterKey) }
                             val chNumStr = if (pending.chapterNumber % 1.0 == 0.0) {
                                 pending.chapterNumber.toInt().toString()
                             } else {
@@ -1947,7 +1956,7 @@ class HalamanRepository(
                                 accessState = ChapterAccessState.FREE
                             )
                         } else {
-                            runCatching {
+                            suspendRunCatching {
                                 offlineDao.upsertPendingUnlockChapters(
                                     listOf(pending.copy(lastCheckedAtMillis = nowMs))
                                 )
@@ -1964,7 +1973,7 @@ class HalamanRepository(
             val preserveRicherExisting = liveOutcome.fetchState == SourceFetchState.PARTIAL &&
                 existingCachedRows.size > resolved.size
 
-            runCatching {
+            suspendRunCatching {
                 if (!preserveRicherExisting) {
                     if (scopedCachedRows.isEmpty()) {
                         offlineDao.deleteCachedChaptersForSource(manhwa.id, "", "")
@@ -2018,7 +2027,7 @@ class HalamanRepository(
         }
 
         // Record failure/empty metadata WITHOUT overwriting healthy cached chapters or bumping lastSuccessAtMillis
-        runCatching {
+        suspendRunCatching {
             offlineDao.upsertChapterCacheMeta(
                 ChapterCacheMetaEntity(
                     manhwaId = manhwa.id,
@@ -2090,10 +2099,25 @@ class HalamanRepository(
         if (offlineSaved != null && offlineSaved.pagesPayload.isNotBlank()) {
             val parts = offlineSaved.pagesPayload.split(PAGE_DELIMITER).filter { it.isNotBlank() }
             val pages = parts.mapIndexed { idx, value ->
-                if (value.startsWith("http")) ChapterPage(idx, imageUrl = value)
+                if (value.startsWith("http") || value.startsWith("file://")) ChapterPage(idx, imageUrl = value)
                 else ChapterPage(idx, textParagraph = value)
             }
-            return ChapterPagesResult(pages = pages, status = ChapterAccessStatus.OK)
+            if (OfflineMediaStore.allLocalFilesPresent(pages)) {
+                return ChapterPagesResult(pages = pages, status = ChapterAccessStatus.OK)
+            } else {
+                // Local media files were missing (e.g. after Auto Backup restore without offline_chapters/).
+                // Reconcile the stale DB record cleanly and ask the user to re-download.
+                suspendRunCatching { offlineDao.deleteChapterByKey(key) }
+                return ChapterPagesResult(
+                    pages = emptyList(),
+                    status = ChapterAccessStatus.EMPTY,
+                    message = if (isEn) {
+                        "Offline images are missing on this device. Please download this chapter again."
+                    } else {
+                        "Gambar offline tidak ditemukan di perangkat ini. Silakan unduh ulang bab ini."
+                    }
+                )
+            }
         }
 
         val sourceId = manhwa.primarySourceId.trim().ifBlank {
@@ -2105,7 +2129,7 @@ class HalamanRepository(
         } else ""
 
         if (!forceRefresh) {
-            val manifest = runCatching {
+            val manifest = suspendRunCatching {
                 offlineDao.getCachedChapterPages(manhwa.id, sourceId, canonicalChapterUrl, chapter.id)
                     ?: offlineDao.getLegacyCachedChapterPages(manhwa.id, chapter.id)?.takeIf {
                         it.canonicalChapterUrl.isBlank() || it.canonicalChapterUrl == canonicalChapterUrl
@@ -2205,7 +2229,7 @@ class HalamanRepository(
                 .filter { it.isNotBlank() }
                 .joinToString(PAGE_DELIMITER)
             if (payload.isNotBlank()) {
-                runCatching {
+                suspendRunCatching {
                     offlineDao.upsertCachedChapterPages(
                         CachedChapterPagesEntity(
                             manhwaId = manhwa.id,
@@ -2524,10 +2548,31 @@ class HalamanRepository(
                     )
                 )
             }
-            val payload = pages.mapNotNull { it.imageUrl ?: it.textParagraph }.joinToString(PAGE_DELIMITER)
             val resolvedReferer = MangaRouteParser.pickBestCoverReferer(
                 manhwa.coverUrl, manhwa.coverRefererUrl, manhwa.sourceUrls
             )
+            val persistedPages = if (offlineMediaStore != null && pages.any { !it.imageUrl.isNullOrBlank() }) {
+                val chapterReferer = chapter.externalUrl.takeIf { it.startsWith("http", ignoreCase = true) }
+                    ?: resolvedReferer
+                offlineMediaStore.downloadChapterPanelsAtomic(
+                    manhwaId = manhwa.id,
+                    chapterId = chapter.id,
+                    pages = pages,
+                    referer = chapterReferer,
+                    cookieUrl = chapter.externalUrl
+                )
+            } else {
+                pages
+            }
+            val payload = persistedPages.mapNotNull { it.imageUrl ?: it.textParagraph }.joinToString(PAGE_DELIMITER)
+            if (payload.isBlank()) {
+                return Result.failure(
+                    IllegalStateException(
+                        if (isEn) "No image panels available to download."
+                        else "Tidak ada panel gambar yang dapat diunduh."
+                    )
+                )
+            }
             offlineDao.insertChapter(
                 OfflineChapterEntity(
                     chapterKey = "${manhwa.id}__${chapter.id}",
@@ -2542,6 +2587,7 @@ class HalamanRepository(
                     coverRefererUrl = resolvedReferer
                 )
             )
+            HalamanDatabase.checkpointWalTruncate(offlineDb)
             if (isGuest) {
                 guestLocal.grantBadge("offline_ready", 100)
             } else {
@@ -2558,7 +2604,15 @@ class HalamanRepository(
     }
 
     suspend fun deleteOfflineChapter(chapterKey: String) {
+        val existing = offlineDao.getChapterByKey(chapterKey)
         offlineDao.deleteChapterByKey(chapterKey)
+        if (existing != null) {
+            offlineMediaStore?.deleteChapterFiles(existing.manhwaId, existing.chapterId)
+        } else if (chapterKey.contains("__")) {
+            val manhwaId = chapterKey.substringBefore("__")
+            val chapterId = chapterKey.substringAfter("__")
+            offlineMediaStore?.deleteChapterFiles(manhwaId, chapterId)
+        }
     }
 
     suspend fun getLocalResumePosition(manhwaId: String): LocalResumeEntity? =
@@ -2755,7 +2809,7 @@ class HalamanRepository(
         currentLibrary: List<ManhwaItem>,
         currentProgress: List<ReadingProgress>,
         currentBookmarks: List<BookmarkEntry>
-    ): Result<String> = runCatching {
+    ): Result<String> = suspendRunCatching {
         val localResumes = offlineDao.observeAllResumePositions().first().map { it.toDomain() }
         val mergedProgress = (currentProgress + localResumes)
             .associateBy { it.manhwaId }
@@ -2925,7 +2979,7 @@ class HalamanRepository(
             return Result.failure(IllegalStateException("Penyimpanan lokal aktif. Gunakan Ekspor/Impor JSON untuk backup data."))
         }
         val uid = auth.currentUser?.uid
-            ?: return Result.failure(IllegalStateException("Belum login ke akun Google."))
+            ?: return Result.failure(IllegalStateException("Not signed in."))
         return try {
             ensureUserInitialized()
             val localResumes = offlineDao.observeAllResumePositions().first()
